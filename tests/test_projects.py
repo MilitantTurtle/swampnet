@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from app import core, projects, server  # noqa: E402
+from app import core, data, projects, server  # noqa: E402
 
 
 class Projects(unittest.TestCase):
@@ -17,7 +17,7 @@ class Projects(unittest.TestCase):
         self.root = os.path.realpath(self.tmp.name)
         self.home = os.path.join(self.root, "swampnet-home")
         os.makedirs(self.home)
-        for patch in (mock.patch.object(server, "HOME", self.home), mock.patch.object(server.App, "ours", (self.home,))):
+        for patch in (mock.patch.object(server, "HOME", self.home), mock.patch.object(data, "ROOT", self.home)):
             patch.start()
             self.addCleanup(patch.stop)
         self.app = server.App(0)

@@ -19,7 +19,8 @@ import time
 import urllib.parse
 import urllib.request
 
-from . import places, projects, remote
+from . import data as data_folder
+from . import files, places, projects, remote
 from .autostart import AutoStart
 from .core import Hub, Oops, is_local, watcher_app
 from .desktop import Desktop, add_to_menu, quit_later
@@ -29,7 +30,7 @@ from .openrouter import OpenRouter, lock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
-HOME = os.environ.get("SWAMPNET_HOME") or os.path.join(os.path.expanduser("~"), ".swampnet")
+HOME = os.environ.get("SWAMPNET_HOME") or data_folder.DEFAULT
 MAX_BODY = 5_000_000
 MAX_REQUEST = 100_000_000     # what an agent may send a model: a whole conversation, perhaps with pictures
 SYNC = {"about", "jobs", "moved", "files", "getfile", "mayput", "putfile", "dropfile"}
@@ -312,19 +313,17 @@ class App:
         self.path = os.path.join(HOME, "settings.json")
         self.settings, self.listener, self.problem = {}, None, ""
         self.lock = threading.Lock()
-        self.client = [sys.executable, os.path.join(HOME, "swamp.py")]
+        self.commands = data_folder.command_folder(HOME)
+        self.ours = (HOME, self.commands, data_folder.OLD, data_folder.ROOT)       # never thrown away with a project
+        self.client = [sys.executable, os.path.join(self.commands, "swamp.py")]
         self.launchpad, self.openrouter = Launchpad(self), OpenRouter(self)
-        self.local, self.auto = LocalModels(self), AutoStart(self, HOME)
+        self.local, self.auto = LocalModels(self), AutoStart(self, self.commands)
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
                 self.settings = json.load(f)
             kept = (self.settings.get("openrouter") or {}).get("key")
             if kept and lock(kept) != kept:   # from a version that kept it as plain text
                 self.openrouter.keep()
-            for name in os.listdir(os.path.join(HOME, "logs")) if os.path.isdir(os.path.join(HOME, "logs")) else ():
-                if re.fullmatch(r".+-[a-z]+-[a-z]+-[a-z]+\.log", name):      # older logs, named after badges
-                    with contextlib.suppress(OSError):
-                        os.remove(os.path.join(HOME, "logs", name))
 
     def save(self, **changes):
         self.settings.update(changes)
@@ -360,8 +359,6 @@ class App:
             raise
         self.save(projects_home=home)
         return dict(r, folder=d["folder"])
-
-    ours = (HOME, os.path.dirname(HERE))
 
     def delete_project(self, pid, files, folder=None):
         """Stops its agents first. With `files`, its folder goes to the Recycle Bin, and if that fails nothing is deleted."""
@@ -492,6 +489,7 @@ def keep_preferences(beside):
 
 
 def main():
+    global HOME
     ap = argparse.ArgumentParser(prog="swampnet")
     ap.add_argument("--port", type=int, default=4747)
     ap.add_argument("--name", help="what the agents should call you")
@@ -501,9 +499,16 @@ def main():
     if opts.add_to_menu:
         return print(f"Swampnet is in your app menu ({add_to_menu()}).")
     url = f"http://localhost:{opts.port}/"
-    os.makedirs(HOME, exist_ok=True)
+    running = already_running(opts.port)
+    if HOME == data_folder.DEFAULT and not data_folder.in_use(HOME) and data_folder.in_use(data_folder.OLD):
+        if running:
+            HOME = data_folder.OLD           # an older version still has it open, so it is copied at the next start
+        else:
+            data_folder.bring(data_folder.OLD, HOME)
+            print(f"Your settings and projects are in {HOME} now. The old folder stays as a backup: {data_folder.OLD}")
+    data_folder.make(HOME)
     app = App(opts.port)
-    if already_running(opts.port):
+    if running:
         print("Swampnet is already running.")
         if not opts.no_window:
             app.desktop.open()
@@ -514,7 +519,9 @@ def main():
     before = app.settings.get("called") or app.settings.get("name") or getpass.getuser().split(".")[0].split(" ")[0].title()
     if opts.name:
         app.save(name=opts.name)
-    client = os.path.join(HOME, "swamp.py")
+    files.OURS[:] = {os.path.realpath(x) for x in (HOME, app.commands, data_folder.OLD)}
+    os.makedirs(app.commands, exist_ok=True)
+    client = app.client[1]
     shutil.copyfile(os.path.join(HERE, "swamp.py"), client)
     command = f"{plain_path(sys.executable)} {plain_path(client)}"
     hub = Hub(os.path.join(HOME, "swampnet.db"), command, human,
@@ -530,7 +537,7 @@ def main():
         server = Server(("127.0.0.1", opts.port), make_handler(hub, opts.port, app.key, app))
     except OSError:
         sys.exit(f"Port {opts.port} is in use by another program. Start Swampnet with --port 4748.")
-    with open(os.path.join(HOME, "server.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(app.commands, "server.json"), "w", encoding="utf-8") as f:
         json.dump({"port": opts.port, "command": command}, f)
     app.start_remote()
     threading.Thread(target=app.keep_remote, daemon=True).start()

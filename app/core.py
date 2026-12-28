@@ -1926,6 +1926,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             raise Oops("Give the project a name.")
         if not d.get("folder", "").strip() or not os.path.isdir(folder):
             raise Oops("That folder does not exist. Create it first, or pick another.")
+        if files.ours(folder):
+            raise Oops("Swampnet keeps its own data in that folder. Pick another.")
         cur = self.db.execute("INSERT INTO projects(code,name,folder,brief,ask_me,ask_usage,test_cmd,created_at) VALUES(?,?,?,?,?,?,?,?)",
                               ("team-" + words(3), name, folder, d.get("brief", "").strip(),
                                int(d.get("ask_me", True)), int(bool(d.get("ask_usage"))), d.get("test_cmd", "").strip(), time.time()))

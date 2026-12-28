@@ -8,6 +8,7 @@ import re
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next",
              ".idea", ".vs", ".gradle", "target", ".pytest_cache", ".mypy_cache", ".swampnet"}
 MAX_TEXT = 1_000_000
+OURS = []         # the folders with Swampnet's own data, which are never part of a project; real paths, set by the server
 
 
 class Oops(Exception):
@@ -101,6 +102,22 @@ def part_of(full, badge):
     return os.path.join(os.path.dirname(full), f".swampnet-{badge[-12:]}-{os.path.basename(full)[-80:]}.part")
 
 
+def real(path):
+    return os.path.normcase(os.path.realpath(path)).rstrip(os.sep)
+
+
+def ours(path):
+    """Is this one of Swampnet's own data folders, or in one? Links are followed."""
+    full = real(path) + os.sep
+    return any(full.startswith(os.path.normcase(x) + os.sep) for x in OURS)
+
+
+def ours_in(folder):
+    """Swampnet's own data folders inside this one, relative to it."""
+    top = real(folder) + os.sep
+    return [os.path.relpath(x, os.path.realpath(folder)) for x in OURS if os.path.normcase(x).startswith(top)]
+
+
 def linked(folder, path):
     """True when a link stands anywhere on the way to this path."""
     straight = os.path.join(os.path.realpath(folder), *path.split("/"))
@@ -112,15 +129,16 @@ def walk(folder, skipped=None, links=None, also=(), followed=None, without=()):
     Folders that never count are added to `skipped`, and links to `links`.
     `also` names such folders to go into anyway. Given a list `followed`, linked folders are gone into and noted there.
     `without`: folders, relative to this one, that belong to other projects."""
-    without = {os.path.normcase(x) for x in without}
+    without = {os.path.normcase(x) for x in [*without, *ours_in(folder)]}
     found, todo, skip = {}, [(folder, "")], SKIP_DIRS - set(also)
     top, seen = os.path.realpath(folder), set()
 
     def enter(e, rel):
         """Each linked folder once, and never one that holds the project itself, so this always ends."""
-        real = os.path.realpath(e.path)
-        if real not in seen and not (top + os.sep).startswith(real.rstrip(os.sep) + os.sep) and not SKIP_DIRS & {e.name, os.path.basename(real)}:
-            seen.add(real)
+        there = os.path.realpath(e.path)
+        if there not in seen and not (top + os.sep).startswith(there.rstrip(os.sep) + os.sep) and not SKIP_DIRS & {e.name, os.path.basename(there)} and not ours(there):
+            seen.add(there)
+            without.update(os.path.normcase(f"{rel}{e.name}/{x}") for x in ours_in(there))
             followed.append(rel + e.name)
             todo.append((e.path, f"{rel}{e.name}/"))
 

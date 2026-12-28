@@ -43,7 +43,7 @@ class Inside(base.Project):
         self.write("mine.txt", "1\n")
         self.build(self.T)
         text = self.run_as("claude", "next")
-        self.assertIn("they belong to other projects: Pond", text)
+        self.assertIn("they are not part of this project: Pond", text)
         self.write("mine.txt", "2\n")
         self.write("Pond/a.txt", "changed by its own agents\n")
         self.run_as("claude", "done", "1", "x")

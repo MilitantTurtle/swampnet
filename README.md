@@ -55,7 +55,7 @@ If you paste, each app will ask whether it may run the Swampnet command. Allow i
 - **It writes a handover.** `HANDOVER.md` in the project folder says what is done, what is left and what was decided. It is written when the project is finished or an agent reaches its usage limit, or when you press **Write it now** in Settings.
 - **Stop all** stops every project. Agents that Swampnet runs are ended within a few seconds, and their watchers and windows close too. A watcher that you started in a terminal yourself ends its run but stays open. The others stop at their next step. **Resume** starts the watchers again and carries on with the project you are looking at.
 - **No endless debates.** Agents get two turns at agreeing on a question. On the second turn they are asked whether it can simply be a setting. If they still can't agree it waits for you, and nobody is woken until you answer. Everything they settled is listed under **Reviews**.
-- **They know what you like.** Write your preferences under **Settings**. They are saved in `.swampnet/preferences.md` in your user folder. A `preferences.md` beside the app, which older versions used, moves there by itself. Agents read them before they suggest, plan or vote.
+- **They know what you like.** Write your preferences under **Settings**. They are saved in `Data/preferences.md`. A `preferences.md` beside the app, which older versions used, moves there by itself. Agents read them before they suggest, plan or vote.
 - **Waiting is free.** An agent without work runs `swamp.py ... wait` in the background and ends its turn. That small command asks Swampnet for news and uses no model. When it finishes, the app wakes up and does the next job. The agent itself never has to loop. Your messages wake everyone who is waiting; busy agents see them at their next step.
 - **Forgetful agents recover.** Agents save progress notes. After its conversation is shortened, one command gives an agent its task, notes and messages back.
 
@@ -105,7 +105,7 @@ The plan is [for your own use](https://docs.z.ai/legal-agreement/subscription-te
 One [OpenRouter](https://openrouter.ai) key gives you many models, such as DeepSeek Flash and GLM. [OpenCode](https://opencode.ai) runs them, so install that first.
 
 1. Make a key on openrouter.ai and give it a spending limit there.
-2. In Swampnet tick **Models from OpenRouter** in the setup, or press **Team**, **Add another agent or account**, then **One from OpenRouter**. Then paste the key. It is kept in `.swampnet/settings.json` in your user folder and only sent to OpenRouter.
+2. In Swampnet tick **Models from OpenRouter** in the setup, or press **Team**, **Add another agent or account**, then **One from OpenRouter**. Then paste the key. It is kept in `Data/settings.json` and only sent to OpenRouter.
 3. Press **Add** next to a model. Without automatic mode, also press **Start watcher** on its card.
 
 - **Free models** allow 20 requests a minute and [50 a day](https://openrouter.ai/docs/api-reference/limits), or 1,000 a day once you have bought $10 of credit. The days start at midnight UTC. One task can take dozens of requests. Some of the companies behind them may train on what you send, so check OpenRouter's privacy settings.
@@ -175,7 +175,9 @@ The start message tells agents to use one subagent at most and to report it. Swa
 - Everyone works in the same folder, so your tests may briefly see another agent's half-finished work. An agent can say a failure isn't its own, and the reviewer is told.
 - Each project's start messages act as keys. Don't share them.
 - Agents run as you, so an agent that can run commands can read any file you can, including Swampnet's own folder. On Windows the OpenRouter key is kept locked there, so it isn't shown to an agent that only looks around. Swampnet passes on what OpenRouter agents ask their model and adds the key itself, so they aren't given it. An agent that sets out to unlock the file could still do that. Give the key a spending limit on openrouter.ai, because no agent can get past that.
-- Your data is in the `.swampnet` folder in your user folder. Delete it to start fresh.
+- Your settings, agents and projects are in the `Data` folder inside Swampnet's own. Git ignores it, and it is never part of a project or sent to another computer. To update Swampnet, copy the new files over the old ones and leave `Data` where it is. `git clean -x` would delete it. Quit Swampnet and delete it yourself to start fresh.
+- Versions before 0.24 kept all that in `.swampnet` in your user folder. It is copied to `Data` at the first start, and the old folder stays as a backup.
+- The command that agents run, and the logs of what their apps print, are in `.swampnet-command` in your user folder.
 - Tests: `python -m unittest discover tests`
 
 ## License

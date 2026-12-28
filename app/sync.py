@@ -155,6 +155,8 @@ class Sync:
     def _shared(self, p, path):
         """May other computers have this? A link is judged by where it leads, too."""
         share, real = self._share(p), ""
+        if files.ours(os.path.join(p["folder"], *path.split("/"))):
+            return False
         if files.linked(p["folder"], path):
             if "links" not in share:
                 return False
@@ -189,7 +191,7 @@ class Sync:
         except ValueError:
             return False
         return (not p["archived"] and not self._of_another(p, path) and (not files.private(path) or "private" in self._share(p)) and not files.SKIP_DIRS & set(path.split("/"))
-                and not files.outside(p["folder"], path) and not files.linked(p["folder"], path)
+                and not files.outside(p["folder"], path) and not files.ours(os.path.join(p["folder"], *path.split("/"))) and not files.linked(p["folder"], path)
                 and any(files.matches(path, s) for s in self._busy_scope(a)))
 
     def _sync_mayput(self, a, p, args):

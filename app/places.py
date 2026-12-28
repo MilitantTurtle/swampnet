@@ -40,13 +40,15 @@ class Places:
     """Part of the Hub."""
 
     def _inner(self, p):
-        """The folders of other projects inside this one's, relative to it. What is in them is none of its business."""
+        """The folders of other projects inside this one's, and of Swampnet's own data, relative to it. What is in them is none
+        of its business."""
         top, out = _whole(p["folder"]), []
         for x in self._all("SELECT folder FROM projects WHERE id<>?", p["id"]):
             full = _whole(x["folder"])
             if full != top and full.startswith(top):
                 rel = os.path.relpath(os.path.realpath(x["folder"]), os.path.realpath(p["folder"])).replace(os.sep, "/")
                 out.append(rel)
+        out += [x.replace(os.sep, "/") for x in files.ours_in(p["folder"])]
         return sorted(set(out))
 
     def _walk(self, p, *args, **more):
@@ -55,7 +57,7 @@ class Places:
         return files.walk(p["folder"], *args, without=inner, **more)
 
     def _of_another(self, p, path):
-        """Is this path inside another project's folder?"""
+        """Is this path inside another project's folder, or Swampnet's own data?"""
         path = os.path.normcase(path).replace(os.sep, "/")
         return any(path == x or path.startswith(x + "/") for x in (os.path.normcase(i).replace(os.sep, "/") for i in self._inner(p)))
 
@@ -63,4 +65,4 @@ class Places:
         text = (f"FOLDER: {a['folder'] or p['folder']}\nWork in that folder, even if your app was opened in another one. "
                 "File names here are inside it. Don't create or change files anywhere else.")
         inner = [] if a["folder"] else self._inner(p)
-        return text + (f"\nLeave these folders in it alone, they belong to other projects: {', '.join(inner)}" if inner else "")
+        return text + (f"\nLeave these folders in it alone, they are not part of this project: {', '.join(inner)}" if inner else "")
