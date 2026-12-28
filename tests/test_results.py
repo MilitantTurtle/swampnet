@@ -124,8 +124,8 @@ class Results(base.Project):
     def test_changing_the_priority_moves_waiting_tasks(self):
         t = lambda n, o: dict(title=f"T{n}", details="x", files=[f"src/{n}.py"], difficulty="medium", owner=o)  # noqa: E731
         self.build(t(1, "auto"), t(2, "gemini"))
-        for model, seconds in (("claude", 900), ("gemini", 100), ("claude", 900), ("gemini", 100)):
-            self.hub.db.execute("INSERT INTO results(task_id,model,family,seconds,size) VALUES(?,?,?,?,1)", (time.monotonic_ns(), model, model, seconds))
+        for i, (model, seconds) in enumerate((("claude", 900), ("gemini", 100)) * 2):
+            self.hub.db.execute("INSERT INTO results(task_id,model,family,seconds,size) VALUES(?,?,?,?,1)", (-1 - i, model, model, seconds))
         self.hub.human_call("update_project", dict(project=self.pid, prefer="fast"))
         self.assertEqual(self.task(1)["owner_id"], self.id("gemini"))
         self.assertIn("fast", self.task(1)["why"])
@@ -166,7 +166,7 @@ class Results(base.Project):
         self.raw("mine.txt", b"uncommitted")
         self.build(job(1, files=["src/f1.py", "src/new/**"]), job(2))
         self.run_as("qwen", "next")
-        self.write("src/new/x.py", "n = 1\n")
+        self.write("src/new/x.py", "n = 1\r\n")
         self.do("qwen", 1)
         self.raw("mine.txt", b"edited by Sam")
         self.assertEqual(self.undo(1), {})
@@ -176,7 +176,7 @@ class Results(base.Project):
         self.assertEqual(self.task(1)["status"], "undone")
         self.hub.human_call("redo", dict(id=self.task(1)["id"]))
         self.assertEqual(self.read("src/f1.py"), b"v = 1\n")
-        self.assertEqual(self.read("src/new/x.py"), b"n = 1\n")
+        self.assertEqual(self.read("src/new/x.py"), b"n = 1\r\n")
         self.assertEqual((self.task(1)["status"], self.task(1)["checked"]), ("done", 0))
 
     def test_big_files_are_saved_before_the_task_starts(self):

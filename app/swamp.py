@@ -75,6 +75,9 @@ def new_places():
 
 
 def find(name):
+    """Where this program is. With SWAMPNET_PATH_ONLY=1 only the PATH counts, so that the tests never start someone's real apps."""
+    if os.environ.get("SWAMPNET_PATH_ONLY"):
+        return shutil.which(name)
     if not shutil.which(name) and os.name == "nt":
         have = os.environ.get("PATH", "").split(os.pathsep)
         os.environ["PATH"] = os.pathsep.join(have + [p for p in dict.fromkeys(new_places()) if p and p not in have])

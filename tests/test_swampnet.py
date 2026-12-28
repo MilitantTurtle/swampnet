@@ -91,7 +91,7 @@ class Project(unittest.TestCase):
     def write(self, path, text):
         full = os.path.join(self.dir, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "w") as f:
+        with open(full, "w", newline="\n") as f:                # exactly this text, also on Windows
             f.write(text)
 
     def state(self):

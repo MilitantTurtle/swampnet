@@ -9,7 +9,18 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stand_ins  # noqa: E402
 from app import core, remote, server  # noqa: E402
+
+
+# Stands in for `agy`: notes the folder it was started in.
+STAND_IN = """import os, sys, time
+with open({ran!r} + ".part", "w") as f:
+    f.write(os.getcwd())
+os.replace(f.name, {ran!r})
+time.sleep({seconds})
+"""
 
 
 class OtherComputer(unittest.TestCase):
@@ -57,8 +68,18 @@ class OtherComputer(unittest.TestCase):
         with open(os.path.join(base, *path.split("/"))) as f:
             return f.read()
 
+    def env(self):
+        return dict(os.environ, **stand_ins.only(self.there, self.there))
+
+    def still_running(self):
+        """What was started from the other computer's folder and hasn't ended."""
+        if os.name != "nt":
+            return subprocess.run(["pgrep", "-f", self.there], capture_output=True).stdout
+        look = "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:THERE) } | ForEach-Object ProcessId"
+        return subprocess.run(["powershell", "-NoProfile", "-Command", look], env=dict(os.environ, THERE=self.there), capture_output=True, check=True).stdout.strip()
+
     def client(self, *args, ok=True):
-        r = subprocess.run([sys.executable, os.path.join(self.there, "swamp.py"), *args], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([sys.executable, os.path.join(self.there, "swamp.py"), *args], env=self.env(), capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
         return r.stdout
 
@@ -72,11 +93,9 @@ class OtherComputer(unittest.TestCase):
         self.assertEqual((agent()["machine"], agent()["folder"]), (core.ELSEWHERE, None))
         self.assertEqual(len(self.hub.state(self.pid)["accounts"]), 2)      # "Google 2" however it is typed
         ran = os.path.join(self.there, "ran")
-        with open(os.path.join(self.there, "agy"), "w") as f:
-            f.write(f'#!/bin/sh\npwd >> "{ran}"\n')
-        os.chmod(f.name, 0o755)
+        stand_ins.stand_in(self.there, "agy", STAND_IN.format(ran=ran, seconds=0))
         w = subprocess.Popen([sys.executable, os.path.join(self.there, "swamp.py"), "connect", self.url, self.key, agent()["badge"], "--watch", "antigravity"],
-                             env=dict(os.environ, HOME=self.there, PATH=self.there + os.pathsep + os.environ["PATH"]), stdout=subprocess.DEVNULL, start_new_session=True)
+                             env=self.env(), stdout=subprocess.DEVNULL, start_new_session=True)
         try:
             end = time.time() + 15
             while time.time() < end and not agent()["joined_at"]:
@@ -95,16 +114,14 @@ class OtherComputer(unittest.TestCase):
         """A member of the team on another computer: its projects come and go there by themselves."""
         m = self.hub.human_call("add_agent", dict(project=0, name="gem-far", family="gemini", wake="watcher", elsewhere="1"))["id"]
         ran = os.path.join(self.there, "ran")
-        with open(os.path.join(self.there, "agy"), "w") as f:
-            f.write(f'#!/bin/sh\npwd >> "{ran}"\nexec sleep 60\n')
-        os.chmod(f.name, 0o755)
+        stand_ins.stand_in(self.there, "agy", STAND_IN.format(ran=ran, seconds=60))
         member = lambda: self.hub.team()[0]  # noqa: E731
         with open(os.path.join(self.there, "swamp.py")) as f:
             code = f.read()
-        with open(f.name, "w") as f:                                           # look more often than in real use
+        with open(os.path.join(self.there, "swamp.py"), "w") as f:              # look more often than in real use
             f.write(code.replace("time.sleep(10)", "time.sleep(0.2)"))
         w = subprocess.Popen([sys.executable, os.path.join(self.there, "swamp.py"), "connect", self.url, self.key, member()["badge"], "--watch", "antigravity"],
-                             env=dict(os.environ, HOME=self.there, PATH=self.there + os.pathsep + os.environ["PATH"]), stdout=subprocess.DEVNULL)
+                             env=self.env(), stdout=subprocess.DEVNULL)
         end = time.time() + 25
         def until(true):
             while time.time() < end and not true():
@@ -124,7 +141,7 @@ class OtherComputer(unittest.TestCase):
         finally:
             w.kill()                                                           # however it ends, nothing stays behind
             w.wait()
-        until(lambda: not subprocess.run(["pgrep", "-f", self.there], capture_output=True).stdout)
+        until(lambda: not self.still_running())
 
     def build(self, files):
         for name in ("claude", "gem-2"):

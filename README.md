@@ -178,7 +178,7 @@ The start message tells agents to use one subagent at most and to report it. Swa
 - Your settings, agents and projects are in the `Data` folder inside Swampnet's own. Git ignores it, and it is never part of a project or sent to another computer. To update Swampnet, copy the new files over the old ones and leave `Data` where it is. `git clean -x` would delete it. Quit Swampnet and delete it yourself to start fresh.
 - Versions before 0.24 kept all that in `.swampnet` in your user folder. It is copied to `Data` at the first start, and the old folder stays as a backup.
 - The command that agents run, and the logs of what their apps print, are in `.swampnet-command` in your user folder.
-- Tests: `python -m unittest discover tests`
+- Tests: `python -m unittest discover tests`. They set `SWAMPNET_PATH_ONLY=1`, which makes Swampnet look for the agents' apps on the PATH alone, so they never start your real ones.
 
 ## License
 

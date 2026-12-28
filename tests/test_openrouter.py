@@ -14,6 +14,8 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stand_ins  # noqa: E402
 from app import core, openrouter, server  # noqa: E402
 
 
@@ -172,17 +174,12 @@ class OpenRouter(unittest.TestCase):
         self.hub.human_call("update_agent", dict(id=a["id"], family="deepseek", model=a["model"], effort="low", wake="watcher"))
         self.hub.human_call("update_agent", dict(id=a["id"], family="deepseek", model=a["model"], wake="watcher"))       # says nothing about it
         a, seen = self.agent("deepseek-v9-flash"), os.path.join(self.tmp.name, "seen")
-        script = os.path.join(self.bin, "stand_in.py")
-        with open(script, "w") as f:
-            f.write("import json, os, sys, subprocess\nif '--help' in sys.argv: sys.exit(print('  --standalone  private'))\njson.dump([sys.argv[1:], os.environ['OPENROUTER_API_KEY'], json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])],"
-                    "open(os.environ['SEEN'] + '.part', 'w'))\nos.replace(os.environ['SEEN'] + '.part', os.environ['SEEN'])\n"
-                    "subprocess.run([a for a in sys.argv if 'The command is: ' in a][0].split('The command is: ')[1].split())\n")
-        path = os.path.join(self.bin, "opencode" + (".cmd" if os.name == "nt" else ""))
-        with open(path, "w") as f:
-            f.write(f'@"{sys.executable}" "{script}" %*\n' if os.name == "nt" else f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-        os.chmod(path, 0o755)
+        code = ("import json, os, sys, subprocess\nif '--help' in sys.argv: sys.exit(print('  --standalone  private'))\njson.dump([sys.argv[1:], os.environ['OPENROUTER_API_KEY'], json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])],"
+                "open(os.environ['SEEN'] + '.part', 'w'))\nos.replace(os.environ['SEEN'] + '.part', os.environ['SEEN'])\n"
+                "subprocess.run([a for a in sys.argv if 'The command is: ' in a][0].split('The command is: ')[1].split())\n")
+        stand_ins.stand_in(self.bin, "opencode", code)
         w = subprocess.Popen([sys.executable, self.client, a["badge"], "watch", "opencode"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                             env=dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], SEEN=seen))
+                             env=dict(os.environ, **stand_ins.only(self.bin, self.home, SEEN=seen)))
         self.windows.append(w)
         end = time.time() + 15
         while time.time() < end and self.agent(a["name"])["state"] != "waiting":

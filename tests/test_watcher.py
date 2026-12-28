@@ -13,7 +13,11 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stand_ins  # noqa: E402
 from app import autostart, core, server, swamp  # noqa: E402
+
+PKILL = shutil.which("pkill")             # the tests may run without the folder it is in
 
 # Stands in for `agy` and `claude`: notes how it was started, then does one job.
 STAND_IN = """import json, os, subprocess, sys
@@ -75,13 +79,7 @@ class Watcher(unittest.TestCase):
         self.tmp.cleanup()
 
     def stand_in(self, name):
-        script = os.path.join(self.bin, name + "_stand_in.py")
-        with open(script, "w") as f:
-            f.write(STAND_IN)
-        path = os.path.join(self.bin, name + (".cmd" if os.name == "nt" else ""))
-        with open(path, "w") as f:
-            f.write(f'@"{sys.executable}" "{script}" %*\n' if os.name == "nt" else f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
-        os.chmod(path, 0o755)
+        stand_ins.stand_in(self.bin, name, STAND_IN)
 
     def agent(self, name):
         return next(a for a in self.hub.state(self.pid)["agents"] if a["name"] == name)
@@ -92,7 +90,7 @@ class Watcher(unittest.TestCase):
 
     def watch(self, name):
         app = self.agent(name)["watch"].split()[-1]
-        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], STARTS=self.starts, HOME=self.home, USERPROFILE=self.home)
+        env = dict(os.environ, **stand_ins.only(self.bin, self.home, STARTS=self.starts))
         w = subprocess.Popen([sys.executable, self.client, self.agent(name)["badge"], "watch", app], env=env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.windows.append(w)
@@ -176,12 +174,14 @@ class Watcher(unittest.TestCase):
         self.assertNotIn("--bare", args)
 
     def test_commands_switched_off_or_no_auto_mode(self):
-        for before, name, flag, edits in ((0, "claude", "--permission-mode", "acceptEdits"), (2, "antigravity", "--mode", "accept-edits")):
+        starts = 0
+        for name, flag, edits in (("claude", "--permission-mode", "acceptEdits"), ("antigravity", "--mode", "accept-edits")):
             self.wake(name, "watcher")
             with mock.patch.dict(os.environ, NO_AUTO="1"):
                 w = self.watch(name)
             self.say(name, "hello")                               # it says it has no auto mode, so it is started again
-            args = self.started(before + 2)["args"]
+            starts += 2 if name == "claude" or swamp.has_auto("agy", "agy") else 1      # on older Windows that is known beforehand
+            args = self.started(starts)["args"]
             self.assertEqual(args[args.index(flag) + 1], edits)
             self.quiet(name)
             w.kill()
@@ -189,7 +189,7 @@ class Watcher(unittest.TestCase):
         self.hub.human_call("update_project", dict(project=self.pid, commands=False))
         self.watch("claude")
         self.say("claude", "once more")
-        args = self.started(5)["args"]
+        args = self.started(starts + 1)["args"]
         self.assertEqual(args[args.index("--permission-mode") + 1], "acceptEdits")
         self.assertNotIn(",", args[args.index("--allowedTools") + 1])
 
@@ -222,7 +222,7 @@ class Watcher(unittest.TestCase):
         with mock.patch.object(server, "HOME", self.home):
             app = server.App(0)
         app.hub, app.client = self.hub, [sys.executable, self.client]
-        for patch in (mock.patch.dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"], STARTS=self.starts, HOME=self.home, USERPROFILE=self.home),
+        for patch in (mock.patch.dict(os.environ, stand_ins.only(self.bin, self.home, STARTS=self.starts)),
                       mock.patch.object(autostart, "EVERY", 0.05)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -256,10 +256,8 @@ class Watcher(unittest.TestCase):
 
     def test_automatic_mode_says_what_is_wrong(self):
         for name in ("agy", "claude"):
-            os.remove(os.path.join(self.bin, name + (".cmd" if os.name == "nt" else "")))
-        with open(os.path.join(self.bin, "claude"), "w") as f:
-            f.write("#!/bin/sh\necho Please run /login\n")
-        os.chmod(f.name, 0o755)
+            os.remove(stand_ins.path_of(self.bin, name))
+        stand_ins.stand_in(self.bin, "claude", "print('Please run /login')\n")
         auto = self.automatic()
         claude, gem = self.agent("claude")["id"], self.agent("antigravity")["id"]
         self.hub.human_call("update_project", dict(project=self.pid, auto=True))
@@ -276,8 +274,10 @@ class Watcher(unittest.TestCase):
         self.stand_in("claude")
         self.hub.human_call("bring_back", dict(id=claude))                     # its watcher is still there
         self.until(lambda: os.path.exists(self.starts))
+        watchers = list(auto.running.values())
         self.hub.human_call("update_project", dict(project=self.pid, auto=False))
         self.until(lambda: auto.status() == {"running": [], "manual": [], "shown": [], "problems": {}, "missing": {}})
+        self.until(lambda: all(w.poll() is not None for w in watchers))        # they really end, and let go of their logs
         self.assertEqual(self.agent("claude")["wake"], "self")
 
     def test_finds_what_was_installed_since_it_was_opened(self):
@@ -286,10 +286,23 @@ class Watcher(unittest.TestCase):
             open(exe, "w").close()
             os.chmod(exe, 0o755)
             with mock.patch.dict(os.environ), mock.patch.object(swamp, "new_places", lambda: [new]):
+                os.environ.pop("SWAMPNET_PATH_ONLY", None)
                 self.assertIsNone(swamp.find("not-there"))
                 with mock.patch.object(swamp, "os", mock.Mock(wraps=os, environ=os.environ, path=os.path, pathsep=os.pathsep)) as fake:
                     fake.name = "nt"
-                    self.assertEqual(swamp.find("brand-new"), exe)
+                    self.assertEqual(os.path.normcase(swamp.find("brand-new")), os.path.normcase(exe))      # Windows may say .EXE
+
+    def test_only_the_path_counts_when_asked(self):
+        real = os.path.join(self.tmp.name, "real")                             # where its installer put it
+        open(real, "w").close()
+        with mock.patch.dict(os.environ, PATH=self.home), mock.patch.object(swamp, "new_places", lambda: [self.bin]), \
+                mock.patch.dict(swamp.INSTALLED, claude=[real]):
+            os.environ.pop("SWAMPNET_PATH_ONLY", None)
+            self.assertTrue(swamp.find("claude"))
+            os.environ.update(PATH=self.home, SWAMPNET_PATH_ONLY="1")
+            self.assertIsNone(swamp.find("claude"))
+            os.environ["PATH"] = self.bin
+            self.assertTrue(swamp.find("claude"))
 
     def test_open_watcher_button(self):
         with mock.patch.object(server, "HOME", self.home):
@@ -337,7 +350,7 @@ class Watcher(unittest.TestCase):
         auto.app.watch({"id": claude})
         self.say("claude", "take your time")
         self.until(lambda: os.path.exists(self.starts + ".beat"))
-        subprocess.run(["pkill", "-KILL", "-f", os.path.join(self.bin, "claude_stand_in.py")], check=True)
+        subprocess.run([PKILL, "-KILL", "-f", os.path.join(self.bin, "claude_stand_in.py")], check=True)
         self.until(lambda: "Task Manager" in self.agent("claude")["aside"])
         self.hub.human_call("say", dict(project=self.pid, to="claude", body="more work"))
         time.sleep(1.5)
@@ -392,7 +405,7 @@ class Watcher(unittest.TestCase):
         self.wake("claude", "watcher")
         for how in (signal.SIGKILL, signal.SIGINT) if os.name != "nt" else (signal.SIGTERM,):
             w = subprocess.Popen([sys.executable, self.client, self.agent("claude")["badge"], "watch", "claude"],
-                                 env=dict(os.environ, PATH=self.bin + os.pathsep + os.environ["PATH"]), stdout=subprocess.PIPE, text=True)
+                                 env=dict(os.environ, **stand_ins.only(self.bin, self.home)), stdout=subprocess.PIPE, text=True)
             self.windows.append(w)
             self.until(lambda: self.agent("claude")["state"] == "waiting")
             time.sleep(0.5)
