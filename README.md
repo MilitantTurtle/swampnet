@@ -184,4 +184,6 @@ The start message tells agents to use one subagent at most and to report it. Swa
 
 Swampnet is free to use, change and share for any noncommercial purpose, under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Selling it or using it commercially isn't covered.
 
+Required Notice: Copyright 2026 MilitantTurtle
+
 The two fonts in `app/web/fonts` have their own license, the [SIL Open Font License 1.1](app/web/fonts/LICENSE.txt).
