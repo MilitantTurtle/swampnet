@@ -1,0 +1,1228 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const KEY = document.querySelector("meta[name=swampnet-key]").content;
+/* Before 0.9.1 the server read these files anew each time, so one from before an update can serve a page that needs a newer one. */
+const OLD_SERVER = document.querySelector("meta[name=swampnet-served]").content !== "yes";
+const RESTART = (S) => `Right-click Swampnet's tray icon and press Quit, then open Swampnet again.${S.windows === false ? " Without a tray icon, press Ctrl+C where it runs." : ""} Your projects are kept.`;
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const NAMES = { claude: "Claude", gemini: "Gemini", qwen: "Qwen", gpt: "GPT", deepseek: "DeepSeek", glm: "GLM", other: "Another model", you: "You" };
+const STAGES = [["gathering", "Gather"], ["proposing", "Propose"], ["drafting", "Plan"], ["agreeing", "Agree"], ["building", "Build"], ["finished", "Done"]];
+
+let S = null;                    // the latest state from the server
+let current = Number(localStorage.project) || null;
+let tab = "project";
+let open = null;                 // what the dialog shows: {kind, id?}
+let models = null;               // what Launchpad offers, for the Start dialog
+let local = null;                // the models on this computer, and which apps are installed
+let next = [];                   // dialogs that follow a new project, to pick its other agents
+let stash = null;                // a half-filled New project form, while the team is changed
+let agentLog = "";
+let settingsTab = "project";
+let side = localStorage.side ? localStorage.side === "1" : innerWidth > 1080;      // is the left column open
+let mateBack = "team";           // where the page of someone on the team goes back to
+let offers = null;               // the models OpenRouter offers
+let deleting = null;            // the project that may be deleted, as the server described it
+let undoing = null;             // the undo that needs an answer first: {id, later, lost, ready}
+let addresses = [];              // this computer's networks, for the remote access dialog
+const drafts = {};               // half-typed text, kept across redraws
+
+/* ---- talking to the server ---- */
+
+async function send(action, data = {}) {
+  try {
+    const r = await fetch("/api/do", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Swampnet-Key": KEY },
+      body: JSON.stringify({ action, ...data }),
+    });
+    const out = await r.json();
+    if (!r.ok) throw new Error(out.error);
+    return out;
+  } catch (e) {
+    toast(e instanceof TypeError ? "Swampnet is not running. Start it again." : e.message);
+    return null;
+  }
+}
+
+let poll = null;
+/* "own": Swampnet's own window. "app": an Edge or Chrome window that Swampnet opened. "": a browser tab. */
+const WINDOW = new URLSearchParams(location.search).get("window") || "";
+const STARTED = Date.now();
+/* Another window has taken this one's place. */
+function stepAside() {
+  window.close();
+  document.body.innerHTML = '<div class="empty"><h1>Swampnet is open in another window</h1><p class="muted">You can close this one.</p></div>';
+}
+const replaced = (w) => WINDOW === "app" && w && (w.newest > STARTED || (w.own && w.kind === "own"));
+async function listen() {
+  let since = 0;
+  for (;;) {
+    poll = new AbortController();
+    try {
+      const r = await fetch(`/api/state?project=${current || 0}&since=${since}&window=${WINDOW}&started=${STARTED}`, { headers: { "X-Swampnet-Key": KEY }, signal: poll.signal });
+      if (r.status === 403) return location.reload();
+      if (!r.ok) throw new Error();
+      S = await r.json();
+      if (replaced(S.window)) return stepAside();
+      since = S.rev;
+      if (current && !S.project) current = null;
+      const other = !current && S.projects.find((x) => !x.archived);
+      if (other) { current = other.id; since = 0; continue; }
+      document.body.dataset.offline = "";
+      draw();
+      if (S.setup && !open) ACTS[S.team.length ? "team" : "setup"]();        // the first time
+    } catch (e) {
+      if (e.name === "AbortError") { since = 0; continue; }
+      document.body.dataset.offline = "1";
+      try { if (S) draw(); } catch (e) { console.error(e); }      // never stop asking: a restart is what mends this
+      await new Promise((r) => setTimeout(r, 2000));
+      since = 0;
+    }
+  }
+}
+function choose(id) { delete drafts["plan-note"]; current = id; localStorage.project = id; $("feed").dataset.key = ""; poll?.abort(); }
+
+/* ---- small pieces ---- */
+
+let toastTimer;
+function toast(text) {
+  $("toast").textContent = text;
+  $("toast").classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 2500 + text.length * 40);
+}
+async function copy(text, done) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const t = Object.assign(document.createElement("textarea"), { value: text });
+    ($("dialog").open ? $("dialog") : document.body).append(t); t.select(); document.execCommand("copy"); t.remove();
+  }
+  toast(done);
+}
+const byId = (id) => S.agents.find((a) => a.id === id);
+/* Local models can be of a family that isn't in NAMES. */
+const famName = (f) => NAMES[f] || f.charAt(0).toUpperCase() + f.slice(1);
+const color = (fam) => `--c:var(--${NAMES[fam] ? fam : [...fam].reduce((n, c) => n + c.charCodeAt(0), 0) % 2 ? "other" : "extra"})`;
+const modelName = (a) => a.model.replace(/^(openrouter|local)\//, "") || famName(a.family);
+// What an agent or a task ran on. `by` is "app" when its app reported it, "says" when the agent said so itself.
+const ranOn = (model, by, effort, effortBy) => !model && !effort ? "" : `${by === "says" || !model && effortBy === "says" ? "Says it's " : ""}${esc(model.replace(/^(openrouter|local)\//, "") || "an unknown model")}${effort ? `, ${esc((EFFORTS[effort] || effort).toLowerCase())} effort${effortBy === "says" && by !== "says" && model ? ", it says" : ""}` : ""}`;
+const who = (a) => a ? `<span class="fam" style="${color(a.family)}">${esc(a.name)}</span>` : "nobody yet";
+const mate = (id) => S.team.find((m) => m.id === id);     // someone on the team, before a project picks them
+const account = (a) => S.accounts.find((x) => x.id === a.account_id);
+const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function ago(t) {
+  const m = Math.floor((S.now - t) / 60);
+  return m < 1 ? "just now" : m < 90 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
+}
+function until(t) {
+  const h = (t - S.now) / 3600;
+  return h <= 0 ? "has reset" : h < 1 ? `resets in ${Math.ceil(h * 60)} min` : h < 48 ? `resets in ${Math.round(h)} h` : `resets in ${Math.round(h / 24)} days`;
+}
+const options = (list, now) => list.map(([v, l]) => `<option value="${esc(v)}"${String(v) === String(now ?? "") ? " selected" : ""}>${esc(l)}</option>`).join("");
+const draftAttr = (key) => `id="${key}" data-draft="${key}"`;
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/* Replace a region only when it really changed, keeping focus, typing and scroll. */
+function put(el, html) {
+  if (el._html === html) return false;
+  const f = document.activeElement, id = el.contains(f) ? f.id : null;
+  const range = id && "selectionStart" in f ? [f.selectionStart, f.selectionEnd] : null;
+  el._html = html;
+  el.innerHTML = html;
+  el.querySelectorAll("[data-draft]").forEach((x) => {
+    if (!(x.dataset.draft in drafts)) return;
+    if (x.type === "checkbox") x.checked = drafts[x.dataset.draft]; else x.value = drafts[x.dataset.draft];
+  });
+  const back = id && $(id);
+  if (back) { back.focus(); if (range) try { back.setSelectionRange(...range); } catch { /* number inputs */ } }
+  return true;
+}
+
+/* ---- drawing ---- */
+
+/* One part that can't be drawn must not take the rest of the page with it. */
+function part(id, fn) {
+  try { fn(); } catch (e) {
+    console.error(e);
+    put($(id), `<p class="muted">This part couldn't be shown. ${RESTART(S)}</p><p class="small muted">${esc(e.message)}</p>`);
+  }
+}
+
+function draw() {
+  if (OLD_SERVER) {
+    $("dialog").close();
+    return put($("main"), `<div class="empty"><h1>Swampnet was updated</h1><p class="muted">The old version is still running. ${RESTART(S)}</p></div>`);
+  }
+  part("top", drawTop);
+  const p = S.project;
+  $("view-empty").hidden = !!p;
+  $("view-project").hidden = !p || tab !== "project";
+  $("view-usage").hidden = !p || tab !== "usage";
+  $("view-reviews").hidden = !p || tab !== "reviews";
+  part("alert", drawAlert);
+  $("side").hidden = !side || !S.projects.length;
+  part("projects", drawProjects);
+  if (!p) {
+    $("view-empty").className = "page";
+    put($("view-empty"), `<div class="empty"><img src="icon.svg" width="72" height="72" alt=""><h1>Put your agents on one team</h1>
+      <p class="muted">Set up Claude, Antigravity, your own local models and others once, then pick who works on each project. They talk here, agree who does what, then build it and check each other's work.</p>
+      <button class="primary" data-act="new-project">New project</button></div>`);
+  } else {
+    part("agents", drawAgents); part("feed", drawFeed); part("work", drawWork);
+    if (tab === "usage") part("view-usage", drawUsage);
+    if (tab === "reviews") part("view-reviews", drawReviews);
+    part("mode", drawComposer);
+  }
+  if (open) part("dialog-body", drawDialog);
+}
+
+function windowRow(w) {
+  const row = (act, what, note, off) => `<div class="row"><button type="button" data-act="${act}"${off ? " disabled" : ""}>${what}</button><span class="small muted">${note}</span></div>`;
+  if (WINDOW === "own") return w.browser ? row("use-browser", `Use ${w.browser} for this window`, `Opens Swampnet in ${w.browser === "Edge" ? "an Edge" : "a Chrome"} window without tabs and closes this one. The tray icon works the same.`) : "";
+  if (!w.supported) return `<p class="small muted">${esc(w.why)}</p>`;
+  const app = WINDOW === "app", what = app ? "Use a window without Edge or Chrome" : "Open Swampnet's own window";
+  const note = app ? "This window belongs to your browser. The other kind is Swampnet's own, with the usual Windows title bar. It replaces this one, and you can switch back here." : "A window of its own, separate from your browser.";
+  if (w.installed) return row("open-window", what, note);
+  if (w.system) return w.installed === null ? "" : `<p class="small muted">Swampnet can have its own window here. ${w.command ? `Run this in a terminal, then start Swampnet again: <code>${esc(w.command)}</code>` : "It needs your system's packages for WebKitGTK 6 and PyGObject."}</p>`;
+  const busy = w.job?.state === "running";
+  return row("get-window", busy ? "Downloading..." : what, w.job?.error ? `That didn't work: ${esc(w.job.error)}` : `${note} It downloads ${(w.size / 1e6).toFixed(1)} MB once, from the Python package site.`, busy);
+}
+
+function drawTop() {
+  const p = S.project;
+  const at = p ? STAGES.findIndex(([k]) => k === (p.phase === "approval" ? "agreeing" : p.phase)) : -1;
+  put($("top"), `${S.projects.length ? `<button class="plain" data-act="side" aria-expanded="${side}" aria-label="Projects and agents" title="Projects and agents">&#9776;</button>` : ""}<div class="brand"><img src="icon.svg" alt="">Swampnet</div>` + (p ? `
+    <strong id="here">${esc(p.name)}</strong>
+    <ol class="stages" aria-label="Stage">${STAGES.map(([, l], i) => `<li class="${i < at ? "past" : i === at ? "now" : ""}"${i === at ? ' aria-current="step"' : ""}>${l}</li>`).join("")}</ol>
+    <nav class="tabs push">${[["project", "Project"], ["usage", "Usage"], ["reviews", "Reviews"]].map(([k, l]) => `<button class="plain" data-act="tab" data-id="${k}" aria-pressed="${tab === k}">${l}</button>`).join("")}</nav>
+    <button data-act="pause">${p.paused ? "Resume" : "Stop all"}</button><button class="plain" data-act="team">Team</button><button class="plain" data-act="settings">Settings</button>`
+    : '<button class="plain push" data-act="team">Team</button>'));
+}
+
+/* A section that folds, and stays as it was left. */
+const folded = (key, start = true) => localStorage[`fold-${key}`] ? localStorage[`fold-${key}`] === "1" : start;
+const fold = (key, title, html) => `<details class="group-fold" data-fold="${key}"${folded(key) ? " open" : ""}><summary><h3>${title}</h3></summary><div class="stack">${html}</div></details>`;
+
+function drawProjects() {
+  const old = S.projects.filter((x) => x.archived);
+  const row = (x) => `<div class="project-row"><button class="project" data-act="choose" data-id="${x.id}"${x.id === current ? ' aria-current="true"' : ""}><span>${esc(x.name)}</span><span class="small muted">${x.archived ? "" : about(x)}</span></button><button class="plain dots" data-act="project-menu" data-id="${x.id}" aria-haspopup="menu" aria-label="Options for ${esc(x.name)}" title="Options">&#8943;</button></div>`;
+  const about = (x) => x.paused ? "Stopped" : x.phase === "approval" ? "Needs you" : STAGES.find(([k]) => k === x.phase)?.[1] || "";
+  const shown = folded("projects"), now = S.projects.filter((x) => !x.archived), need = now.filter((x) => about(x) === "Needs you").length;
+  $("projects").classList.toggle("open", shown);
+  put($("projects"), `<div class="head"><button class="plain foldhead" data-act="fold-projects" aria-expanded="${shown}"><h2>Projects</h2>${shown ? "" : `<span class="small muted">${now.length}${need ? `, ${need} ${need > 1 ? "need" : "needs"} you` : ""}</span>`}</button><button data-act="new-project">New project</button></div>${!shown ? "" : `
+    ${S.projects.filter((x) => !x.archived).map(row).join("")}${old.length ? `<details class="archived" data-fold="archived"${folded("archived", false) ? " open" : ""}><summary class="small muted">Archived (${old.length})</summary>${old.map(row).join("")}</details>` : ""}`}`);
+}
+
+function drawAlert() {
+  const rows = [], p = S.project;
+  if (document.body.dataset.offline) rows.push("<div>Swampnet has stopped. Start it again and this page will reconnect.</div>");
+  if (S.updated) rows.push(`<div>Swampnet was updated, but the old version is still running. ${RESTART(S)}</div>`);
+  if (p) {
+    if (p.paused) rows.push(`<div>Stopped${S.projects.every((x) => x.paused || x.archived) ? ", in every project" : ""}. Agents that a watcher started are ended within a few seconds. The others stop at their next step. Press Resume to carry on here.</div>`);
+    if (p.phase === "approval") rows.push(`<div>The plan is ready for you to approve.${tab !== "project" ? ' <button data-act="tab" data-id="project">See the plan</button>' : ""}</div>`);
+    for (const t of S.tasks.filter((t) => t.status === "stuck")) rows.push(`<div>Task ${t.num} needs your decision. <button data-act="task" data-id="${t.id}">Look at it</button></div>`);
+    for (const q of S.questions.filter((q) => q.status === "human")) rows.push(`<div>Question ${q.num} from ${esc(byId(q.asker_id)?.name)} needs your answer.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
+    if (p.phase === "building") for (const t of S.tasks.filter((t) => t.status === "review" && !t.reviewer_id))
+      rows.push(`<div>No other agent can review task ${t.num}${S.agents.some((a) => a.out === "short" && a.id !== t.owner_id) ? ` until ${clockAt(Math.min(...S.agents.filter((a) => a.out === "short" && a.id !== t.owner_id).map((a) => a.back)))}, when a 5-hour limit resets` : ""}. <button data-act="task" data-id="${t.id}">Review it yourself</button></div>`);
+    for (const r of S.passes.filter((r) => r.status === "human" || !r.reviewer_id)) rows.push(`<div>Review ${r.num} needs you.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
+    for (const a of S.agents.filter((a) => S.auto.running.includes(a.id) && a.state === "working")) delete localStorage[`hide-${a.id}`];      // it works again, so the next problem is news
+    for (const a of S.agents.filter((a) => (itself(a) || byHand(a)) && S.auto.problems[a.id] && !dismissed(a.id))) rows.push(`<div>${esc(a.name)} isn't running: ${esc(S.auto.problems[a.id])} You can also paste its start message into its app yourself. ${installing(a.id)}<button data-act="try-again" data-id="${a.id}">Try again</button> <button data-act="paste-instead" data-id="${a.id}">Switch ${esc(a.name)} to pasting</button>${S.auto.missing?.[a.id] ? "" : ` <button data-act="agent-log" data-id="${a.id}">See its log</button>`} <button class="plain" data-act="dismiss" data-id="${a.id}">Dismiss</button></div>`);
+    /* Reminders. Each can be dismissed, and comes back once it was over and happens again. */
+    const live = [], remind = (key, html) => { live.push(key); if (!hidden().includes(key)) rows.push(`<div>${html} ${hideButton([key])}</div>`); };
+    const paste = S.agents.filter((a) => !a.machine && a.wake === "self" && (a.needed || (p.auto && a.state === "new"))).map((a) => [a, `paste-${a.id}-${a.needed ? "work" : "new"}`]);
+    live.push(...paste.map(([, k]) => k));
+    const left = paste.filter(([, k]) => !hidden().includes(k));
+    if (left.length) rows.push(`<div>Waiting for you to paste ${left.length === 1 ? "a start message" : "start messages"}: ${left.map(([a]) => `<button data-act="copy-start" data-id="${a.id}">Copy ${esc(a.name)}'s</button>`).join(" ")} ${hideButton(left.map(([, k]) => k))}</div>`);
+    for (const a of S.agents.filter((a) => a.out)) {
+      const tasks = S.tasks.filter((t) => t.owner_id === a.id && ["todo", "doing", "changes"].includes(t.status)).map((t) => t.num);
+      const waits = tasks.length && a.state !== "working" ? ` ${tasks.length > 1 ? `Tasks ${tasks.join(", ")} wait` : `Task ${tasks[0]} waits`} for it. To give ${tasks.length > 1 ? "one" : "it"} to someone else, open the task.` : "";
+      if (a.out === "short" ? waits : true) remind(`out-${a.id}-${a.out}-${tasks.join()}`, `${esc(a.name)} ${a.out === "short" ? `is paused until ${clockAt(a.back)}, because it's close to its 5-hour limit.` : "is at its usage limit."}${waits} <button data-act="tab" data-id="usage">Usage</button>`);
+    }
+    for (const a of S.agents.filter((a) => a.aside || a.trouble)) {
+      const waits = S.tasks.filter((t) => t.owner_id === a.id && ["todo", "doing", "changes"].includes(t.status)).map((t) => t.num);
+      remind(`fail-${a.id}-${a.trouble_at}-${!!a.aside}-${a.retry_at}`, `${esc(a.name)} ${a.aside ? `is set aside: ${esc(a.aside)}` : `ran into a problem: ${esc(a.trouble)}`}${nextTry(a)}${a.aside && waits.length ? ` Nobody else is strong enough for ${waits.length > 1 ? "tasks" : "task"} ${waits.join(", ")}, or you chose this agent, so ${waits.length > 1 ? "they wait" : "it waits"}.` : ""} ${mend(a)}`);
+    }
+    const slow = unanswered();
+    if (slow.left.length && slow.left.length < slow.need.length && slow.left.every((a) => doing(a).stuck && !a.trouble && !a.aside)) {
+      const names = slow.left.map((a) => esc(a.name)).join(" and "), many = slow.left.length > 1;
+      remind(`slow-${p.round}-${p.phase}-${p.rev}-${slow.left.map((a) => a.id).join()}`, `Everyone else has answered. ${slow.left.map((a) => `${esc(a.name)} is ${esc(doing(a).text.replace(/^its /, "waiting: its "))}`).join(", ")}.${slow.left.some((a) => a.heard_at && /:free$/.test(a.model)) ? " Its free model may be busy." : ""} You can keep waiting. <button data-act="skip">Go on without ${many ? "them" : names}</button>`);
+    }
+    for (const a of S.agents.filter((a) => a.parked)) remind(`model-${a.id}`, `${esc(a.name)} has work, but its model isn't loaded${S.loaded ? `. ${esc(S.loaded)} is, and only one fits at a time` : ""}. <button data-act="model" data-id="${a.id}">Start ${esc(a.name)}</button>`);
+    for (const a of S.agents.filter((a) => a.machine && !a.folder && !a.ready)) remind(`setup-${a.id}`, `${esc(a.name)} isn't set up on the other computer yet. <button data-act="${a.setup !== a.badge ? "mate" : "agent"}" data-id="${a.setup !== a.badge ? a.member_id : a.id}">Set it up</button>`);
+    const lost = (a) => a.machine && a.folder && a.wake === "watcher" && !a.ready && !["working", "waiting"].includes(a.state) && S.now - a.last_seen > 60;
+    for (const a of S.agents.filter(lost)) remind(`lost-${a.id}`, `${esc(a.name)}'s script on ${esc(a.machine)} isn't answering. Run its setup command in a terminal there again. <button data-act="copy-setup" data-id="${a.setup !== a.badge ? a.member_id : a.id}">Copy the setup command</button>`);
+    for (const a of S.agents.filter((a) => a.needed && !itself(a) && !byHand(a) && (a.machine || a.wake === "watcher") && !lost(a))) remind(`work-${a.id}`, `${esc(a.name)} has work but isn't listening. ${a.wake === "watcher"
+      ? "See its log, or start it again." : "Paste its start message in again to wake it."} ${wakeButton(a)}`);
+    const here = S.agents.map((a) => String(a.id)), kept = hidden().filter((k) => live.includes(k) || !here.includes(k.split("-")[1]));
+    if (kept.length !== hidden().length) localStorage.hidden = JSON.stringify(kept);
+  }
+  put($("alert"), rows.join(""));
+}
+
+const POLLS = "You do this once. When it has no work, it runs Swampnet's own wait command in the background. That checks for news without using credits, and wakes the app when there's work.";
+const hidden = () => JSON.parse(localStorage.hidden || "[]");
+const hideButton = (keys) => `<button class="plain" data-act="hide" data-id="${keys.join(" ")}">Dismiss</button>`;
+const dismissed = (id) => localStorage[`hide-${id}`] === S.auto.problems[id];      // until it is another problem
+/* How to get an app's command, when only its desktop app is there or nothing at all. */
+function installing(id) {
+  const how = S.auto.missing?.[id];
+  return how ? `<span class="install">Paste this into ${how.shell}: <code>${esc(how.command)}</code> <button data-act="copy-install" data-id="${id}">Copy</button> Then open a new window, run <code>${how.run}</code> once and sign in. <a href="${how.page}" target="_blank" rel="noopener">Install guide</a></span> ` : "";
+}
+const itself = (a) => S.project.auto && a.wake === "watcher" && !a.machine;       // Swampnet starts it out of sight
+/* Said on every card, so nobody has to guess. */
+const howStarted = (a) => itself(a) ? (S.auto.problems[a.id] ? (dismissed(a.id) ? "Isn't running" : "Isn't running, see above") : a.runs_on === "launchpad" ? "Works by itself while its model is loaded" : "Starts by itself when there's work")
+  : a.machine ? (a.folder ? `Runs on ${esc(a.machine)}` : a.ready ? "Getting ready on the other computer" : "Not set up on the other computer yet")
+  : a.wake === "watcher" ? (byHand(a) ? S.auto.problems[a.id] ? "Its watcher stopped" : runs(a) ? "Works by itself until you stop its watcher" : "Its watcher starts again when you press Resume" : "Starts when you start its watcher") : "Starts when you paste its message into its app";
+const runs = (a) => S.auto.running.includes(a.id), byHand = (a) => S.auto.manual.includes(a.id);
+const canOpen = (a) => a.wake === "watcher" && !a.machine;
+const wakeButton = (a, look = "") => `<button class="${look}" data-act="${canOpen(a) ? "open-watcher" : "copy"}" data-id="${a.id}">${canOpen(a) ? "Start watcher" : a.wake === "watcher" ? "Copy watcher command" : "Copy start message"}</button>`;
+
+/* How full the conversation is. OpenCode shortens it into a summary when it reaches ctx_full. */
+function contextLine(a) {
+  const k = (n) => `${Math.round(n / 1000)}K`, share = a.ctx_full ? Math.min(100, Math.round(100 * a.ctx_used / a.ctx_full)) : 0;
+  const times = a.ctx_short ? ` Compacted ${a.ctx_short === 1 ? "once" : `${a.ctx_short} times`} on this run.` : "";
+  return `${a.ctx_full ? `<div class="meter context${share >= 85 ? " near" : ""}" title="How close ${esc(a.name)}'s conversation is to being compacted"><i style="width:${share}%"></i></div>` : ""}
+    <div class="small muted">${a.state === "working" ? "Context" : "Context at last count"}: ${k(a.ctx_used)}${a.ctx_full ? ` of ${k(a.ctx_full)} before it compacts` : ""}.${share >= 85 ? " <strong>Close to compacting.</strong>" : ""}${times}</div>`;
+}
+
+function drawAgents() {
+  const cards = S.agents.map((a) => {
+    const acc = account(a), t = S.tasks.find((t) => t.owner_id === a.id && ["doing", "testing", "changes"].includes(t.status));
+    const r = S.tasks.find((t) => t.reviewer_id === a.id && t.status === "review");
+    const state = a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? `Failed.${nextTry(a)}` : a.out && a.state !== "working" ? (a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Its watcher isn't running" : "Away" }[a.state];
+    const all = S.passes.find((x) => x.reviewer_id === a.id && x.status === "open");
+    const doing = r ? `Reviewing task ${r.num}` : all ? `Reviewing tasks ${all.tasks.join(", ")}` : t ? `Task ${t.num}: ${esc(t.title)}` : "";
+    return `<div class="agent" style="${color(a.family)}">
+      <div class="name"><span class="dot ${a.state}"></span><strong>${esc(a.name)}</strong>${a.machine ? `<span class="small muted">on ${esc(a.machine)}</span>` : ""}${S.project.lead_id === a.id ? '<span class="small muted">lead</span>' : ""}
+        <button class="plain" data-act="agent" data-id="${a.id}" aria-label="Edit ${esc(a.name)}">Edit</button></div>
+      <div class="small muted">${state}${a.last_seen && a.state !== "waiting" && !a.aside && !a.trouble ? `, last seen ${ago(a.last_seen)}` : ""}</div>
+      ${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by) ? `<div class="small muted">${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by)}</div>` : ""}
+      ${a.aside || a.trouble ? `<div class="small late">${esc(a.aside || a.trouble)}</div><div><button class="primary" data-act="bring-back" data-id="${a.id}">Try again</button></div>` : ""}
+      ${doing ? `<div class="small">${doing}</div>` : ""}
+      ${t && t.progress ? `<div class="small muted">${esc(t.progress)} (${ago(t.progress_at)})</div>` : ""}
+      ${a.sub_at ? `<div class="small helper">Helper: ${esc(a.sub_model)}, ${esc(a.sub_job)}</div>` : ""}
+      ${acc && acc.left_pct != null ? `<div class="meter" title="Usage left on ${esc(acc.name)}"><i style="width:${acc.left_pct}%"></i></div><div class="small muted">${guessed(acc) ? "About " : ""}${Math.round(acc.left_pct)}% left${acc.resets_at ? `, ${until(acc.resets_at)}` : ""}${S.now - acc.updated_at > 86400 ? `, last updated ${ago(acc.updated_at)}` : ""}</div>` : ""}
+      ${acc && acc.short_left != null ? `<div class="small muted">5-hour limit: ${guessed(acc, "short_") ? "about " : ""}${Math.round(acc.short_left)}% left${acc.short_resets ? `, ${until(acc.short_resets)}` : ""}</div>` : ""}
+      ${a.ctx_used ? contextLine(a) : ""}
+      ${a.local ? `<div class="row"><button data-act="model" data-id="${a.id}">${S.model?.agent === a.id && ["loading", "ready"].includes(S.model.state) ? "Model" : `Start ${esc(a.name)}`}</button>${S.model?.agent === a.id ? `<span class="small muted">${{ loading: "Loading the model", ready: "Model is ready", failed: "Model did not start", stopped: "Model stopped" }[S.model.state]}</span>` : ""}</div>${S.model?.agent === a.id && S.model.message ? `<div class="small">${esc(S.model.message)}</div>` : ""}` : ""}
+      <div class="small muted">${howStarted(a)}. <button class="link" data-act="${itself(a) ? (S.auto.problems[a.id] && dismissed(a.id) ? "undismiss" : "agent-log") : "agent"}" data-id="${a.id}">${itself(a) ? (S.auto.problems[a.id] && dismissed(a.id) ? "Show why" : "See its log") : a.machine && !a.folder ? "Set it up" : "Change"}</button>${!itself(a) && a.wake === "watcher" && !a.machine && (a.family !== "gemini" || a.model.includes("/")) ? ` <button class="link" data-act="agent-log" data-id="${a.id}">See its log</button>` : ""}${!itself(a) && byHand(a) ? ` <button class="link" data-act="close-watcher" data-id="${a.id}">Stop its watcher</button>` : ""}</div>
+      ${(a.state === "new" || (a.needed && a.wake === "self") || (a.state === "away" && a.wake === "watcher" && !a.machine)) && !itself(a) && !(byHand(a) && !S.auto.problems[a.id]) && !(a.machine && !a.folder) ? `<div>${wakeButton(a, "primary")}</div>${a.wake === "self" ? '<div class="small muted">Once is enough. It then waits for free.</div>' : ""}` : ""}
+    </div>`;
+  });
+  const busy = S.agents.filter((a) => a.state === "working").length, shown = folded("agents");
+  $("agents").classList.toggle("open", shown);
+  put($("agents"), `<div class="head"><button class="plain foldhead" data-act="fold-agents" aria-expanded="${shown}"><h2>Agents</h2><span class="small muted">${S.agents.length}${busy ? `, ${busy} active` : ""}</span></button><button data-act="pick">Add</button></div>${shown && S.windows && S.auto.running.length ? `<div><button data-act="windows" title="${S.auto.shown.length ? "They carry on out of sight" : "One window for each agent that Swampnet runs, with what its app prints"}">${S.auto.shown.length ? "Hide" : "Show"} windows</button></div>` : ""}${!shown ? "" : cards.join("") || '<p class="muted">Add the agents you want on this project.</p>'}`);
+}
+
+/* The goal is the first message of a project, and of each new round. */
+const goalNext = (p) => p.phase === "gathering" || p.phase === "finished";
+function drawComposer() {
+  const p = S.project, goal = goalNext(p), to = $("say-to"), say = $("say"), was = to.value;
+  const first = p.phase === "gathering", people = [["all", "Message everyone"], ...S.agents.map((a) => [a.name, `Message ${a.name}`])];
+  const list = [...(goal ? [["goal", first ? "Set the goal" : "Set a new goal"]] : []), ...(first ? [] : people)];
+  const stage = `${p.id}:${goal}`;
+  if (put(to, options(list) + (first ? `<optgroup label="After the goal is set">${options(people).replaceAll("<option", "<option disabled")}</optgroup>` : "")) || to.dataset.stage !== stage) to.value = to.dataset.stage === stage && list.some(([k]) => k === was) ? was : list[0][0];
+  to.dataset.stage = stage;
+  if (say.dataset.project !== String(p.id)) {
+    say.dataset.project = p.id;
+    say.value = drafts[`say-${p.id}`] ?? (p.phase === "gathering" ? p.brief : "");
+  }
+  composerWords();
+  const joined = S.agents.filter((a) => a.joined_at), late = S.agents.filter((a) => !a.joined_at).map(who).join(", ");
+  $("intro").hidden = !goal;
+  put($("intro"), !goal ? "" : `<h2>${p.phase === "finished" ? "All done. What's next?" : "What should they build?"}</h2>
+    <p class="muted">Write it below, as your first message. Setting the goal starts the work: the agents agree on a plan and split it up.${p.phase === "finished" ? " To only ask about the finished work, choose Message everyone or one agent instead." : " After that you can message everyone, or one agent."}</p>${planning()}${prefer("prefer-goal")}
+    <p class="small muted">${joined.length ? `Here: ${joined.map(who).join(", ")}.` : "No agents are here yet."}${late ? ` ${p.auto ? "Not here yet" : "Not here yet, copy their start messages from the Agents panel"}: ${late}.` : ""}</p>`);
+  const self = S.agents.filter((a) => !a.machine && a.wake === "self");
+  const note = p.auto ? self.length ? `Swampnet starts the agents, except ${self.map(who).join(", ")}: paste ${self.length === 1 ? "its message" : "their messages"} yourself. <button type="button" class="link" data-act="self-start-all">Start ${self.length === 1 ? "it" : "them"} too</button>` : "Swampnet starts the agents. Nothing to copy."
+    : 'You copy each agent\'s message into its app. <button type="button" class="link" data-act="copy-shared">Copy one message for all</button>';
+  put($("mode"), `<div class="switch" role="group" aria-label="How the agents start"><button data-act="mode" data-id="1" aria-pressed="${!!p.auto}">Automatic</button><button data-act="mode" data-id="" aria-pressed="${!p.auto}">I paste</button></div><span class="small muted">${note}</span>`);
+}
+function composerWords() {
+  const goal = $("say-to").value === "goal";
+  $("say").placeholder = goal ? "What should they build?" : "Message the agents";
+  $("say-go").textContent = goal ? "Start planning" : "Send";
+}
+
+function drawFeed() {
+  const el = $("feed"), quiet = $("quiet").checked;
+  const list = S.messages.filter((m) => !quiet || m.kind !== "event");
+  const about = new Map();                   // the newest message about each agent in trouble
+  for (const a of S.agents.filter((a) => a.aside || a.trouble)) { const m = list.findLast((m) => m.kind === "alert" && m.body.startsWith(`${a.name} `)); if (m) about.set(m.id, a); }
+  const key = `${S.project.id}:${quiet}:${list.length ? list[list.length - 1].id : 0}:${[...about].map(([id, a]) => `${id}.${mend(a).length}`).join()}`;
+  if (el.dataset.key === key) return;
+  const fresh = !el.dataset.key.startsWith(`${S.project.id}:`), low = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  el.dataset.key = key;
+  const TAGS = { proposal: "Proposal", objection: "Objection", question: "Question", brief: "Goal", alert: "Problem" };
+  el.innerHTML = list.map((m) => {
+    const a = S.agents.find((x) => x.name === m.sender), you = m.sender === S.human;
+    if (m.kind === "event") return `<div class="msg event"><time>${clock(m.at)}</time><div class="body">${esc(m.body)}</div></div>`;
+    return `<div class="msg ${m.kind}${you ? " you" : ""}"><div class="who"><span class="fam" style="${color(you ? "you" : a ? a.family : "other")}">${esc(m.sender)}</span>
+      ${m.recipient !== "all" ? `<span class="muted">to ${esc(m.recipient)}</span>` : ""} ${TAGS[m.kind] ? `<span class="tag">${TAGS[m.kind]}</span>` : ""} <time>${clock(m.at)}</time></div>
+      <div class="body">${esc(m.body)}</div>${about.has(m.id) ? `<div class="row">${mend(about.get(m.id))}</div>` : ""}</div>`;
+  }).join("") || '<p class="muted">Messages between you and the agents appear here.</p>';
+  if (fresh || low) el.scrollTop = el.scrollHeight;
+}
+
+/* What an agent that others wait for is doing, and whether it seems stuck. Only OpenCode and Claude Code show each step to a watcher. */
+function doing(a) {
+  if (a.aside) return { text: "set aside", stuck: true };
+  if (a.trouble) return { text: `failed. ${a.trouble}${a.retry_at > S.now ? ` Next try at ${clockAt(a.retry_at)}.` : ""}`, stuck: true };
+  if (a.out) return { text: a.out === "short" ? `paused until ${clockAt(a.back)}` : "at its usage limit" };
+  if (a.parked) return { text: "its model isn't loaded" };
+  if (a.state === "waiting") return { text: "about to start" };
+  if (a.state !== "working") return { text: a.wake === "watcher" && !itself(a) && !a.machine ? "its watcher isn't running" : "not running", stuck: true };
+  const began = a.wake === "watcher" && a.ran_at, silent = S.now - (a.heard_at || began || a.last_seen), slow = a.heard_at && !a.local ? 300 : 900;
+  if (silent < 60) return { text: "working" };
+  const long = plural(Math.floor(silent / 60), "minute");
+  return { stuck: silent >= slow, text: a.heard_at ? `running, but silent for ${long}` : began ? `running for ${long}` : `working, last heard from ${long} ago` };
+}
+const goOnWithout = (a) => { const u = unanswered(); return u.left.length === 1 && u.left[0].id === a.id && u.need.length > 1 ? `<button data-act="skip">Go on without it</button> ` : ""; };
+/* What the owner can do about an agent that failed or was set aside. */
+const mend = (a) => `<button data-act="bring-back" data-id="${a.id}">Try again</button> ${goOnWithout(a)}${(a.model || "").includes("/") ? `<button data-act="agent" data-id="${a.id}">Change its model</button> ` : ""}<button data-act="remove-agent" data-id="${a.id}">Remove from project</button>`;
+const nextTry = (a) => a.retry_at > S.now ? ` Swampnet tries it again at ${clockAt(a.retry_at)}.` : "";
+/* What decides who gets a task. It can be changed at any time. */
+const PREFER = [["balanced", "Balanced"], ["fast", "Fast"], ["value", "Best value"]];
+const prefer = (id) => S.project.prefer ? `<label class="row small" style="flex-wrap:nowrap" title="Fast: quick agents first, and work side by side. Best value: cheap agents whose work turns out well, such as for an overnight run. An agent always has to be strong enough and within its limits.">Priority <select id="${id}" data-prefer>${options(PREFER, S.project.prefer)}</select></label>` : "";
+/* How long an agent takes for a medium task, measured from its real ones. */
+function pace(s) {
+  if (!s) return '<span class="muted">Not known yet</span>';
+  const word = !s.ratio ? "" : s.ratio <= 0.7 ? "Fast, " : s.ratio >= 1.5 ? "Slow, " : "Average, ";
+  return `${word}${word ? "about" : "About"} ${s.minutes < 1 ? "1 min" : `${Math.round(s.minutes)} min`}<div class="small muted">${plural(s.n, "task")}</div>`;
+}
+/* Who plans, and where to change that. */
+function planning() {
+  if (!S.planning?.length) return "";
+  const names = S.planning.map((id) => who(byId(id)));
+  return `<p class="small muted">${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)} plan` : `${names[0]} plans`}${S.agents.length > names.length ? ", the others build" : ""}. <button class="link" data-act="planners">Change who plans</button></p>`;
+}
+/* Agents that haven't answered while the others have to wait for them. */
+function unanswered() {
+  const p = S.project, first = p?.phase === "proposing";
+  if (!first && p?.phase !== "agreeing") return { need: [], left: [] };
+  const need = S.agents.filter((a) => (S.planning ? S.planning.includes(a.id) : a.joined_at) && (first || a.id !== p.lead_id));
+  return { need, left: need.filter((a) => !S.answers.some((x) => x.rev === (first ? 0 : p.rev) && x.agent_id === a.id)) };
+}
+
+function drawWork() {
+  const p = S.project, parts = [];
+  const joined = S.agents.filter((a) => a.joined_at);
+  if (p.phase === "proposing" || p.phase === "agreeing") {
+    const { need, left } = unanswered();
+    parts.push(`<div class="card"><h2>${p.phase === "proposing" ? "The planning agents are suggesting how to do it" : "The agents are checking the plan"}</h2>
+      <p>${plural(need.length - left.length, "answer")} of ${need.length} in.${left.length ? " Waiting for:" : ""}</p>${left.length ? `<ul class="waits">${left.map((a) => { const d = doing(a); return `<li>${who(a)} <span class="${d.stuck ? "late" : "muted"}">${esc(d.text)}</span></li>`; }).join("")}</ul>` : ""}
+      ${planning()}${left.length && p.go_on ? `<p class="small muted">Swampnet goes on by itself without an agent that failed or was silent for ${plural(p.go_on, "minute")}.</p>` : ""}<div><button data-act="skip"${left.length && left.length < need.length && left.every((a) => doing(a).stuck) ? ' class="primary"' : ""}>Go on without the rest</button></div></div>`);
+  }
+  if (p.phase === "drafting") parts.push(`<div class="card"><h2>${esc(byId(p.lead_id)?.name)} is ${p.rev ? "changing" : "writing"} the plan</h2>${byId(p.lead_id) ? `<p class="${doing(byId(p.lead_id)).stuck ? "late" : "muted"}">It is ${esc(doing(byId(p.lead_id)).text)}.</p>` : ""}<p class="muted">No code is written until the plan is agreed.</p>${planning()}</div>`);
+  if (p.phase === "approval") {
+    const no = S.answers.filter((x) => x.rev === p.rev && x.kind === "object");
+    parts.push(`<div class="card call"><h2>Approve this plan?</h2>
+      <p>${no.length ? `${plural(no.length, "agent")} still ${no.length === 1 ? "objects" : "object"}: ${no.map((x) => `${who(byId(x.agent_id))}: ${esc(x.body)}`).join("; ")}` : "The agents agree with it."} You can open a task to change who does it.</p>
+      ${p.rules || p.guides.length ? `<div class="stack">${rulesField(p, "plan-rules")}<div><button data-act="save-rules">Save the rules</button></div></div>` : ""}
+      <div class="row"><button class="primary" data-act="plan-ok">Approve and start building</button></div>
+      <label class="sr" for="plan-note">What to change</label><textarea ${draftAttr("plan-note")} rows="2" placeholder="${no.length ? "Or have the objections fixed, and add anything else to change" : "Or say what should change"}"></textarea>
+      <div><button data-act="plan-back">Send back to ${esc(byId(p.lead_id)?.name)}</button></div></div>`);
+  }
+  for (const q of S.questions) {
+    const votes = q.votes.map((v) => `<p class="text">${who(S.agents.find((a) => a.name === v.name))} says ${v.vote}${v.why ? `: ${esc(v.why)}` : ""}</p>`).join("");
+    parts.push(q.status !== "human" ? `<div class="card"><h3>Question ${q.num}, ${q.status === "revise" ? "being improved" : "being answered"}</h3><p class="text">${who(byId(q.asker_id))}: ${esc(q.body)}</p>${votes}</div>`
+      : `<div class="card call"><h2>Question ${q.num} is waiting for you</h2><p class="text">${who(byId(q.asker_id))}: ${esc(q.body)}</p>${votes}
+      <label class="sr" for="q-${q.id}">Your answer</label><textarea ${draftAttr(`q-${q.id}`)} rows="2" placeholder="Your answer"></textarea>
+      <div class="row"><button class="primary" data-act="q-answer" data-id="${q.id}">Send answer</button><button data-act="q-ok" data-id="${q.id}">Go with ${esc(byId(q.asker_id)?.name || "the suggestion")}</button></div></div>`);
+  }
+  for (const r of S.passes) {
+    const mine = r.status === "human" || !r.reviewer_id, rev = byId(r.reviewer_id);
+    parts.push(`<div class="card ${mine ? "call" : ""}"><h3>Review ${r.num}${mine ? " needs you" : ""}</h3>
+      <p>Checks tasks ${r.tasks.join(", ")} together. ${mine ? (r.notes ? esc(r.notes) : "No other agent can do it. Open the tasks to see their changes.") : `${who(rev)} is doing it.`}</p>
+      <div class="row">${mine ? `<button class="primary" data-act="pass-ok" data-id="${r.id}">I checked it, it's fine</button>` : ""}<button data-act="pass-skip" data-id="${r.id}">Skip this review</button>
+      <select data-pass="${r.id}" id="pass-${r.id}" aria-label="Who does review ${r.num}">${rev && !mine ? "" : '<option value="">Give it to...</option>'}${options(S.agents.filter((a) => a.joined_at).map((a) => [a.id, a.name]), mine ? "" : r.reviewer_id)}</select></div></div>`);
+  }
+  const groups = [["Needs you", ["stuck"]], ["Declined, another agent is asked", ["refused"]], ["Being built", ["doing", "changes", "testing"]], ["Being checked", ["review"]], ["Up next", ["todo"]], ["Proposed tasks", ["planned"]], ["Finished", ["done"]], ["Undone", ["undone"]]];
+  if (p.phase === "building" || p.phase === "finished") parts.push('<div class="head"><h2>Tasks</h2><div class="row">' + prefer("prefer-tasks") + '<button data-act="add-task">Add task</button></div></div>');
+  for (const [title, states] of groups) {
+    const list = S.tasks.filter((t) => states.includes(t.status));
+    if (list.length) parts.push(`<div class="group"><h3>${title}</h3>${list.map(taskRow).join("")}</div>`);
+  }
+  $("work").hidden = !parts.length;
+  put($("work"), parts.join(""));
+}
+
+const STATES = { planned: ["", ""], todo: ["Ready", ""], doing: ["Working", "go"], changes: ["Fixing", "go"], testing: ["Running tests", "go"], review: ["In review", "go"], stuck: ["Needs you", "call"], refused: ["Declined", ""], done: ["Done", ""], undone: ["Undone", ""] };
+function taskRow(t) {
+  const [label, cls] = STATES[t.status], rev = byId(t.reviewer_id);
+  return `<button class="task" data-act="task" data-id="${t.id}"><span class="num">${t.num}</span><span class="title">${esc(t.title)}</span><span class="state ${cls}">${t.blocked ? "Waiting" : t.status === "done" && !t.checked ? "Done, not checked yet" : label}</span>
+    <span class="sub">${who(byId(t.owner_id))}${t.status === "review" && rev ? `, checked by ${who(rev)}` : ""}${t.status === "refused" ? ` declined it, ${who(byId(t.asked_id))} is asked` : ""}${t.blocked ? `, ${esc(t.blocked)}` : ""}${t.status === "planned" ? `, ${t.difficulty}${t.risky ? ", risky" : ""}` : ""}<br>${esc(t.files.join(", "))}</span></button>`;
+}
+
+function localTime(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000);
+  return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+const clockAt = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const dayAt = (t) => `${DAYS[new Date(t * 1000).getDay()]} ${clockAt(t)}`;
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const live = (a) => S.openrouter?.on && a.name.startsWith("OpenRouter");      // its numbers come from OpenRouter itself
+/* The choice shown for when an account resets: "", "day", "week-1" (Monday) or "month". */
+const repeats = (a) => { const every = (a.every || "").split(" ")[0]; return every === "week" ? `week-${new Date(a.cycle_at * 1000).getDay()}` : every; };
+/* What to save when that choice or its time changes. */
+function resetTime(a, choice, time) {
+  const [every, day] = choice.split("-"), now = new Date(S.now * 1000);
+  if (!every || every === "month") return { every, resets_at: time.length > 5 ? new Date(time).getTime() / 1000 : null };
+  const at = new Date(now), [h, m] = (time.slice(-5) || "00:00").split(":");
+  at.setHours(+h, +m, 0, 0);
+  if (every === "week") at.setDate(at.getDate() + (+day - at.getDay() + 7) % 7);
+  if (at <= now) at.setDate(at.getDate() + (every === "week" ? 7 : 1));
+  return { every, resets_at: at.getTime() / 1000 };
+}
+function resetCell(a, soon) {
+  const choice = repeats(a), at = a.cycle_at || a.resets_at, clock = choice === "day" || choice.startsWith("week"), name = esc(a.name);
+  const attrs = `id="reset-${a.id}" data-reset="${a.id}" aria-label="When ${name} resets"`;
+  return `<div class="row"><select id="every-${a.id}" data-every="${a.id}" aria-label="How often ${name} resets">${options([["", "On a date"], ["day", "Every day"], ...[1, 2, 3, 4, 5, 6, 0].map((d) => [`week-${d}`, `Every ${DAYS[d]}`]), ["month", "Every month"]], choice)}</select>
+    ${clock ? `<input type="time" ${attrs} value="${localTime(at).slice(-5)}">` : `<input type="datetime-local" ${attrs} value="${localTime(at)}">`}</div>
+    ${a.cycle_at && a.resets_at && a.resets_at < a.cycle_at ? `<div class="small muted">A shorter limit ${until(a.resets_at)}</div>` : ""}${soon ? '<div class="small">Resets soon, so it gets work first</div>' : ""}`;
+}
+/* What is left is worked out from the last number and the work since then. */
+const guessed = (a, k = "") => a[`${k}spent`] > 0 && a[`${k}read`] != null && !["app", "plan"].includes(a[`${k}source`]);
+function estimate(a, k, at) {
+  const left = Math.round(k ? a.short_left : a.left_pct);
+  return `<strong>About ${left}%, an estimate.</strong> It was ${Math.round(a[`${k}read`])}% ${ago(at)}, before ${a[`${k}spent`] < 1.5 ? "a little work" : "some work"} here${a[`${k}rate`] == null ? ". How much a task takes is a guess until you type a new number" : ""}. <button class="link" data-act="right-number" data-id="${a.id}" data-field="${k ? "short_left" : "left_pct"}">It's right</button>`;
+}
+function usageSource(a) {
+  const was = a.was != null ? ` It was ${Math.round(a.was)}% before.` : "", asked = a.unsure && a.source !== "agent" ? ` ${esc(a.unsure)} was asked but couldn't see it.` : "";
+  if (!a.updated_at) return "Not filled in yet." + asked;
+  if (a.left_pct == null) return a.source === "reset" ? `Reset ${ago(a.updated_at)}. How much is left isn't known yet.${was}` : `Cleared ${ago(a.updated_at)}.${asked}`;
+  if (guessed(a)) return estimate(a, "", a.updated_at);
+  return { app: `Read from the app ${ago(a.updated_at)}.`, plan: `Read from the app ${ago(a.updated_at)}.`, agent: `${esc(a.unsure || "An agent")} said this ${ago(a.updated_at)}.`, limit: `Its app said ${ago(a.updated_at)} that the limit was reached.`, reset: `Reset ${ago(a.updated_at)}.${was}` }[a.source] || `Typed in ${ago(a.updated_at)}.` + asked;
+}
+
+/* Antigravity can't tell what is left, so the owner is reminded when a number is missing or a day old. */
+function typeIt(a, at) {
+  const google = [...S.team, ...S.agents].some((m) => m.account_id === a.id && m.family === "gemini" && !(m.model || "").includes("/"));
+  return google && !live(a) && !(S.now - at < 86400) ? `<div class="small late">Antigravity can't report this. Please type in ${at ? "today's number" : "the number"} from its usage page.</div>` : "";
+}
+function shortSource(a) {
+  if (!a.short_at) return "Leave it empty if the plan has none.";
+  if (a.short_source === "limit" && !a.short_left) return `Its app said ${ago(a.short_at)} that the limit was reached.`;
+  if (guessed(a, "short_")) return estimate(a, "short_", a.short_at);
+  return `${{ app: "Read from the app", agent: "An agent said this", reset: "Reset" }[a.short_source] || (a.short_left == null ? "Cleared" : "Typed in")} ${ago(a.short_at)}.`;
+}
+function drawUsage() {
+  const el = $("view-usage"); el.className = "page";
+  const rows = S.accounts.map((a) => {
+    const soon = a.left_pct >= 20 && a.resets_at > S.now && a.resets_at - S.now < 86400 && a.policy !== "save";
+    const name = esc(a.name), one = live(a), span = one ? "" : ' rowspan="2"', every = repeats(a);
+    const box = (f, label, usual) => `<label class="row lim"><span>${label}</span><input type="number" min="0" max="100" id="${f}-${a.id}" data-account="${a.id}" data-field="${f}" value="${a[f] ?? ""}" placeholder="${usual}" aria-label="${label}, percent left on ${name}"> %</label>`;
+    const cell = (f, low) => `<td><span class="row lim"><input type="number" min="0" max="100" step="any" id="${f}-${a.id}" data-account="${a.id}" data-field="${f}" value="${a[f] ?? ""}" aria-label="Percent left of ${name}'s ${f === "short_left" ? "5-hour" : "longer"} limit"> %</span></td><td>${low}</td>`;
+    return `<tr${one ? "" : ' class="more"'}><td${span}><strong>${name}</strong>${one ? "" : `<div><button class="after" data-act="has-reset" data-id="${a.id}" title="Sets its limits to 100%. The usual reset day stays the same.">It has reset</button></div>`}</td>
+      <td style="min-width:200px">${one ? (a.name === "OpenRouter" ? "Spending" : "Requests") : every === "day" ? "Daily" : every === "month" ? "Monthly" : "Weekly"}<div class="small muted">${usageSource(a)}</div>${typeIt(a, a.updated_at)}</td>${cell("left_pct", (one ? "" : box("soft_at", "Save below", 20)) + box("stop_at", "Stop at", 5))}
+      <td>${one ? `<span class="small">${a.resets_at ? `It ${until(a.resets_at)}` : "No reset"}</span>` : resetCell(a, soon)}</td>
+      <td${span}><select id="policy-${a.id}" data-account="${a.id}" data-field="policy" aria-label="How to spend ${name}">${options([["save", "Save it"], ["normal", "Normal"], ["spend", "Spend it first"]], a.policy)}</select></td></tr>
+      ${one ? "" : `<tr><td>5-hour<div class="small muted">${shortSource(a)}</div></td>${cell("short_left", box("short_stop", "Pause at", 10))}
+      <td><input type="time" id="short-${a.id}" data-short="${a.id}" value="${localTime(a.short_resets).slice(-5)}" aria-label="When ${name}'s 5-hour limit resets">${a.short_resets ? `<div class="small muted">It ${until(a.short_resets)}</div>` : ""}</td></tr>`}`;
+  });
+  const team = S.agents.map((a) => `<tr><td>${who(a)}<div class="small muted">${esc(modelName(a))}</div></td><td>${a.strength} of 5</td><td>${{ free: "Free", low: "Low", medium: "Medium", high: "High" }[a.cost]}</td><td>${pace(a.speed)}</td>
+    <td>${esc(account(a)?.name || "None")}</td><td><button data-act="agent" data-id="${a.id}">Edit</button></td></tr>`);
+  put(el, `<div class="inner"><div class="stack"><div class="head"><h2>Usage left</h2><button data-act="add-agent">Add an account</button></div><p class="muted">An account is a name you give an agent, to count its usage. To add one, add an agent to your team and type a new account name.</p><p class="muted">Copy these numbers from each app's usage page. Claude Code fills in its own when a watcher starts it, and OpenRouter always does. Where a plan has both a weekly and a 5-hour limit, fill in both. Swampnet uses them to decide who gets each new task. An account with usage that resets within a day is used up first.</p>
+    <p class="muted">Where the app can't say what is left, such as Antigravity, Swampnet lowers your last number a little with each task and calls it an estimate. Each time you type a new number, it learns how much its tasks really take. It can't see what you use the app for yourself, so type a new number now and then. An old one counts for less. At its reset time, an account goes back to 100%. Choose a day under <strong>Resets</strong> to repeat it every week. The 5-hour limit does this by itself, five hours later at most. If a provider resets your usage early, press <strong>It has reset</strong>.</p>
+    <p class="muted"><strong>Save below</strong>: under this, the agent only gets work that nobody else is strong enough for, unless its usage resets within a day. <strong>Stop at</strong>: it finishes the task it is on and gets nothing new until the reset. <strong>Pause at</strong>: the same for the 5-hour limit, so it's back within hours. A bigger task also goes to someone else when it may not fit in what's left of the 5 hours. Others take over waiting tasks and reviews if they are strong enough.</p>
+    <p class="muted">All of this counts in every project. For apps that don't report their usage, it only works as well as the numbers you type.</p>
+    <div class="scroll">${rows.length ? `<table class="table"><thead><tr><th>Account</th><th>Limit</th><th>Left</th><th>When it runs low</th><th>Resets</th><th>How to spend it</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : '<p>No accounts yet. Edit an agent and give it an account name.</p>'}</div></div>
+    ${openRouterUsage(S.openrouter)}
+    <div class="stack"><h2>What each agent is good for</h2><p class="muted">Strength decides how hard a task it can take. Cost breaks ties, so easy work goes to cheaper agents. Speed is the time for a medium task, measured from real tasks and their size. Waiting, stopped projects and failures don't count. Agents are compared after 2 tasks each.</p><div class="scroll"><table class="table"><thead><tr><th>Agent</th><th>Strength</th><th>Cost</th><th>Speed</th><th>Account</th><th></th></tr></thead><tbody>${team.join("")}</tbody></table></div></div></div>`);
+}
+
+function drawReviews() {
+  const el = $("view-reviews"); el.className = "page";
+  const pairs = S.pairings.map((x) => `<tr><td><span class="fam" style="${color(x.reviewer_family)}">${esc(famName(x.reviewer_family))}</span> checking <span class="fam" style="${color(x.author_family)}">${esc(famName(x.author_family))}</span></td>
+    <td>${x.total}</td><td>${x.caught}</td><td class="wide"><div class="meter"><i style="width:${Math.round(100 * x.caught / x.total)}%"></i></div></td></tr>`);
+  const log = [...S.reviews].reverse().map((r) => { const t = S.tasks.find((t) => t.id === r.task_id); return `<tr><td>${t ? `Task ${t.num}` : ""}</td><td>${esc(r.reviewer)} on ${esc(r.author)}</td><td>${{ approve: "Approved", reject: "Sent back", unsure: "Not sure" }[r.verdict]}</td><td class="wide text">${esc(r.notes)}</td></tr>`; });
+  const of = ([good, n]) => (n ? `${good} of ${n}` : "None yet");
+  const models = S.scoreboard.authors.map((m) => `<tr><td><span class="fam" style="${color(m.family)}">${esc(m.model === m.family ? famName(m.model) : m.model)}</span></td>
+    <td class="wide">${m.n ? `${m.good} of ${plural(m.n, "task")}<div class="meter"><i style="width:${Math.round(100 * m.good / m.n)}%"></i></div>` : "None yet"}</td>
+    <td>${of(m.tests)}</td><td>${of(m.reviews)}</td><td>${m.undone}</td><td>${pace(m.speed)}</td><td>${m.trusted ? "Now and then" : "Straight away"}</td></tr>`);
+  const judges = S.scoreboard.reviewers.map((m) => `<tr><td><span class="fam" style="${color(m.family)}">${esc(m.model === m.family ? famName(m.model) : m.model)}</span></td>
+    <td>${m.total}</td><td>${m.found}</td><td>${m.overruled}</td><td>${m.unsure}</td></tr>`);
+  put(el, `<div class="inner"><div class="stack"><h2>How each model's work turns out</h2><p class="muted">First tries only, across all your projects. Swampnet uses this to choose who gets a task once a model has 3 or more. A model's work is checked straight away until 3 of its tasks have been reviewed, and again if 2 of its last 5 were sent back.</p>
+    ${models.length ? `<div class="scroll"><table class="table"><thead><tr><th>Model</th><th>Went well first time</th><th>Passed tests</th><th>Passed review</th><th>Undone by you</th><th>Speed</th><th>Its work is checked</th></tr></thead><tbody>${models.join("")}</tbody></table></div>` : "<p>No finished tasks yet.</p>"}</div>
+    ${judges.length ? `<div class="stack"><h2>Who finds real problems</h2><p class="muted">Overruled means you approved work that the reviewer had sent back.</p><div class="scroll"><table class="table"><thead><tr><th>Reviewer</th><th>Tasks reviewed</th><th>Sent back</th><th>Overruled</th><th>Not sure</th></tr></thead><tbody>${judges.join("")}</tbody></table></div></div>` : ""}
+    <div class="stack"><h2>Which pairings catch mistakes</h2><p class="muted">Counted across all your projects.</p>
+    ${pairs.length ? `<div class="scroll"><table class="table"><thead><tr><th>Pairing</th><th>Reviews</th><th>Sent back</th><th>Share sent back</th></tr></thead><tbody>${pairs.join("")}</tbody></table></div>` : "<p>Nothing has been reviewed yet.</p>"}</div>
+    ${S.decisions.length ? `<div class="stack"><h2>Decisions in this project</h2><p class="muted">Design questions that were settled, including those the agents settled without you.</p><div class="scroll"><table class="table"><thead><tr><th>Question</th><th>Asked by</th><th>What was suggested</th><th>How it was settled</th></tr></thead><tbody>${S.decisions.map((q) => `<tr><td>${q.num}</td><td>${who(byId(q.asker_id))}</td><td class="wide text">${esc(q.body)}</td><td>${esc(q.decision)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+    ${log.length ? `<div class="stack"><h2>Reviews in this project</h2><div class="scroll"><table class="table"><thead><tr><th>Task</th><th>Who</th><th>Result</th><th>What they said</th></tr></thead><tbody>${log.join("")}</tbody></table></div></div>` : ""}</div>`);
+}
+
+/* ---- dialogs ---- */
+
+function show(kind, id) {
+  for (const k of Object.keys(drafts)) if (k.startsWith("d-")) delete drafts[k];
+  open = { kind, id }; undoing = null;
+  $("dialog").dataset.kind = kind;
+  $("dialog-body")._html = null;
+  drawDialog();
+  if (!$("dialog").open) $("dialog").showModal();
+  $("dialog").scrollTop = 0;
+}
+const close = () => $("dialog").close();
+const closeRow = (main) => `<div class="row">${main}<button type="button" class="plain" data-act="close">Close</button></div>`;
+const field = (label, control, hint = "") => `<label class="field"><span>${label}</span>${control}${hint ? `<span class="small muted" style="font-weight:400">${hint}</span>` : ""}</label>`;
+
+const onTeam = {
+  claude: () => S.team.some((m) => m.family === "claude"), antigravity: () => S.team.some((m) => m.family === "gemini"),
+  card: (c) => S.team.some((m) => m.card === c.card || (m.runs_on === "launchpad" && !m.card && `${c.name} ${c.card} ${c.family}`.toLowerCase().includes(m.family))),
+};
+const THERE = "If a copy of this project is there already, type its folder and only what differs is sent. Files there that differ are moved to .swampnet in that folder, and files the project doesn't have are left alone.";
+const thereField = (m) => field(`Folder on ${esc(m.connected ? m.machine : "the other computer")}`, `<input name="there-${m.id}" ${draftAttr(`d-there-${m.id}`)} placeholder="Optional, such as ~/projects/my-app">`, THERE);
+/* For agents in an app the owner has open, where that app's own setting decides. */
+const LESS_ASKING = {
+  claude: "In Claude Code, press Shift+Tab until it says auto mode, or pick Auto in the mode menu.",
+  gemini: "In Antigravity, choose the Auto preset under its permission settings. In its command line, press Shift+Tab until it says auto. On Windows that needs Windows 11 24H2 or newer.",
+};
+const SHARE = [["private", "Files with passwords and keys", "Such as .env and .pem. The agent there can read them, and so can the company behind its model. Between computers they are only encrypted by your private network, such as ZeroTier."],
+  ["links", "Links and shortcut folders", "What they lead to is copied, also from outside the project folder. Changes made there don't come back."],
+  ["folders", "Folders that tools make, such as node_modules, venv and build", "Ones made on Windows often don't work on Linux. If that computer already has its own, it keeps it. Changes made there don't come back."],
+  ["git", "The .git folder", "The project's history, and any sign-in saved in it. Commits made there stay there, so this PC's history can't be damaged."]];
+/* What an agent on another computer doesn't get. */
+function leftOut() {
+  const out = S.project.left_out, list = (xs) => xs.map((x) => `<code>${esc(x)}</code>`).join(", ");
+  if (!out || !out.files.length && !out.folders.length) return "";
+  return `<details><summary>What isn't copied there</summary><p>To copy these too, open Settings and look under Other computers.</p>${out.files.length ? `<p>Files that may hold passwords or keys, links, and files that couldn't be read: ${list(out.files)}${out.more ? ` and ${out.more} more` : ""}</p>` : ""}
+    ${out.folders.length ? `<p>Folders that tools make again by themselves: ${list(out.folders)}</p>` : ""}</details>`;
+}
+const setupBox = (k, l, note = "", have = false) => `<label class="check"><input type="checkbox" name="agent" value="${esc(k)}" ${draftAttr(`d-a-${esc(k)}`)}${have ? " checked disabled" : ""}> <span>${esc(l)} <span class="small muted">${have ? "on your team" : note}</span></span></label>`;
+function setupChoices() {
+  const pad = local?.launchpad.models || [], apps = local?.apps, missing = (app) => apps && !apps[app] ? "its command isn't installed here yet, and the desktop app doesn't include it" : "";
+  return [setupBox("claude", "Claude Code", missing("claude"), onTeam.claude()), setupBox("antigravity", "Antigravity", missing("agy"), onTeam.antigravity()),
+    ...pad.map((m) => setupBox(`pad:${m.card}`, m.name, m.context && m.context < 65536 ? `on this computer, remembers only ${Math.round(m.context / 1024)}K` : "on this computer", onTeam.card(m))),
+    ...(S.openrouter ? [setupBox("local", pad.length ? "Another local model" : "A model on this computer", local?.servers.length ? `from ${esc(local.servers.map((x) => x.name).join(" or "))}` : "from Ollama, LM Studio or similar"),
+    setupBox("openrouter", "Models from OpenRouter", "free and cheap ones, such as DeepSeek"), setupBox("zai", "Z.AI plan", "GLM")] : [])].join("");
+}
+/* Who works on the new project. Everyone, or whoever was ticked last time. */
+function pickChoices() {
+  const last = JSON.parse(localStorage.picked || "null");
+  return S.team.map((m) => `<label class="check"><input type="checkbox" name="member" value="${m.id}" ${draftAttr(`d-m-${m.id}`)}${!last || last.includes(m.id) ? " checked" : ""}> <span>${who(m)} <span class="small muted">${aboutMate(m)}</span></span></label>${m.machine ? thereField(m) : ""}`).join("");
+}
+const aboutMate = (m) => [esc(modelName(m)), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : "on this computer"].filter(Boolean).join(", ");
+const whereField = (m) => S.remote ? field("Where it runs", `<select name="elsewhere" ${draftAttr("d-elsewhere")}>${options([["", "On this computer"], ["1", "On another computer, with the account that is signed in there"]], m?.machine ? "1" : "")}</select>`) : "";
+const teamList = () => `<div class="offers">${S.team.map((m) => `<div class="offer" style="${color(m.family)}"><div>${who(m)}<div class="small muted">${aboutMate(m)}</div></div>
+      <div class="row"><select data-mate-wake="${m.id}" id="wake-${m.id}" aria-label="How ${esc(m.name)} starts">${options([["watcher", "Starts by itself"], ["self", "I paste its message"]], m.wake)}</select>
+      ${m.machine && !m.connected ? `<button type="button" data-act="mate" data-id="${m.id}">Set it up</button>` : ""}<button type="button" data-act="mate" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button></div></div>`).join("") || "<p>Nobody yet.</p>"}</div>
+    ${S.team.some((m) => m.family === "gemini" && m.wake === "watcher") ? `<p class="small muted">${AGY} To be on the safe side, choose "I paste its message".</p>` : ""}`;
+const HOW = [["watcher", "By itself, Swampnet starts it"], ["self", "I paste a message into its app"]];
+const AGY = "Antigravity starts through its command line, agy. Google's FAQ allows starting it from another tool, but forum replies in November 2026 said personal plans don't support that, and breaking Google's terms can get Antigravity access suspended.";
+
+// Does its watcher start it in OpenCode?
+const inOpenCode = (a) => a.watch?.includes(" watch opencode");
+const OPENCODE = "<strong>In OpenCode:</strong> version 2 goes on by itself when the wait command finishes. Everything stays in one conversation, which OpenCode shortens when it is full. For a model that remembers little, let Swampnet start it, so that each start is a new conversation. The agent uses the model you picked in OpenCode.";
+
+// The special things that an app can usually do. A model that runs in OpenCode has none.
+const usual = (f) => f.runs_on || (drafts["d-model"] ?? f.model ?? "").includes("/") ? "" : S.usual[drafts["d-family"] ?? f.family] || "";
+
+function agentFields(a, auto = true) {
+  const f = a || { family: "claude", ...S.families.claude };
+  return `<div class="two">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options([...Object.entries(NAMES).filter(([k]) => k !== "you"), ...(NAMES[f.family] ? [] : [[f.family, famName(f.family)]])], f.family)}</select>`)}
+      ${isOffer(f) && offers?.length ? field("Model", modelSelect(f)) : field("Model", `<input name="model" ${draftAttr("d-model")} value="${esc(f.model)}" placeholder="Opus, Sonnet, Haiku...">`)}</div>
+    ${isOffer(f) ? `${offers?.length ? `<p class="small muted">With another model, ${esc(f.name)} keeps its name.</p>` : ""}${effortField(f)}` : ""}
+    <div class="three">${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, f.strength)}</select>`)}
+      ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options([["free", "Free"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]], f.cost)}</select>`)}
+      ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(a ? account(a)?.name : "")}" placeholder="Any name" autocomplete="off">`)}</div>
+    <p class="small muted">The account is only a name for counting usage. Agents with the same name share one figure on the Usage page. Leave it empty for free models. Which sign-in an agent really uses is the one in its own app, on the computer where it runs.</p>
+    ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(f.skills || "")}" placeholder="${esc(usual(f) || "Nothing special")}">`, "Special things that others may not be able to do, separated by commas. Leave it empty for the usual ones of its app, or type none.")}
+    ${field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(auto ? HOW : [["watcher", "Swampnet's watcher starts it"], HOW[1]], a ? f.wake : "watcher")}</select>`,
+      auto ? "By itself means that Swampnet runs Claude Code, Antigravity or OpenCode out of sight when there's work, and gives it the first message. That needs the app's command line, signed in." : "Turn on automatic mode in Settings to have Swampnet start agents out of sight.")}
+    <p class="small muted">${AGY}</p>`;
+}
+
+const abilities = () => [...new Set(S.agents.filter((a) => a.joined_at && !a.aside).flatMap((a) => a.can.map((x) => x.toLowerCase())))];
+
+const dollars = (n) => n == null ? "?" : `$${n < 0.1 && n > 0 ? n.toFixed(3) : n.toFixed(2)}`;
+const room = (n) => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1000)}K`;
+
+const offer = (name, about, attrs, again) => `<div class="offer"><div><strong>${esc(name)}</strong><div class="small muted">${esc(about)}</div></div><button type="button" ${attrs} aria-label="Add ${esc(name)}">${again ? "Add another" : "Add"}</button></div>`;
+
+/* A Launchpad model to add: which of its presets, the recommended one first, and how hard its tasks may be. */
+const presetOptions = (m, now) => options((m.presets || []).map((x) => [x.id, `${x.short}${x.id === m.profile && m.presets.length > 1 ? " (recommended)" : ""}${x.about ? `, ${x.about}` : ""}`]), now || m.profile);
+const presetWhy = (m) => `${m.presets.length > 1 && !m.tight ? `<strong>${esc(m.presets[0].short)}</strong> is recommended. ` : ""}${esc(m.why || "")}`;
+const STRENGTHS = [[1, "1, small jobs only"], [2, "2, easy tasks"], [3, "3, medium tasks"], [4, "4, hard tasks"], [5, "5, the hardest"]];
+function padModel(m) {
+  const k = esc(m.card), again = onTeam.card(m), n = (m.presets || []).length;
+  return `<div class="offer pad"><div><strong>${esc(m.name)}</strong> <span class="small muted">Local Model Launchpad${m.tight ? ", tight fit" : ""}</span>
+    ${n ? `<div class="two">${field("Preset", `<select ${draftAttr(`d-preset-${k}`)}>${presetOptions(m)}</select>`)}${field("Strength", `<select ${draftAttr(`d-strong-${k}`)}>${options(STRENGTHS, m.strength)}</select>`)}</div>
+    <p class="small muted">${presetWhy(m)}</p>` : ""}</div>
+    <button type="button" data-act="local-add" data-card="${k}" aria-label="Add ${esc(m.name)}">${again ? "Add another" : "Add"}</button></div>`;
+}
+const padOf = (a) => a.runs_on === "launchpad" && local?.launchpad.models.find((m) => m.card === a.card && m.presets?.length);
+
+/* What OpenRouter's list says about an agent's model, once the list is here. */
+const LEVELS = [["hard", "Good for hard tasks", (m) => m.score != null && m.strength > 3], ["medium", "Good for medium tasks", (m) => m.score != null && m.strength === 3],
+  ["easy", "Good for easy tasks", (m) => m.score != null && m.strength < 3], ["unrated", "Not rated", (m) => m.score == null]];
+const levelOf = (m) => LEVELS.find(([, , is]) => is(m))[1] + (m.score == null ? "" : ` (score ${Math.round(m.score)})`);
+const priceOf = (m) => m.free ? "Free" : `${dollars(m.price_in)} in, ${dollars(m.price_out)} out per million tokens`;
+const isOffer = (a) => (a?.model || "").startsWith("openrouter/");
+const offerOf = (model) => (offers || []).find((m) => `openrouter/${m.id}` === model);
+const withOffer = (d) => offerOf(d.model) ? { ...d, context: offerOf(d.model).context } : d;
+const EFFORTS = { none: "Not at all", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Very high", max: "The most it can" };
+const effortField = (a) => {
+  const m = offerOf(drafts["d-model"] ?? a.model), now = drafts["d-effort"] ?? a.effort ?? "", can = [...new Set([...(m?.efforts || []), ...(now ? [now] : [])])];
+  return can.length ? field("How hard it thinks", `<select name="effort" ${draftAttr("d-effort")}>${options([["", `As the model does by itself${m?.effort ? ` (${(EFFORTS[m.effort] || m.effort).toLowerCase()})` : ""}`], ...can.map((e) => [e, EFFORTS[e] || e])], now)}</select>`, "More thinking gives better answers on hard tasks. It is slower, and costs more with paid models.") : "";
+};
+const modelSelect = (f) => {
+  const by = (a, b) => (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name), row = (m) => [`openrouter/${m.id}`, `${m.name}${m.free ? ", free" : `, ${dollars(m.price_in)} in, ${dollars(m.price_out)} out`}`];
+  return `<select name="model" ${draftAttr("d-model")}>${offerOf(f.model) ? "" : options([[f.model, `${modelName(f)}, not on the list any more`]], f.model)}${LEVELS.map(([, l, is]) => `<optgroup label="${l}">${options(offers.filter(is).sort(by).map(row), f.model)}</optgroup>`).join("")}</select>`;
+};
+
+function pickModel(o) {
+  const find = (drafts["d-find"] || "").toLowerCase().split(/\s+/).filter(Boolean), only = drafts["d-onlyfree"], level = LEVELS.find(([k]) => k === drafts["d-level"]);
+  const list = (offers || []).filter((m) => (!only || m.free) && find.every((w) => `${m.id} ${m.name}`.toLowerCase().includes(w)) && (!level || level[2](m)));
+  if (level && level[0] !== "unrated") list.sort((a, b) => b.score - a.score);
+  return `<div class="stack"><h2>Models from OpenRouter</h2>
+    <p class="small muted">${o.free_left != null ? `${o.free_left} of ${o.free_limit} free requests left today. One task can take dozens. ` : ""}${o.new ? "OpenRouter says you haven't bought credit yet, so paid models won't answer. " : ""}Some companies behind free models may train on what you send. You choose that in OpenRouter's privacy settings.</p>
+    <div class="row" style="flex-wrap:nowrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k} tasks`])], "")}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
+    <p class="small muted">The score is Artificial Analysis's intelligence index, and the level compares it with the best model. Not rated doesn't mean weak: most models have no score, also most free ones. Those start as medium, or easy if they're small. Swampnet also counts how well each one's own tasks go.</p>
+    <div class="offers">${offers ? list.slice(0, 60).map((m) => `<div class="offer"><div><strong>${esc(m.name)}</strong><div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div></div>
+      <button type="button" data-act="openrouter-add" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">${S.team.some((a) => a.model === `openrouter/${m.id}`) ? "Add another" : "Add"}</button></div>`).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
+    <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain danger" data-act="openrouter-forget" style="margin-left:auto">Remove the key</button></div></div>`;
+}
+
+function openRouterUsage(o) {
+  if (!o?.on) return "";
+  return `<div class="stack"><h2>OpenRouter</h2><p>${o.problem ? esc(o.problem) : `${o.free_left != null ? `${o.free_left} of ${o.free_limit} free requests left today. ` : ""}${dollars(o.today)} spent today.${o.cap != null ? ` The key has ${dollars(o.cap_left)} left of its ${dollars(o.cap)} limit.` : " The key has no spending limit of its own. You can set one on openrouter.ai."}`}</p>
+    ${field("Most to spend in a day, in dollars", `<input type="number" min="0" step="0.01" id="or-daily" style="width:110px" value="${o.daily ?? ""}" placeholder="No limit">`, "Swampnet checks about once a minute while these agents work, and ends their run when it is reached, even in the middle of a task. A limit on the key itself is the only one that can't be passed.")}</div>`;
+}
+
+const folderField = (id, name, label, value, example) => `<div class="field"><label for="${id}">${label}</label><div class="row" style="flex-wrap:nowrap"><input name="${name}" ${draftAttr(id)} value="${esc(value || "")}" required placeholder="${example}">${S.remote ? `<button type="button" data-act="browse" data-id="${id}">Browse</button>` : ""}</div></div>`;
+
+/* What every agent gets with each job: from the project's own documents, and from its lead or owner. */
+const rulesField = (p, id = "d-rules") => `${p.guides.map((g) => `<details><summary>Rules from ${esc(g.name)}</summary><pre tabindex="0"><span>${esc(g.rules)}</span></pre></details>`).join("")}
+  ${field("Rules for every agent", `<textarea name="rules" ${draftAttr(id)} rows="4" maxlength="4000" placeholder="One on each line">${esc(p.rules)}</textarea>`, `Every agent gets these word for word with each task and review.${p.guides.length ? " To change the ones from a file, edit that file." : ""}`)}`;
+
+const DIALOGS = {
+  "new-project": () => `<form data-form="new-project" class="stack"><h2>New project</h2>
+    ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus>`)}
+    ${field("Where it goes", `<select name="place" ${draftAttr("d-place")}>${options([["new", "A new folder in my main projects folder"], ["pick", "A folder I choose"]], "new")}</select>`)}
+    ${(drafts["d-place"] || "new") === "new" ? folderField("d-home", "home", "Main projects folder", S.home, "C:\\Projects") + `<p class="small muted">The project gets a new folder in there with its own name. Agents can stay open in the main folder: Swampnet tells each one where its project is.</p>`
+      : folderField("d-folder", "folder", "Project folder", "", "C:\\Projects\\my-app")}
+    <fieldset class="field" style="border:0;padding:0;margin:0"><span>Who works on it</span><div class="stack" style="gap:6px">${pickChoices()}</div>
+      <span class="small muted" style="font-weight:400"><button type="button" class="link" data-act="change-team">Change your team</button></span></fieldset>
+    ${field("Test command", `<input name="test_cmd" ${draftAttr("d-test")} placeholder="npm test">`, "Optional. Runs in the project folder after each task.")}
+    <label class="check"><input type="checkbox" name="ask_me" ${draftAttr("d-ask")} checked> Ask me before they start coding</label>
+    <label class="check"><input type="checkbox" name="ask_usage" ${draftAttr("d-askusage")}> Ask each agent how much usage it has left when it joins</label>
+    ${closeRow('<button class="primary">Create project</button>')}</form>`,
+
+  settings: () => {
+    const p = S.project, tabs = [["project", "This project"], ["team", "Team"], ["prefs", "Preferences"], ...(S.window ? [["window", "Window"]] : []), ...(S.remote ? [["devices", "Other devices"]] : [])];
+    const page = (k, html) => `<section${settingsTab === k ? "" : " hidden"}>${html}</section>`;
+    return `<form data-form="settings" class="settings"><nav class="set-tabs" aria-label="Settings">${tabs.map(([k, l]) => `<button type="button" data-act="settings-tab" data-id="${k}" aria-pressed="${settingsTab === k}">${l}</button>`).join("")}</nav>
+    <div class="set-pages">${page("project", `<div><h2>${esc(p.name)}</h2><p class="muted text">${esc(p.folder)}</p></div>
+      ${fold("s-basics", "Name and lead", field("Name", `<input name="name" ${draftAttr("d-name")} value="${esc(p.name)}">`) +
+        field("Lead", `<select name="lead_id" ${draftAttr("d-lead")}>${options([["", "Let Swampnet choose"], ...S.agents.map((a) => [a.id, a.name])], p.lead_by_you === 0 ? "" : p.lead_id)}</select>`, "The lead turns the suggestions into one plan.") + planning())}
+      ${fold("s-start", "How the agents start", `<label class="check"><input type="checkbox" name="auto" ${draftAttr("d-auto")}${p.auto ? " checked" : ""}> Automatic mode: Swampnet starts the agents by itself when there's work, with nothing to paste</label>
+        <p class="small muted">The same switch is next to the message box.</p>
+        <label class="check"><input type="checkbox" name="commands" ${draftAttr("d-commands")}${p.commands ? " checked" : ""}> Let agents run ordinary commands without asking</label>
+        <p class="small muted">Uses Claude Code's and Antigravity's own auto mode: they run what they judge safe, such as tests, and still refuse risky steps. Off, or where that mode isn't available, they may only edit files. It counts when Swampnet or a watcher starts them. OpenCode has no such check: it runs any command unless your OpenCode settings forbid it.</p>
+        <label class="check"><input type="checkbox" name="ask_usage" ${draftAttr("d-askusage")}${p.ask_usage ? " checked" : ""}> Ask each agent how much usage it has left when it joins</label><p class="small muted">Antigravity isn't asked, because it can't see its usage. Type its numbers in on the Usage page.</p>`)}
+      ${fold("s-fails", "When an agent fails or goes quiet", `<label class="check"><input type="checkbox" name="retry" ${draftAttr("d-retry")}${p.retry ? " checked" : ""}> Try a failed agent again by itself</label>
+        <p class="small muted">After 1 minute, then 3, 15 and 60. After three failures in a row it's set aside between tries: nobody waits for it, and its tasks go to others. After five it waits for you.</p>
+        ${field("Minutes until planning goes on without it", `<input name="go_on" type="number" min="0" max="1440" ${draftAttr("d-goon")} value="${p.go_on ?? 5}">`, "Counted once it has failed or gone silent and the others are done. An agent that is still busy isn't left out, and at least one answer is needed. 0 waits for as long as it takes. You still approve the plan as before.")}`)}
+      ${fold("s-rules", "Rules", rulesField(p))}
+      ${fold("s-checks", "Tests and reviews", field("Test command", `<input name="test_cmd" ${draftAttr("d-test")} value="${esc(p.test_cmd)}" placeholder="npm test">`, "Runs in the project folder after each task.") +
+        field("Check finished work", `<select name="review_every" ${draftAttr("d-every")}>${options([[1, "After every task"], [2, "Every 2 tasks"], [4, "Every 4 tasks"], [6, "Every 6 tasks"], [10, "Every 10 tasks"], [0, "Only at the end"]], p.review_every)}</select>`, "One agent checks the finished tasks together, and whatever is left at the end. Risky tasks, failed tests and models without a good record are checked straight away. Your tests still run on every task.") +
+        `<label class="check"><input type="checkbox" name="ask_me" ${draftAttr("d-ask")}${p.ask_me ? " checked" : ""}> Ask me before they start coding</label>
+        <label class="check"><input type="checkbox" name="ask_other" ${draftAttr("d-other")}${p.ask_other ? " checked" : ""}> When an agent declines a task, ask one other agent first</label>
+        <p class="small muted">It sees the first one's reason, and either takes the task or says that you should look. It is only asked once. Off, you decide every time. Declined tasks don't count as failed work.</p>`)}
+      ${fold("s-share", "Other computers", `<p class="small muted">Agents on other computers normally don't get these. Tick what they should get in this project.</p>` +
+        SHARE.map(([k, l, note]) => `<div><label class="check"><input type="checkbox" name="share" value="${k}" ${draftAttr(`d-share-${k}`)}${(p.share || "").split(" ").includes(k) ? " checked" : ""}> ${l}</label><p class="small muted">${note}</p></div>`).join("") +
+        `<p class="small muted">When you untick one, its copies are deleted there at the next update, except files that were changed there.</p>`)}
+      ${fold("s-handover", "Handover", `<label class="check"><input type="checkbox" name="handover" ${draftAttr("d-handover")}${p.handover ? " checked" : ""}> Write HANDOVER.md when the project is finished or an agent reaches its usage limit</label>
+        <div><button type="button" data-act="handover">Write it now</button></div>`)}`)}
+    ${page("team", `<h2>Your team</h2><p class="muted">For every project. Changes here apply at once.</p>${teamList()}<div class="row"><button type="button" data-act="add-mate">Add another agent or account</button><button type="button" class="plain" data-act="setup">Setup steps</button></div>`)}
+    ${page("prefs", `<h2>What you prefer</h2>${field("In every project", `<textarea name="preferences" ${draftAttr("d-prefs")} rows="14" placeholder="Simple over clever. Works offline. Ask me before adding a paid service.">${esc(S.preferences)}</textarea>`, "Agents read this before they suggest, plan or vote. Keep it short.")}`)}
+    ${S.window ? page("window", `<h2>Window</h2>${windowRow(S.window)}`) : ""}
+    ${S.remote ? page("devices", `<h2>Other devices</h2><p>${S.remote.url ? `On, at <code>${esc(S.remote.url)}</code>` : S.remote.problem ? esc(S.remote.problem) : "Off"}</p><p class="muted">Open Swampnet on your phone, or let agents on another computer join.</p><div><button type="button" data-act="remote">${S.remote.url ? "Change..." : "Set it up..."}</button></div>`) : ""}</div>
+    <div class="row set-foot">${["project", "prefs"].includes(settingsTab) ? '<button class="primary">Save</button>' : ""}<button type="button" class="plain" data-act="close">Close</button></div></form>`; },
+
+  remote: () => { const r = S.remote; return r && `<form data-form="remote" class="stack"><h2>Open from other devices</h2>
+    <p>Lets your phone or another computer reach this page. Anyone who gets in can direct agents that run code on this computer, so use a private network such as ZeroTier and a strong password.</p>
+    ${r.url ? `<p><strong>On.</strong> Open <code>${esc(r.url)}</code> on your other device.</p>` : r.problem ? `<p><strong>${esc(r.problem)}</strong></p>` : ""}
+    ${field("Network", `<select name="address" ${draftAttr("d-address")}>${options(addresses.map(([ip, n]) => [ip, `${n || "Network"} (${ip})`]), r.address)}</select>`)}
+    ${field(r.has_password ? "New password" : "Password", `<input type="password" name="password" ${draftAttr("d-password")} minlength="10" autocomplete="new-password"${r.has_password ? ' placeholder="Leave empty to keep the current one"' : " required"}>`, "At least 10 characters.")}
+    <label class="check"><input type="checkbox" name="agents" ${draftAttr("d-agents")}${r.agents ? " checked" : ""}> Let agents on other computers join</label>
+    <p class="small muted">Copies the project to that computer, except files that look like passwords or keys. Agents there can only change the files of the task they are doing. Turning this off disconnects them all.</p>
+    <p class="small muted">Windows may ask whether Python can use the network. Allow it on private networks only.</p>
+    <div class="row"><button class="primary">${r.on ? "Save" : "Turn on"}</button>${r.on ? '<button type="button" data-act="remote-off">Turn off</button>' : ""}<button type="button" class="plain" data-act="close">Close</button></div></form>`; },
+
+  model: (id) => { const a = byId(id), m = models; return a && m && `<form data-form="model" data-id="${id}" class="stack"><h2>Start ${who(a)}</h2>
+    <p>Loads the model with Local Model Launchpad, then starts the agent's watcher. This uses your graphics card.</p>
+    ${m.running ? `<div class="card call"><p><strong>${esc(m.running)}</strong> is running now.${m.ours ? "" : " It wasn't started from Swampnet, so stop it in Launchpad if you want a different one."}</p></div>` : ""}
+    ${field("Model", `<select name="profile" ${draftAttr("d-profile")}>${options(m.profiles.map((x) => [x.id, x.name + (x.id === m.best ? " (recommended)" : "") + (x.about ? `, ${x.about}` : "")]), m.profile)}</select>`, "Pick one that remembers 64K or more. OpenCode's own instructions already take about 16K. Only one local model can be loaded at a time.")}
+    ${field("Watcher opens", `<select name="watch" ${draftAttr("d-watch")}>${options([["opencode", "OpenCode"], ["goose", "Goose"], ["", "Nothing, I'll run it myself"]], m.watch)}</select>`)}
+    <label class="check"><input type="checkbox" name="agents" ${draftAttr("d-agents")}${m.agents ? " checked" : ""}> Let the other agents start it too</label>
+    <p class="small muted">They would use the model picked here, without asking you first.</p>
+    <div class="row"><button class="primary">Start</button><button type="button" data-act="model-save">Save without starting</button>${m.ours ? '<button type="button" data-act="model-stop">Stop the model</button>' : ""}<button type="button" class="plain" data-act="close">Close</button></div></form>`; },
+
+  setup: () => `<form data-form="setup" class="stack"><h2>Set up your agents</h2>
+    <p>You do this once. After that you only tick who works on each project. What do you have?</p>
+    <div class="stack" style="gap:6px">${setupChoices()}</div>
+    <p class="small muted">Next you pick the models, and see how each agent starts. You can add a second account or another computer there too.</p>
+    <div class="row"><button class="primary">Next</button><button type="button" class="plain" data-act="close">Not now</button></div></form>`,
+
+  team: () => `<div class="stack"><h2>Your team</h2><p class="muted">Pick from these for each project. Changes here count in the projects they are on.</p>
+    ${teamList()}
+    <div class="row"><button class="primary" data-act="next">Done</button><button data-act="add-mate">Add another agent or account</button><button class="plain" data-act="setup">Setup steps</button></div></div>`,
+
+  pick: () => { const here = S.agents.map((a) => a.name), left = S.team.filter((m) => !here.includes(m.name)); return `<div class="stack"><h2>Add to ${esc(S.project.name)}</h2>
+    ${left.length ? '<p class="small muted">Edit changes an agent for every project. To change it only here, add it and press Edit on its card.</p>' : ""}
+    <div class="offers">${left.map((m) => `<div class="offer"><div><strong>${esc(m.name)}</strong><div class="small muted">${aboutMate(m)}</div></div>
+      <div class="row"><button type="button" data-act="mate" data-back="pick" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button><button type="button" data-act="pick-one" data-id="${m.id}" aria-label="Add ${esc(m.name)}">Add</button></div></div>` + (m.machine ? thereField(m) : "")).join("") || "<p>Everyone on your team is on this project.</p>"}</div>
+    <div class="row"><button class="primary" data-act="close">Done</button><button data-act="add-mate" data-id="pick">Set up another agent</button></div></div>`; },
+
+  mate: (id) => { const m = mate(id); return m && `<form data-form="mate" data-id="${id}" class="stack"><h2>${who(m)}</h2>
+    ${m.machine ? `<div class="card${m.connected ? "" : " call"}">${m.connected ? `<p><strong>Connected</strong> on ${esc(m.machine)}. Projects start there by themselves when you pick ${esc(m.name)}. Keep its terminal open.</p>` : `<p><strong>Not connected.</strong> ${
+      !(S.remote?.url && S.remote.agents) ? 'First let other computers in: <button type="button" data-act="remote">Open from other devices...</button> and tick "Let agents on other computers join". Then come back here.'
+      : m.wake !== "watcher" ? "Because you paste its message, it is set up for each project: press <strong>Set it up</strong> on its card there."
+      : `On the Linux or Mac computer, install the app and sign in with the account it should use. Then run the setup command in a terminal there. It works for every project, now and later. <button type="button" data-act="copy-setup" data-id="${id}">Copy the setup command</button>`}</p>`}</div>` : ""}
+    ${padOf(m) ? field("Launchpad preset", `<select name="preset" ${draftAttr("d-preset")}>${presetOptions(padOf(m), m.profile)}</select>`, presetWhy(padOf(m))) : ""}${agentFields(m)}${whereField(m)}
+    <p class="small muted">This is for your team, so it counts in every project. To change it for one project only, press Edit on its card there.</p><div class="row"><button class="primary">Save</button><button type="button" class="plain" data-act="${mateBack}">Back</button><button type="button" class="plain danger" data-act="remove-mate" data-id="${id}" style="margin-left:auto">Remove from the team</button></div></form>`; },
+
+  "add-agent": () => `<form data-form="add-agent" class="stack"><h2>Add to your team</h2>${S.openrouter ? '<div class="row"><button type="button" data-act="local">A model on this computer...</button><button type="button" data-act="openrouter">One from OpenRouter...</button><button type="button" data-act="zai">The Z.AI plan...</button></div><p class="small muted">Or fill this in for Claude Code, Antigravity and others, also for a second account.</p>' : ""}
+    ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus placeholder="gemini-2">`, "Letters, numbers and dashes.")}${agentFields()}
+    ${whereField()}
+    <div class="row"><button class="primary">Add agent</button><button type="button" class="plain" data-act="next">Cancel</button></div></form>`,
+
+  planners: () => `<form data-form="planners" class="stack"><h2>Who plans</h2>
+    <p>These agents suggest how to do the work and check the plan. The others only build and review, which saves time and usage.</p>
+    <p class="muted">Normally that's every agent with strength 4 or 5. If none of those is available, the strongest one plans.</p>
+    <div>${S.agents.map((a) => `<label class="check"><input type="checkbox" name="planner" value="${a.id}"${(S.project.planners.length ? S.project.planners : S.planning).includes(a.id) ? " checked" : ""}> ${who(a)} <span class="small muted">strength ${a.strength} of 5${a.joined_at ? "" : ", not joined yet"}</span></label>`).join("")}</div>
+    <div class="row"><button class="primary">Save</button>${S.project.planners.length ? '<button type="button" data-act="planners-auto">Let Swampnet choose</button>' : ""}<button type="button" class="plain" data-act="close">Cancel</button></div></form>`,
+  rename: (id) => `<form data-form="rename" data-id="${id}" class="stack"><h2>Rename project</h2>
+    ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus value="${esc(S.projects.find((x) => x.id === id)?.name)}">`, "Its folder keeps its name.")}${closeRow('<button class="primary">Rename</button>')}</form>`,
+
+  "delete-project": () => deleting && `<form data-form="delete-project" class="stack"><h2>Delete ${esc(deleting.name)}?</h2>
+    <p>Its conversation, tasks and undo copies are deleted from Swampnet for good, and its agents are stopped. To keep them, archive it instead.</p>
+    ${!deleting.there ? "<p>Its folder is gone already.</p>" : deleting.refuse ? `<p>The files in <code>${esc(deleting.folder)}</code> stay, because Swampnet won't delete that folder: ${esc(deleting.refuse)}</p>`
+      : !S.openrouter ? `<p>The files in <code>${esc(deleting.folder)}</code> stay. You can only delete those on the computer that runs Swampnet.</p>`
+      : `<label class="check"><input type="checkbox" name="files" ${draftAttr("d-files-too")}> Also move the project's folder to the Recycle Bin</label>
+      <p class="small muted"><code>${esc(deleting.folder)}</code><br>${deleting.all ? "" : "More than "}${plural(deleting.files, "file")}, ${bytes(deleting.size)}. That is everything in it, also what was there before Swampnet. If it's too big for the Recycle Bin, Windows asks you before deleting it for good.</p>`}
+    ${deleting.copies.length ? `<p>These copies on other computers stay, so delete them there yourself: ${deleting.copies.map((c) => `<code>${esc(c.folder)}</code> on ${esc(c.machine)}`).join(", ")}</p>` : ""}
+    <div class="row"><button class="danger">Delete project</button><button type="button" class="plain" data-act="close">Cancel</button></div></form>`,
+
+  local: () => S.openrouter && `<div class="stack"><h2>Models on this computer</h2><p class="muted small">OpenCode runs them as agents, so install that first.${local && !local.apps.opencode ? " It wasn't found on this computer." : ""}</p>
+    ${local ? `<div class="offers">${local.launchpad.models.map(padModel).join("")}
+      ${local.servers.flatMap((x) => x.models.map((m) => offer(m, x.name, `data-act="local-add" data-server="${esc(x.url)}" data-model="${esc(m)}"`, S.team.some((a) => a.model === `local/${m}` && a.runs_on === x.url)))).join("")}</div>
+      ${local.launchpad.models.length || local.servers.length ? "" : "<p>Nothing was found. Start Ollama, LM Studio or Local Model Launchpad, then press Look again.</p>"}
+      ${local.servers.length ? field("How much they remember, in tokens", `<select ${draftAttr("d-context")}>${options([[32768, "32K"], [65536, "64K"], [131072, "128K"], [262144, "256K"]], 65536)}</select>`, "For models that aren't from Launchpad. Set the same size in that app, because Swampnet can't. Ollama may start with only 4K. Agents need 64K or more to work well: OpenCode's own instructions take about 16K.") : ""}` : "<p>Looking...</p>"}
+    <form data-form="server" class="row"><input name="address" ${draftAttr("d-address")} required placeholder="Another server, like http://192.168.1.5:1234" aria-label="Another server's address" style="flex:1"><button>Add server</button></form>
+    ${(local?.typed || []).map((x) => `<div class="row small"><code>${esc(x)}</code><button type="button" class="link" data-act="local-forget" data-id="${esc(x)}">Forget it</button></div>`).join("")}
+    <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" data-act="local-look">Look again</button></div></div>`,
+
+  zai: () => `<form data-form="zai" class="stack"><h2>Your Z.AI plan</h2>
+    <p>For the GLM Coding Plan. OpenCode runs it, which Z.AI lists as a supported tool. The plan is for your own use only.</p>
+    <p><strong>1.</strong> Get a key from your plan's page on z.ai. <strong>2.</strong> Run this in a terminal, choose <strong>Z.AI Coding Plan</strong> and paste the key: <code>${local?.apps.opencode ? esc(local.apps.opencode) : "opencode"} auth login</code></p>
+    <p class="small muted">OpenCode keeps the key. Swampnet never sees it.</p>
+    <div class="three">${field("Name", `<input name="name" ${draftAttr("d-name")} required value="glm">`)}${field("Model", `<input name="model" ${draftAttr("d-model")} required value="glm-5.3" title="As OpenCode's model list calls it, such as glm-5.3-flash">`)}${field("Account", `<input name="account" ${draftAttr("d-account")} value="Z.AI" autocomplete="off">`)}</div>
+    <p class="small muted">Its weekly limit starts again every 7 days from the day you subscribed. You can set that on the Usage page.</p>
+    <div class="row"><button class="primary">Add agent</button><button type="button" class="plain" data-act="next">Skip</button></div></form>`,
+
+  pasting: (id) => { const a = byId(id); return a && `<div class="stack"><h2>Paste this into ${who(a)}</h2><p>Open its app in the project folder, <code>${esc(S.project.folder)}</code>, and paste this in. ${POLLS} Swampnet no longer starts it in this project. The others stay as they are.</p>${inOpenCode(a) ? `<p class="small muted">${OPENCODE}</p>` : ""}
+    <pre tabindex="0"><span>${esc(a.message)}</span></pre><div class="row"><button class="primary" data-act="copy-start" data-id="${id}">Copy start message</button><button class="plain" data-act="close">Close</button><button class="plain" data-act="self-start" data-id="${id}" style="margin-left:auto">Start it automatically again</button></div></div>`; },
+  log: (id) => { const a = byId(id); return a && `<div class="stack"><h2>${who(a)}'s log</h2><p class="small muted">What its app printed since Swampnet last started it. New lines appear by themselves.${inOpenCode(a) && !a.machine ? ` To watch in OpenCode instead, open the folder <code>${esc(S.project.folder)}</code> there. Its conversations are called <strong>Swampnet ${esc(a.name)}</strong>.` : ""}</p>${S.auto.problems[id] ? `<div><button data-act="try-again" data-id="${id}">Try again</button></div>` : ""}
+    <pre tabindex="0"><span>${esc(agentLog) || "Nothing yet."}</span></pre><div class="row"><button class="plain" data-act="close">Close</button></div></div>`; },
+
+  openrouter: () => S.openrouter && (S.openrouter.on ? pickModel(S.openrouter) : `<form data-form="openrouter" class="stack"><h2>Models from OpenRouter</h2>
+    <p>One key gives you many models. OpenCode runs them on this computer, so install that first.</p>
+    ${field("OpenRouter key", `<input type="password" name="key" ${draftAttr("d-orkey")} required autofocus autocomplete="off">`, "Make one on openrouter.ai under Keys, and give it a spending limit there. It is kept in Swampnet's own folder on this computer.")}
+    <div class="row"><button class="primary">Save key</button><button type="button" class="plain" data-act="next">Skip</button></div></form>`),
+
+  agent: (id) => { const a = byId(id); return a && `<form data-form="agent" data-id="${id}" class="stack"><h2>${who(a)}</h2>
+    <div class="row">${itself(a) || (a.machine && !a.folder) ? "" : `<button type="button" data-act="copy-start" data-id="${id}">Copy start message</button><button type="button" data-act="copy-watch" data-id="${id}">Copy watcher command</button>`}${S.remote ? `<button type="button" data-act="copy-setup" data-id="${id}">Run it on another computer</button>` : ""}</div>
+    ${a.machine && !a.folder ? `<div class="card call"><p><strong>Not set up yet.</strong> ${S.remote?.url && S.remote.agents ? `On the Linux or Mac computer, install the agent's app and sign in with the account it should use. Then press <strong>Run it on another computer</strong> and paste the command into a terminal there.${a.setup !== a.badge ? " Once is enough for all your projects." : ""}` : 'First let other computers in: <button type="button" data-act="remote">Open from other devices...</button> and tick "Let agents on other computers join".'}</p></div>` : a.machine ? `<p>Set up on <strong>${esc(a.machine)}</strong>, in <code>${esc(a.folder)}</code>. These messages are for that computer.</p>` : ""}
+    ${a.machine ? field("Project folder there", `<input name="there" ${draftAttr("d-there")} value="${esc(a.want_folder || "")}" placeholder="${esc(a.folder || "Swampnet makes one")}">`, THERE + (a.setup === a.badge ? " After a change, run the setup command there again." : "")) + leftOut() : ""}
+    <p class="small muted">${a.machine && !a.folder ? "" : itself(a) ? "Swampnet starts this one itself, so there's nothing to copy." : a.machine && a.wake === "watcher" ? "It starts by itself while its setup command is running there. After a restart of that computer, run the same command again." : "Paste the start message into the agent's app. " + POLLS + " Or run the watcher command in a terminal, and it opens the agent only when there is work. For Goose, change the word opencode to goose."}</p>
+    ${!itself(a) && a.wake === "self" && inOpenCode(a) ? `<p class="small muted">${OPENCODE}</p>` : ""}
+    ${a.wake === "self" && LESS_ASKING[a.family] ? `<p class="small muted"><strong>If it keeps asking for permission:</strong> ${LESS_ASKING[a.family]} It then runs what it judges safe and still asks about risky steps.</p>` : ""}
+    ${agentFields(a, S.project.auto)}<p class="small muted">Only for this project. To change it for all of them, press Team at the top.</p><div class="row"><button class="primary">Save</button><button type="button" class="plain" data-act="close">Close</button>${a.aside || !a.joined_at ? "" : `<button type="button" class="plain" data-act="set-aside" data-id="${id}" title="Nobody waits for it and it gets no work, until you press Try again" style="margin-left:auto">Set aside</button>`}<button type="button" class="plain danger" data-act="remove-agent" data-id="${id}"${a.aside || !a.joined_at ? ' style="margin-left:auto"' : ""}>Remove</button></div></form>`; },
+
+  "add-task": () => `<form data-form="add-task" class="stack"><h2>Add a task</h2>${field("Title", `<input name="title" ${draftAttr("d-title")} required autofocus>`)}
+    ${field("What to do", `<textarea name="details" ${draftAttr("d-details")} rows="4" required></textarea>`)}
+    ${field("Files it may change", `<input name="files" ${draftAttr("d-files")} placeholder="Leave empty to let the agent work it out">`, "Or name them, separated by commas, like src/app.py, tests/**.")}
+    <div class="two">${field("Difficulty", `<select name="difficulty" ${draftAttr("d-diff")}>${options([["", "Let the agent judge"], ["easy", "Easy"], ["medium", "Medium"], ["hard", "Hard"]], "")}</select>`)}
+    ${field("Who", `<select name="owner_id" ${draftAttr("d-owner")}>${options([["", "Let Swampnet choose"], ...S.agents.map((a) => [a.id, a.name])])}</select>`)}</div>
+    ${abilities().length ? field("Needs someone who can", `<select name="needs" ${draftAttr("d-needs")}>${options([["", "Anyone can do it"], ...abilities().map((x) => [x, x[0].toUpperCase() + x.slice(1)])])}</select>`) : ""}
+    <label class="check"><input type="checkbox" name="risky" ${draftAttr("d-risky")}> A mistake here would be costly, so use a strong reviewer</label>${closeRow('<button class="primary">Add task</button>')}</form>`,
+
+  task: (id) => {
+    const t = S.tasks.find((t) => t.id === id); if (!t) return null;
+    const owner = byId(t.owner_id), can = ["planned", "todo", "doing", "changes", "stuck", "refused"].includes(t.status), declined = t.status === "stuck" && t.refusals?.length > 0, judge = ["review", "stuck"].includes(t.status) && !declined;
+    const diff = t.diff && t.diff.split("\n").slice(0, 3000).map((l) => `<span class="${/^(---|\+\+\+|@@)/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""}">${esc(l) || " "}</span>`).join("");
+    return `<div class="stack"><h2>${t.num}. ${esc(t.title)}</h2>
+      <p class="muted">${t.blocked ? "Waiting" : STATES[t.status][0] || "Proposed"}, ${t.guess ? "difficulty not judged yet" : t.difficulty}${t.risky ? ", risky" : ""}${t.after.length ? `, after task ${t.after.join(", ")}` : ""}</p>
+      ${t.needs.length ? `<p class="small muted">Needs someone who can ${esc(t.needs.join(" and "))}.${t.simple ? " That didn't work, so this is a simple version." : owner && !t.needs.every((n) => owner.can.some((c) => c.toLowerCase() === n.toLowerCase())) ? ` ${esc(owner.name)} can't, so it makes a simple version.` : ""}</p>` : ""}
+      ${t.status === "stuck" ? `<div class="card call"><strong>Why it needs you</strong><p class="text">${esc(t.note)}</p>${declined ? `<p>Give it to someone else:</p><div class="row">${S.agents.filter((a) => a.id !== t.owner_id && !t.refusals.some((r) => r.name === a.name)).map((a) => `<button data-act="hand" data-id="${id}" data-agent="${a.id}">${esc(a.name)}</button>`).join("") || '<span class="muted">No other agent is left.</span>'}</div>` : ""}</div>` : ""}
+      ${t.status === "refused" ? `<div class="card"><strong>Declined</strong><p class="text">${esc(t.note)}</p><p class="small muted">${who(byId(t.asked_id))} is asked whether it can take it, or whether you should look first.</p></div>` : ""}
+      ${declined ? `<label class="field"><span>Or change what it asks</span><textarea ${draftAttr("d-ask-text")} rows="5">${esc(t.details)}</textarea></label><div><button data-act="edit-task" data-id="${id}">Save, and let ${esc(owner?.name)} try again</button></div>` : `<p class="text">${esc(t.details)}</p>`}
+      <div><h3>Files it may change</h3><p>${t.files.map((f) => `<code>${esc(f)}</code>`).join(", ") || "Its agent works that out first."}</p></div>
+      <div><h3>Done by</h3>${can ? `<select data-task-owner="${id}" id="owner-${id}" aria-label="Done by">${owner ? "" : '<option value="">Pick an agent</option>'}${options(S.agents.map((a) => [a.id, a.name]), t.owner_id)}</select>` : `<p>${who(owner)}</p>`}${t.why ? `<p class="small muted">Why: ${esc(t.why)}</p>` : ""}</div>
+      ${t.sent_at ? `<div><h3>What it ran on</h3><p>${ranOn(t.did_model, t.did_by, t.did_effort, t.did_effort_by) || "It didn't say."}${t.did_by === "you" ? ' <span class="small muted">Corrected by you.</span>' : ""}</p>
+        <details><summary>Correct the model</summary><div class="row"><input id="ran-${id}" ${draftAttr("d-ran")} aria-label="The model that did it" placeholder="Opus 5.6"><button data-act="ran-model" data-id="${id}">Save</button></div></details></div>` : ""}
+      ${t.sent_at || t.helpers.length ? `<div><h3>Helpers</h3>${t.helpers.length ? `<ul>${t.helpers.map((h) => `<li>${ranOn(h.model, h.seen ? "app" : "", h.effort, "") || "Unknown model"}: ${esc(h.job || "its job is not known")}<div class="small muted">${h.told ? h.seen ? "Its app confirms this." : `${esc(h.agent)} said this.` : `${esc(h.agent)} didn't say so. Its app showed it.`}</div></li>`).join("")}</ul>` : '<p class="muted">None were reported.</p>'}</div>` : ""}
+      ${t.status === "review" ? `<div><h3>Checked by</h3><select data-task-reviewer="${id}" id="reviewer-${id}" aria-label="Checked by">${t.reviewer_id ? "" : '<option value="">Nobody yet</option>'}${options(S.agents.filter((a) => a.id !== t.owner_id).map((a) => [a.id, a.name]), t.reviewer_id)}</select>${t.review_why ? `<p class="small muted">Why: ${esc(t.review_why)}</p>` : ""}${t.check_why ? `<p class="small muted">Checked straight away because ${esc(t.check_why)}.</p>` : ""}</div>` : ""}
+      ${t.status === "done" ? `<p class="small muted">${t.fix_num ? `A review found mistakes, so task ${t.fix_num} fixes them.` : t.checked ? "" : "Another agent will check it in the next review."}</p>` : ""}
+      ${t.progress && t.status !== "done" ? `<div><h3>Progress</h3><p class="text">${esc(t.progress)} <span class="muted small">${ago(t.progress_at)}</span></p></div>` : ""}
+      ${["doing", "changes"].includes(t.status) && owner ? `<div><button data-act="ask-update" data-id="${id}">Ask ${esc(owner.name)} for an update</button></div>` : ""}
+      ${t.status === "changes" && t.note ? `<div><h3>What came back</h3><p class="text">${esc(t.note)}</p></div>` : ""}
+      ${t.summary ? `<div><h3>What was done</h3><p class="text">${esc(t.summary)}</p></div>` : ""}
+      ${t.tests ? `<div><h3>Tests ${t.tests_ok ? "passed" : "failed"}</h3><pre><span>${esc(t.tests)}</span></pre></div>` : ""}
+      ${t.strays.length ? `<div><h3>Also changed, outside this task</h3><p class="text">${esc(t.strays.join(", "))}</p></div>` : ""}${diff ? `<div><h3>Changes</h3><pre tabindex="0">${diff}</pre></div>` : ""}
+      ${judge ? `<div class="stack"><label class="field"><span>Your note</span><textarea ${draftAttr("d-note")} rows="2" placeholder="Needed if you send it back"></textarea></label><div class="row"><button class="primary" data-act="approve" data-id="${id}">Approve</button><button data-act="back" data-id="${id}">Send back</button></div></div>` : ""}
+      ${undoing && undoing.id === id ? `<div class="card call"><h3>Some files can't simply be put back</h3>
+        ${undoing.later.map((x) => `<p><code>${esc(x.path)}</code> was changed again ${x.tasks.length ? `by task ${x.tasks.join(", ")}` : "outside Swampnet's tasks"}.</p>`).join("")}
+        ${undoing.lost.length ? `<p>There was no room to save these before the task, so they stay as they are: ${undoing.lost.map((x) => `<code>${esc(x)}</code>`).join(", ")}</p>` : ""}
+        <div class="row">${undoing.ready ? `<button data-act="undo" data-id="${id}" data-mode="safe">Undo only the other ${plural(undoing.ready, "file")}</button>` : ""}${undoing.later.length ? `<button class="danger" data-act="undo" data-id="${id}" data-mode="all">Undo all, and lose the later changes too</button>` : ""}</div></div>`
+        : t.saved && ["done", "review", "stuck", "doing", "changes"].includes(t.status) ? `<div><button data-act="undo" data-id="${id}">Undo this task</button><p class="small muted">Puts back ${t.status === "done" ? plural(t.saved, "file") : "its files"} as they were before the task. Nothing else changes, and you can put the changes back.</p></div>` : ""}
+      ${t.status === "undone" ? `<div class="stack"><label class="field"><span>Your note</span><textarea ${draftAttr("d-note")} rows="2" placeholder="Optional: what to do differently"></textarea></label><div class="row"><button data-act="again" data-id="${id}">Have it done again</button>${t.saved ? `<button data-act="redo" data-id="${id}">Put the changes back</button>` : ""}</div></div>` : ""}
+      <div class="row"><button class="plain" data-act="close">Close</button>${!["done", "undone"].includes(t.status) ? `<button class="plain danger" data-act="drop" data-id="${id}" style="margin-left:auto">Drop this task</button>` : ""}</div></div>`;
+  },
+};
+function drawDialog() {
+  const html = DIALOGS[open.kind](open.id);
+  if (!html) return close();
+  put($("dialog-body"), html);
+}
+$("dialog").addEventListener("close", () => {
+  open = null; next = [];
+  if (S?.setup) { S.setup = false; send("setup_done"); }
+});
+$("dialog").addEventListener("mousedown", (e) => { if (e.target === $("dialog") && !$("dialog").querySelector("form")) close(); });
+
+/* ---- what buttons do ---- */
+
+const startText = (a) => (a.wake === "watcher" ? copy(a.watch, `Copied. Run it in a terminal to watch for ${a.name}'s work.`) : copy(a.message, `Copied. Paste it into ${a.name}.`));
+const ACTS = {
+  tab: (id) => { tab = id; draw(); },
+  close: () => { next = []; close(); },
+  next: () => { const k = next.shift(); if (k) ACTS[k](); else close(); },
+  "project-menu": (id, b) => { const r = b.getBoundingClientRect(); projectMenu(+id, r.left, r.bottom + 4); },
+  planners: () => show("planners"),
+  "planners-auto": async () => { if (await send("update_project", { project: current, planners: [] })) close(); },
+  rename: (id) => { $("menu").hidePopover(); show("rename", +id); },
+  archive: async (id) => {
+    $("menu").hidePopover();
+    const p = S.projects.find((x) => x.id === +id), on = !p.archived;
+    if (!await send("archive_project", { project: p.id, on })) return;
+    toast(on ? `${p.name} is archived, and nobody works on it. You find it under Archived.` : `${p.name} is back. Press Resume to carry on.`);
+    if (on && current === p.id) { await heard(() => S.projects.find((x) => x.id === p.id)?.archived); const next = S.projects.find((x) => !x.archived); if (next) choose(next.id); }
+    if (!on) choose(p.id);
+  },
+  "delete-project": async (id) => { $("menu").hidePopover(); deleting = await send("about_project", { project: +id }); if (deleting) show("delete-project", +id); },
+  "new-project": () => {
+    if (!S.team.length) { next = ["new-project"]; return ACTS.setup(); }
+    show("new-project");
+    if (stash) { Object.assign(drafts, stash); stash = null; $("dialog-body")._html = null; drawDialog(); }
+  },
+  "change-team": () => { stash = Object.fromEntries(Object.entries(drafts).filter(([k]) => k.startsWith("d-"))); next = ["new-project"]; show("team"); },
+  setup: () => { next = next.filter((k) => k === "new-project"); show("setup"); if (S.openrouter) lookLocal(); },
+  team: () => { next = next.filter((k) => k !== "team"); show("team"); }, pick: () => show("pick"), mate: (id, b) => { mateBack = b?.dataset.back || "team"; show("mate", +id); needOffers(mate(+id)); if (mate(+id)?.runs_on === "launchpad" && !local && S.openrouter) lookLocal(); },
+  "add-mate": (id) => { next = [id || "team", ...next]; show("add-agent"); },
+  "pick-one": async (id) => { const m = mate(+id); if (await send("pick", { project: current, members: [m.id], folders: { [id]: drafts[`d-there-${id}`] || "" } })) toast(`${m.name} is on this project.`); },
+  "remove-mate": (id, b) => twice(b, "Press again to remove", async () => { if (await send("remove_agent", { id: +id })) show("team"); }),
+  settings: () => { settingsTab = "project"; show("settings"); }, "add-agent": () => { next = ["team"]; show("add-agent"); }, "add-task": () => show("add-task"),
+  remote: async () => { const r = await send("remote_choices"); if (!r) return; if (!r.addresses.length) return toast("This computer isn't on a network right now."); addresses = r.addresses; show("remote"); },
+  model: async (id) => { models = await send("model_choices", { agent: +id }); if (models) show("model", +id); },
+  "model-save": async (_, b) => { if (await send("model_save", { ...modelFields(b.form), agent: +b.form.dataset.id })) { toast("Saved."); close(); } },
+  "model-stop": async () => { if (await send("model_stop")) { toast("Model stopped."); close(); } },
+  local: () => { show("local"); lookLocal(); }, "local-look": () => { local = null; drawDialog(); lookLocal(); },
+  "local-add": async (_, b) => { const r = await send("local_add", { project: 0, ...b.dataset, context: +(drafts["d-context"] || 65536),
+    ...(b.dataset.card ? { profile: $(`d-preset-${b.dataset.card}`)?.value, strength: +$(`d-strong-${b.dataset.card}`)?.value || 0 } : {}) }); if (r) toast(`${r.name} is on your team.`); },
+  "local-forget": async (id) => { const r = await send("local_forget", { address: id }); if (r) { local = r; drawDialog(); } },
+  zai: () => { show("zai"); if (!local) lookLocal(); },
+  hide: (keys) => { localStorage.hidden = JSON.stringify([...hidden(), ...keys.split(" ")]); draw(); },
+  dismiss: (id) => { localStorage[`hide-${id}`] = S.auto.problems[id]; draw(); },
+  undismiss: (id) => { delete localStorage[`hide-${id}`]; draw(); },
+  "paste-instead": async (id) => { if (await send("set_wake", { id: +id, wake: "self" })) { await heard(() => byId(+id)?.wake === "self"); show("pasting", +id); } },
+  "try-again": async (id) => { delete localStorage[`hide-${id}`]; if (await send("try_again", { id: +id })) toast("Trying again."); },
+  "copy-install": (id) => copy(S.auto.missing?.[id].command, `Install command copied. Paste it into ${S.auto.missing?.[id].shell}.`),
+  "ran-model": async (id) => { if (await send("task", { id: +id, do: "model", model: $(`ran-${id}`).value })) { delete drafts["d-ran"]; drawDialog(); } },
+  "right-number": (id, b) => { const a = S.accounts.find((a) => a.id === +id); send("update_account", { id: +id, [b.dataset.field]: a[b.dataset.field] }); },
+  "agent-log": async (id) => { const r = await send("agent_log", { id: +id }); if (r) { agentLog = r.log; show("log", +id); logEnd(); } },
+  openrouter: async () => { show("openrouter"); if (S.openrouter.on) loadOffers(); },
+  "openrouter-add": async (id) => { const r = await send("openrouter_add", { project: 0, model: id }); if (r) toast(`${r.name} is on your team.`); },
+  "openrouter-forget": async () => { if (await send("openrouter_key", { key: "" })) { offers = null; close(); toast("The key is gone from Swampnet."); } },
+  "get-window": () => send("get_window"),
+  "open-window": () => send("open_window"),
+  "use-browser": () => send("use_browser"),
+  "remote-off": async () => { if (await send("set_remote", { on: false })) { toast("Other devices can no longer connect."); close(); } },
+  agent: (id) => { show("agent", +id); needOffers(byId(+id)); }, task: (id) => show("task", +id),
+  copy: (id) => startText(byId(+id)),
+  "open-watcher": async (id) => { const r = await send("open_watcher", { id: +id }); if (r) toast(r.said); },
+  "close-watcher": async (id) => { if (await send("close_watcher", { id: +id })) toast(`${byId(+id).name}'s watcher is stopped.`); },
+  windows: () => send("show_windows", { ids: S.auto.shown.length ? S.auto.shown : S.auto.running, on: !S.auto.shown.length }),
+  "copy-start": (id) => copy(byId(+id).message, "Start message copied."),
+  "copy-watch": (id) => copy(byId(+id).watch, "Watcher command copied."),
+  "copy-setup": (id) => {
+    const m = mate(+id), a = m || byId(+id), r = S.remote, app = m ? m.watch : a.watch.split(" ").pop();
+    if (!r.url || !r.agent_key) return toast('First turn on "Let agents on other computers join" in Settings, under Open from other devices.');
+    const url = r.url.replace(/\/$/, ""), dir = "~/.swampnet-remote";
+    copy(`mkdir -p ${dir} && curl -fsS -H "X-Swampnet-Agent: ${r.agent_key}" ${url}/client -o ${dir}/swamp.py && python3 ${dir}/swamp.py connect ${url} ${r.agent_key} ${m ? a.badge : a.setup}${a.wake === "watcher" ? ` --watch ${app}` : ""}`,
+      `Copied. Run it in a terminal on the Linux or Mac computer where ${a.name} will work.`);
+  },
+  "copy-shared": () => copy(S.project.shared_message, "Copied. Paste the same message into every app."),
+  pause: () => send("pause", { project: current, paused: !S.project.paused }),
+  skip: () => send("skip_wait", { project: current }),
+  side: () => { side = !side; localStorage.side = side ? "1" : "0"; draw(); },
+  choose: (id) => { tab = "project"; if (innerWidth <= 1080) side = false; choose(+id); draw(); },
+  "fold-projects": () => { localStorage["fold-projects"] = folded("projects") ? "0" : "1"; draw(); },
+  "fold-agents": () => { localStorage["fold-agents"] = folded("agents") ? "0" : "1"; draw(); },
+  "settings-tab": (id) => { settingsTab = id; drawDialog(); },
+  mode: (id, b) => {
+    const auto = !!id, go = async () => { if (auto !== !!S.project.auto && await send("update_project", { project: current, auto })) toast(auto ? "Swampnet starts the agents now." : "You start the agents yourself now."); };
+    return !auto && S.agents.some((a) => itself(a) && a.state === "working") ? twice(b, "Ends running agents. Sure?", go) : go();
+  },
+  "self-start": async (id) => { if (await send("set_wake", { id: +id, wake: "watcher" })) { if ($("dialog").open) close(); toast(`Swampnet starts ${byId(+id).name} from now on.`); } },
+  "self-start-all": async () => {
+    for (const a of S.agents.filter((a) => !a.machine && a.wake === "self")) if (!await send("set_wake", { id: a.id, wake: "watcher" })) return;
+    toast("Swampnet starts all of them from now on.");
+  },
+  "plan-ok": () => send("decide_plan", { project: current, ok: true }),
+  "plan-back": async () => { if (await send("decide_plan", { project: current, ok: false, note: drafts["plan-note"] || "" })) delete drafts["plan-note"]; },
+  "q-ok": async (id) => { if (await send("question", { id: +id, ok: true, note: drafts[`q-${id}`] || "" })) delete drafts[`q-${id}`]; },
+  "q-answer": async (id) => { if (await send("question", { id: +id, ok: false, note: drafts[`q-${id}`] || "" })) delete drafts[`q-${id}`]; },
+  browse: async (id) => { const r = await send("pick_folder"); if (r && r.folder) { drafts[id] = r.folder; if ($(id)) $(id).value = r.folder; } },
+  "save-rules": async () => { if (await send("update_project", { project: current, rules: $("plan-rules").value })) { delete drafts["plan-rules"]; toast("Every agent gets these from now on."); } },
+  "ask-update": async (id) => {
+    const t = S.tasks.find((t) => t.id === +id), a = byId(t.owner_id);
+    if (await send("say", { project: current, to: a.name, body: `How is task ${t.num} going? Please save a progress note.` })) toast(`Asked. ${a.name} will see it at its next step.`);
+  },
+  approve: async (id) => { if (await send("task", { id: +id, do: "approve", note: drafts["d-note"] || "" })) close(); },
+  back: async (id) => { if (await send("task", { id: +id, do: "back", note: drafts["d-note"] || "" })) close(); },
+  hand: async (id, b) => { if (await send("task", { id: +id, do: "owner", agent: +b.dataset.agent })) close(); },
+  "edit-task": async (id) => { if (await send("task", { id: +id, do: "edit", details: $("d-ask-text").value })) close(); },
+  drop: (id, b) => twice(b, "Press again to drop it", async () => { if (await send("task", { id: +id, do: "drop" })) close(); }),
+  undo: async (id, b) => {
+    const r = await send("undo", { id: +id, mode: b.dataset.mode });
+    if (!r) return;
+    undoing = r.later ? { ...r, id: +id } : null;
+    if (undoing) drawDialog(); else { close(); toast("Undone. The files are as they were before the task."); }
+  },
+  redo: async (id) => { if (await send("redo", { id: +id })) { close(); toast("The changes are back."); } },
+  again: async (id) => { if (await send("again", { id: +id, note: drafts["d-note"] || "" })) close(); },
+  handover: async () => { const r = await send("handover", { project: current }); if (r) toast(`Wrote ${r.name} in the project folder.`); },
+  "has-reset": async (id) => { if (await send("reset_account", { id: +id })) toast("Its limits are set to 100%."); },
+  "pass-ok": (id) => send("pass", { id: +id, do: "approve" }),
+  "pass-skip": (id) => send("pass", { id: +id, do: "skip" }),
+  "bring-back": async (id) => {
+    const a = byId(+id);
+    if (!await send("bring_back", { id: +id })) return;
+    if (itself(a)) { if (S.auto.problems[a.id]) await send("try_again", { id: +id }); return toast(`Trying ${a.name} again.`); }
+    if (canOpen(a) && !a.there) { const r = await send("open_watcher", { id: +id }); return r && toast(r.said); }
+    toast(a.there ? `Trying ${a.name} again.` : `${a.name} counts again. Start it the way you did before.`);
+  },
+  "set-aside": async (id) => { if (await send("set_aside", { id: +id })) close(); },
+  "remove-agent": (id, b) => twice(b, "Press again to remove", async () => { if (await send("remove_agent", { id: +id })) close(); }),
+};
+function twice(b, text, go) {
+  if (b.dataset.sure) return go();
+  b.dataset.sure = "1"; b.textContent = text;
+}
+const bytes = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.ceil(n / 1000)} KB`;
+/* The options of a project in the list, next to where they were asked for. */
+function projectMenu(id, x, y) {
+  const p = S.projects.find((q) => q.id === id), m = $("menu");
+  if (!p) return;
+  m.innerHTML = [["rename", "Rename"], ["archive", p.archived ? "Restore" : "Archive"], ["delete-project", "Delete..."]]
+    .map(([k, l]) => `<button role="menuitem" class="plain${k === "delete-project" ? " danger" : ""}" data-act="${k}" data-id="${id}">${l}</button>`).join("");
+  m.showPopover();
+  m.style.left = `${Math.max(8, Math.min(x, innerWidth - m.offsetWidth - 8))}px`;
+  m.style.top = `${Math.max(8, Math.min(y, innerHeight - m.offsetHeight - 8))}px`;
+  m.querySelector("button").focus();
+}
+$("menu").addEventListener("keydown", (e) => {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key], all = [...$("menu").children];
+  if (step) { e.preventDefault(); all[(all.indexOf(document.activeElement) + step + all.length) % all.length].focus(); }
+});
+$("projects").addEventListener("contextmenu", (e) => {
+  const b = e.target.closest(".project-row")?.querySelector(".dots");
+  if (b) { e.preventDefault(); projectMenu(+b.dataset.id, e.clientX, e.clientY); }
+});
+const modelFields = (f) => ({ profile: f.profile.value, watch: f.watch.value, agents: f.agents.checked });
+/* The page hears of a change a moment after it is made. */
+async function heard(yes, tries = 40) { for (let i = 0; i < tries && !yes(); i++) await new Promise((r) => setTimeout(r, 100)); }
+const FORMS = {
+  model: async (_, f) => { if (await send("model_start", { ...modelFields(f), agent: +f.dataset.id })) close(); },
+  "new-project": async (d, f) => {
+    const members = new FormData(f).getAll("member").map(Number);
+    if (!members.length) return toast("Tick at least one agent.");
+    const r = await send("create_project", { ...d, auto: true, ask_me: f.ask_me.checked, ask_usage: f.ask_usage.checked, members,
+      folders: Object.fromEntries(members.map((id) => [id, d[`there-${id}`] || ""])) });
+    if (!r) return;
+    localStorage.picked = JSON.stringify(members);
+    tab = "project"; choose(r.id); close(); $("say").focus();
+  },
+  planners: async (_, f) => {
+    const planners = new FormData(f).getAll("planner").map(Number);
+    if (!planners.length) return toast("Tick at least one agent.");
+    if (await send("update_project", { project: current, planners })) close();
+  },
+  rename: async (d, f) => { if (await send("rename_project", { project: +f.dataset.id, name: d.name })) close(); },
+  "delete-project": async (d, f) => {
+    const p = deleting, files = !!f.files?.checked, b = f.querySelector(".danger");
+    b.disabled = true; b.textContent = "Stopping its agents...";
+    const ok = await send(files ? "recycle_project" : "delete_project", { project: p.id, folder: p.folder });
+    b.disabled = false; b.textContent = "Delete project";
+    if (!ok) return;
+    if (current === p.id) { current = null; delete localStorage.project; poll?.abort(); }
+    close(); toast(files ? `${p.name} is deleted, and its folder is in the Recycle Bin.` : `${p.name} is deleted from Swampnet. Its files are still there.`);
+  },
+  setup: async (_, f) => {
+    const presets = { claude: { name: "claude", family: "claude", account: "Claude" }, antigravity: { name: "antigravity", family: "gemini", account: "Google" } };
+    const picked = new FormData(f).getAll("agent");
+    for (const k of picked) {
+      if (presets[k] && !await send("add_agent", { ...presets[k], project: 0, wake: "watcher" })) return;
+      if (k.startsWith("pad:")) await send("local_add", { project: 0, card: k.slice(4) });
+    }
+    next = [...["local", "openrouter", "zai"].filter((k) => picked.includes(k)), "team", ...next];
+    ACTS.next();
+  },
+  mate: async (d, f) => { if (d.preset && d.preset !== mate(+f.dataset.id).profile && !await send("local_preset", { id: +f.dataset.id, profile: d.preset })) return; if (await send("update_agent", { ...withOffer(d), id: +f.dataset.id })) { d.elsewhere && !mate(+f.dataset.id).connected ? (await heard(() => mate(+f.dataset.id).machine), show("mate", +f.dataset.id)) : ACTS[mateBack](); } },
+  zai: async (d) => {
+    const r = await send("add_agent", { project: 0, name: d.name, family: "glm", model: `zai-coding-plan/${d.model.trim()}`, account: d.account, wake: "watcher", strength: 3, cost: "low" });
+    if (r) { toast(`${r.name} is on your team.`); ACTS.next(); }
+  },
+  server: async (d) => { const r = await send("local_server", { address: d.address }); if (r) { delete drafts["d-address"]; local = r; drawDialog(); } },
+  settings: async (d, f) => { if (!d.name.trim()) return toast("Give the project a name."); if (d.preferences.trim() !== S.preferences && !await send("preferences", { text: d.preferences })) return; if (await send("update_project", { ...d, project: current, lead_id: +d.lead_id || null, share: new FormData(f).getAll("share"), auto: f.auto.checked, ask_me: f.ask_me.checked, ask_usage: f.ask_usage.checked, handover: f.handover.checked, commands: f.commands.checked, ask_other: f.ask_other.checked, retry: f.retry.checked })) close(); },
+  remote: async (d, f) => { const r = await send("set_remote", { ...d, agents: f.agents.checked, on: true }); if (r) { delete drafts["d-password"]; $("dialog-body")._html = null; S.remote = r; drawDialog(); if (r.url) toast("Other devices can connect now."); } },
+  openrouter: async (d) => { if (await send("openrouter_key", { key: d.key })) { delete drafts["d-orkey"]; S.openrouter.on = true; drawDialog(); loadOffers(); } },
+  "add-agent": async (d) => {
+    const r = await send("add_agent", { ...d, project: 0 });
+    if (!r) return;
+    if (!d.elsewhere) return ACTS.next();
+    await heard(() => mate(r.id));
+    mateBack = "team"; show("mate", r.id);
+  },
+  agent: async (d, f) => { if ("there" in d && d.there.trim() !== (byId(+f.dataset.id).want_folder || "") && !await send("there", { id: +f.dataset.id, folder: d.there })) return; if (await send("update_agent", { ...withOffer(d), id: +f.dataset.id })) close(); },
+  "add-task": async (d, f) => { if (await send("add_task", { ...d, project: current, owner_id: +d.owner_id || null, risky: f.risky.checked, files: d.files.split(",").map((x) => x.trim()).filter(Boolean) })) close(); },
+};
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]");
+  if (b) ACTS[b.dataset.act]?.(b.dataset.id, b);
+});
+/* The bar between projects and agents. The place is kept as a percentage, so it fits a window of any height. */
+function splitAt(percent) {
+  if (percent) localStorage.split = Math.round(Math.min(90, Math.max(10, percent)) * 10) / 10; else delete localStorage.split;
+  drawSplit();
+}
+function drawSplit() {
+  const at = Number(localStorage.split) || 0;
+  $("side").classList.toggle("split", at > 0);
+  $("side").style.setProperty("--agents", `${at}%`);
+  $("split").setAttribute("aria-valuenow", Math.round(at || agentsShare()));
+}
+const agentsShare = () => 100 * $("agents").offsetHeight / ($("side").clientHeight || 1);
+$("split").addEventListener("pointerdown", (e) => {
+  if (e.button) return;
+  const bar = e.currentTarget, side = $("side").getBoundingClientRect(), off = $("agents").getBoundingClientRect().top - e.clientY;
+  const move = (m) => splitAt(100 * (side.bottom - m.clientY - off) / side.height);
+  const stop = () => { bar.classList.remove("on"); bar.removeEventListener("pointermove", move); };
+  bar.setPointerCapture(e.pointerId); bar.classList.add("on");
+  bar.addEventListener("pointermove", move);
+  bar.addEventListener("lostpointercapture", stop, { once: true });
+});
+$("split").addEventListener("dblclick", () => splitAt(0));
+$("split").addEventListener("keydown", (e) => {
+  const step = { ArrowUp: 4, ArrowDown: -4 }[e.key];
+  if (step) { e.preventDefault(); splitAt(agentsShare() + step); }
+});
+drawSplit();
+document.addEventListener("toggle", (e) => { const k = e.target.dataset?.fold; if (k) localStorage[`fold-${k}`] = e.target.open ? "1" : "0"; }, true);
+document.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (e.target.id === "composer") return speak();
+  FORMS[e.target.dataset.form]?.(Object.fromEntries(new FormData(e.target)), e.target);
+});
+document.addEventListener("input", (e) => {
+  const k = e.target.dataset?.draft;
+  if (k) drafts[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+  if (k === "d-find" || k === "d-onlyfree" || k === "d-level") drawDialog();
+});
+document.addEventListener("change", (e) => {
+  const x = e.target;
+  if (x.id === "quiet") return drawFeed();
+  if ("prefer" in x.dataset) return send("update_project", { project: current, prefer: x.value }).then((r) => r && toast("Tasks that haven't started may move to other agents."));
+  if (x.id === "or-daily") return send("openrouter_daily", { daily: x.value });
+  if (x.id === "d-model" && offerOf(x.value)) {      // what goes with the model that was picked
+    const m = offerOf(x.value);
+    drafts["d-effort"] = "";
+    for (const k of ["family", "strength", "cost", "account"]) if (k !== "family" || NAMES[m.family]) { drafts[`d-${k}`] = String(m[k]); $(`d-${k}`).value = m[k]; }
+    drawDialog();
+  }
+  if (x.id === "d-place") return drawDialog();
+  if (x.id === "d-family") {           // sensible starting points for each family
+    const base = S.families[x.value] || S.families.other;
+    for (const k of ["strength", "cost", ...(open.kind !== "agent" || S.project.auto ? [] : ["wake"])]) { drafts[`d-${k}`] = String(base[k]); $(`d-${k}`).value = base[k]; }
+    if ($("d-skills")) $("d-skills").placeholder = usual({ family: x.value }) || "Nothing special";
+  }
+  if (x.dataset.mateWake) { const m = mate(+x.dataset.mateWake); send("update_agent", { id: m.id, family: m.family, strength: m.strength, cost: m.cost, model: m.model, account: account(m)?.name || "", wake: x.value }); }
+  if (x.dataset.account) send("update_account", { id: +x.dataset.account, [x.dataset.field]: x.value });
+  if (x.dataset.short) {               // a time today, or tomorrow when it has passed
+    const at = new Date(S.now * 1000), [h, m] = x.value.split(":");
+    at.setHours(+h, +m, 0, 0);
+    if (at / 1000 <= S.now) at.setDate(at.getDate() + 1);
+    send("update_account", { id: +x.dataset.short, short_resets: x.value ? at / 1000 : null });
+  }
+  if (x.dataset.every || x.dataset.reset) {
+    const a = S.accounts.find((a) => a.id === +(x.dataset.every || x.dataset.reset));
+    const choice = $(`every-${a.id}`).value, typed = $(`reset-${a.id}`).value, dated = !choice || choice === "month";
+    // Going from a day to a date keeps the next reset; a month needs a date to count from
+    const time = dated && typed.length === 5 ? localTime(a.cycle_at) : typed;
+    if (choice === "month" && !time) { x.value = repeats(a); return toast("Pick the date first, then choose Every month."); }
+    if (time && time.length > 5 && time < "2020") return;      // still typing the year
+    send("update_account", { id: a.id, ...resetTime(a, choice, time) });
+  }
+  if (x.dataset.pass && x.value) send("pass", { id: +x.dataset.pass, do: "reviewer", agent: +x.value });
+  if (x.dataset.taskOwner) send("task", { id: +x.dataset.taskOwner, do: "owner", agent: +x.value });
+  if (x.dataset.taskReviewer) send("task", { id: +x.dataset.taskReviewer, do: "reviewer", agent: +x.value });
+});
+async function lookLocal() {
+  const r = await send("local_models");
+  if (r) local = r;
+  if (open) drawDialog();
+}
+const needOffers = (a) => { if (isOffer(a) && !offers?.length && S.openrouter?.on) loadOffers(); };
+async function loadOffers() {
+  const r = await send("openrouter_models");
+  offers = r ? r.models : [];
+  drawDialog();
+}
+async function speak() {
+  const body = $("say").value.trim(), to = $("say-to").value, p = S.project;
+  if (!body || $("say-go").disabled) return;
+  $("say-go").disabled = true;
+  if (to === "goal" && p.auto) {           // agents that Swampnet starts need a few seconds to get here
+    const coming = () => S.agents.some((a) => itself(a) && a.state === "new" && !S.auto.problems[a.id]);
+    if (coming()) toast("Waiting for the agents to start...");
+    await heard(() => !coming(), 100);
+  }
+  if (await send(to === "goal" ? "start_planning" : "say", to === "goal" ? { project: p.id, brief: body } : { project: p.id, to, body })) {
+    delete drafts[`say-${p.id}`];
+    if (current === p.id) $("say").value = "";
+  }
+  $("say-go").disabled = false;
+}
+$("say").addEventListener("input", () => { drafts[`say-${current}`] = $("say").value; });
+$("say-to").addEventListener("change", composerWords);
+$("say").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); speak(); } });
+$("feed").dataset.key = "";
+setInterval(() => { if (S && !document.hidden) draw(); }, 30000);
+
+/* An open log follows along, unless its reader scrolled up. */
+const logEnd = () => { const box = $("dialog-body").querySelector("pre"); if (box) box.scrollTop = box.scrollHeight; };
+setInterval(async () => {
+  if (open?.kind !== "log" || document.hidden) return;
+  const id = open.id, r = await send("agent_log", { id });
+  if (!r || open?.kind !== "log" || open.id !== id || r.log === agentLog) return;
+  const box = $("dialog-body").querySelector("pre"), at = box.scrollTop, end = at + box.clientHeight > box.scrollHeight - 30;
+  agentLog = r.log;
+  drawDialog();
+  if (end) logEnd(); else $("dialog-body").querySelector("pre").scrollTop = at;
+}, 2000);
+listen();

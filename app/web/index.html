@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="swampnet-key" content="__KEY__">
+<meta name="swampnet-served" content="__SERVED__">
+<title>Swampnet</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top"></header>
+<main id="main">
+  <div id="alert" role="status"></div>
+  <div id="columns">
+    <aside id="side" aria-label="Projects and agents">
+      <div id="projects"></div>
+      <div id="split" role="separator" aria-orientation="horizontal" aria-label="Height of the agents list" aria-valuemin="10" aria-valuemax="90" tabindex="0" title="Drag to resize. Double-click to reset."></div>
+      <div id="agents"></div>
+    </aside>
+    <section id="view-project">
+      <section id="talk" aria-label="Conversation">
+        <div class="head"><h2>Conversation</h2><label class="check"><input type="checkbox" id="quiet"> Messages only</label></div>
+        <div id="feed" tabindex="0" aria-label="Messages"></div>
+        <div id="intro"></div>
+        <div id="mode"></div>
+        <form id="composer">
+          <label class="sr" for="say-to">To</label><select id="say-to"></select>
+          <label class="sr" for="say">Message</label><textarea id="say" rows="1"></textarea>
+          <button class="primary" id="say-go">Send</button>
+        </form>
+      </section>
+      <section id="work" aria-label="Plan and tasks"></section>
+    </section>
+    <section id="view-usage" hidden></section>
+    <section id="view-reviews" hidden></section>
+    <section id="view-empty" hidden></section>
+  </div>
+</main>
+<dialog id="dialog"><div id="dialog-body"></div></dialog>
+<div id="menu" popover role="menu"></div>
+<div id="toast" role="alert"></div>
+<script src="app.js"></script>
+</body>
+</html>

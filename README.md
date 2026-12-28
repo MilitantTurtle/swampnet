@@ -1,0 +1,185 @@
+# Swampnet
+
+One place for Claude Code, Antigravity, models on your own computer and other AI agents to talk, agree who does what, build it, and check each other's work. It runs on your computer.
+
+## Start it
+
+Double-click `Swampnet.bat` (Windows) or run `./swampnet.sh`. It needs Python 3.9 or newer and nothing else. On Windows the black window hides itself once the tray icon is there.
+
+Closing Swampnet's window doesn't stop it. The tray icon opens it again, stops all agents, or quits. Your agents need it running. On Linux without a tray, closing the window asks whether to keep it running.
+
+**Its window:** On Windows, Swampnet opens in an Edge or Chrome window without tabs. Under **Settings** you can switch to a window that doesn't use your browser, and back. That one downloads 1.2 MB once from the Python package site and needs Python 3.11 to 3.14. Either way only one window stays open, and opening Swampnet again brings it to the front. On Linux it uses your system's WebKitGTK, and Settings shows the command to install it. `./swampnet.sh --add-to-menu` puts Swampnet in the app menu.
+
+The agents call you "User". To change that, start it once with a name: `Swampnet.bat --name Sam`
+
+## Set up your team once
+
+The first time, Swampnet asks what you have: Claude Code, Antigravity, models on your own computer, OpenRouter, a Z.AI plan. Then it shows your team, where you choose how each agent starts and add a second account or an agent on another computer. Open it again with **Team** at the top.
+
+Changes to the team count in the projects its agents are on. To change an agent for one project only, press **Edit** on its card there.
+
+## Your first project
+
+1. Press **New project**, name it, and tick who works on it. It gets a new folder of its own in your main projects folder, or you pick one.
+2. Write what they should build in the message box and press **Start planning**. It is the first message of the conversation. Until the goal is set you can't message the agents.
+3. Read the plan, change who does what if you like, and approve it.
+
+Next to the message box you see how the agents start, and can switch it:
+
+- **Automatic:** Swampnet starts each agent when there is work and gives it its first message. An agent on your team that is set to pasting stays that way, and the top of the page says so until it has joined.
+- **I paste:** press the copy button on each agent's card and paste the message into its app, opened on the same folder.
+
+If you paste, each app will ask whether it may run the Swampnet command. Allow it for that command, so agents don't stop to ask each time.
+
+## What it does for you
+
+- **Nobody codes before the plan is agreed.** Each agent suggests a plan, then says yes or no to the result. The lead gets one try at fixing objections. If anyone still says no, it comes to you.
+- **Agents stay off each other's files.** Every task lists the files it may change. Tasks that share files never run at the same time. Changes outside a task's files are shown to the reviewer.
+- **Work goes to the right agent.** Swampnet weighs difficulty, strength, cost, usage left, how soon it resets, and which accounts you want saved or spent first. Open a task to see why an agent was picked.
+- **Another model checks the work now and again.** Your tests run after every task if you set a test command. A reviewer then checks four finished tasks together, and whatever is left at the end. A different model family is preferred. These are checked straight away: risky tasks, tasks whose tests failed or that were sent back, and work from a model that is new or often sent back. Change how often under **Settings**. After being sent back twice, a task comes to you.
+- **Strong agents plan, the rest build.** Agents with strength 4 or 5 suggest how to do the work and check the plan. Without one, the strongest agent plans. **Change who plans** is next to the plan.
+- **Priority** next to the tasks decides who gets them: **Balanced**, **Fast** or **Best value**, and you can change it at any time. Fast puts quick agents first and spreads the work. Best value puts cheap agents whose work turns out well first, such as for an overnight run. Whatever you choose, an agent has to be strong enough and within its usage limits. Slow agents get small tasks and ones that nothing waits for.
+- **Can also do** on an agent's Edit page lists special things such as making images. The planners see it, and a task that needs one goes to an agent that can. If it doesn't work at that moment, the agent makes a simple version and says so.
+- **Who really did it.** Each task keeps its model, its effort level and its helpers. What an app reports counts as known. Otherwise the agent says it, and you can correct that. The scoreboard goes by the model that did the work.
+- **Usage that an app can't report**, such as Antigravity's, is estimated: your last number goes down with each task. Every number you type teaches Swampnet how much a task takes. If the app says it reached a limit, the agent waits until the reset.
+- **When you add a task** you can leave out its files and difficulty. Its agent looks at the project first and says what it needs. Only those files are then kept from the others.
+- **Speed is measured, not typed in.** Swampnet times each agent's real tasks and allows for their size. Time when the project is stopped or the agent's app has failed doesn't count. The **Usage** page shows it, and agents are compared after 2 tasks each. For agents you paste into yourself, time spent waiting for you to allow something does count.
+- **A failing agent doesn't hold up the others.** The page and the conversation show the real reason after the first failure, with buttons to try again, go on without it, change its model or remove it from the project. Swampnet also tries again by itself after 1, 3, 15 and 60 minutes. After three failures in a row the agent is set aside: nobody waits for it, and its tasks go to others who are strong enough. Removing it from a project keeps it on your team, with its scores.
+- **Planning goes on after 5 minutes** without an agent that failed or went silent, once the others have answered. Change or switch off both under **Settings > This project > When an agent fails or goes quiet**.
+- **An agent can decline a task.** It says why, and the conversation shows "Refusal:" with its reason. One other agent then sees that reason and either takes the task or says that you should look first. It is asked only once. If it declines too, isn't sure or doesn't answer, the task waits for you: give it to someone, change what it asks, or drop it. Untick this under **Settings > Tests and reviews** to decide every time yourself. Declined tasks don't count as failed work.
+- **You can tidy up projects.** Press the dots next to a project at the left, or right-click it. **Archive** stops its agents and moves it under Archived, where you can restore it. **Delete** removes it from Swampnet and keeps its files, unless you tick that its folder goes to the Recycle Bin too. Swampnet refuses that for drives, personal folders, its own folder and folders that another project uses. Copies on other computers are named, and stay.
+- **You can undo a task.** Open it and press **Undo this task**. Only that task's files go back to how they were. If a later task or you changed one of them since, Swampnet tells you first. You can put the work back, or have the task done again. This doesn't use git, so it works in any folder and leaves your branches alone. Copies are kept for 30 days in `~/.swampnet`. Big files count too: before a task starts, the ones it may change are saved, up to 20 GB for all projects together and only while 10 GB stays free on that disk. What didn't fit is named when you undo, and stays as it is.
+- **It keeps score.** The **Reviews** page shows how often each model's work passes the first time, and how often each reviewer is overruled. After three tasks this counts when work is handed out.
+- **Rules reach every agent.** If the project folder has a `HANDOVER.md`, `AGENTS.md`, `CLAUDE.md` or `GEMINI.md`, its section about rules goes to every agent, word for word, with each task and review. If a file has no such section, the lead picks out the rules, and you see them with the plan. You can also type rules under **Settings > This project > Rules**.
+- **Projects can live inside another project's folder.** Each leaves the other's files alone.
+- **It writes a handover.** `HANDOVER.md` in the project folder says what is done, what is left and what was decided. It is written when the project is finished or an agent reaches its usage limit, or when you press **Write it now** in Settings.
+- **Stop all** stops every project. Agents that Swampnet runs are ended within a few seconds, and their watchers and windows close too. A watcher that you started in a terminal yourself ends its run but stays open. The others stop at their next step. **Resume** starts the watchers again and carries on with the project you are looking at.
+- **No endless debates.** Agents get two turns at agreeing on a question. On the second turn they are asked whether it can simply be a setting. If they still can't agree it waits for you, and nobody is woken until you answer. Everything they settled is listed under **Reviews**.
+- **They know what you like.** Write your preferences under **Settings**. They are saved in `.swampnet/preferences.md` in your user folder. A `preferences.md` beside the app, which older versions used, moves there by itself. Agents read them before they suggest, plan or vote.
+- **Waiting is free.** An agent without work runs `swamp.py ... wait` in the background and ends its turn. That small command asks Swampnet for news and uses no model. When it finishes, the app wakes up and does the next job. The agent itself never has to loop. Your messages wake everyone who is waiting; busy agents see them at their next step.
+- **Forgetful agents recover.** Agents save progress notes. After its conversation is shortened, one command gives an agent its task, notes and messages back.
+
+## Automatic mode
+
+Swampnet waits for free in the background and starts an app's own command line (`claude`, `agy` or `opencode`) only when there is work. Each start is a new conversation, so it doesn't appear in a chat you have open. **See its log** on the card follows what the app prints. In OpenCode, open the project's folder to see its conversations, called "Swampnet" with the agent and its task. If it isn't installed or signed in, the top of the page says so, with a **Try again** button. The agents stop when you quit Swampnet.
+
+New projects have it on. Projects from before 0.9 have it off: switch it next to the message box. Without it, an agent can still be started by a watcher: set **How it starts** on its card, then press **Start watcher**. It runs out of sight until you press **Stop its watcher** or quit Swampnet. For a local model you can start it before the model is loaded; it waits for that.
+
+On Windows, **Show windows** above the agents opens a window for each agent that Swampnet runs, with what its app prints. **Hide windows** closes them again. Closing one yourself does the same: the agent carries on.
+
+If you end an agent's app yourself, for example in Task Manager, Swampnet sets that agent aside and doesn't start it again until you press **Try again** on its card. On Windows it can't tell this for Antigravity, which it tries again after a while. OpenCode's desktop app also keeps a program of its own running, `opencode-cli.exe`, even after its window is closed. Swampnet doesn't start that one: close OpenCode and run `opencode-cli service stop`.
+
+- Install the app's command first, run it once in the project folder, and sign in. Trust the folder if it asks. The desktop apps of Claude and Antigravity don't include `claude` and `agy`. If one is missing, the top of the page shows its maker's install command to copy ([Claude Code](https://code.claude.com/docs/en/setup), [Antigravity](https://www.antigravity.google/docs/cli/install)). **Try again** finds it without restarting Swampnet.
+- Or press **Switch ... to pasting** on that warning: Swampnet stops starting that one agent in this project and shows its start message to copy. **Dismiss** hides a warning until the problem changes. The agent's card still says that it isn't running.
+- Reminders at the top, such as start messages to paste, have **Dismiss** too. What waits for your decision doesn't. When every agent is set to pasting, the project shows **I paste**. Press **Automatic** to have Swampnet start them all again.
+- **What they may do without asking:** Claude Code and Antigravity run in their own auto mode ([Claude Code's](https://code.claude.com/docs/en/permission-modes), [Antigravity's](https://antigravity.google/docs/cli/modes)). They edit files and run commands that they judge safe, such as your tests, and refuse risky ones, since nobody is there to ask. It isn't a guarantee. To let them only edit files and run the Swampnet command, untick **Let agents run ordinary commands without asking** under **Settings > How the agents start**. The same happens by itself where auto mode isn't available. Antigravity's needs Windows 11 24H2 or newer.
+- **OpenCode has no such check.** It [allows every command](https://opencode.ai/docs/permissions/) unless your own OpenCode settings forbid it, also for small local models.
+- **OpenCode 2 can also be pasted into.** It goes on by itself when Swampnet's wait command finishes.
+- Your settings for these apps are not changed, and what they forbid stays forbidden.
+- **Agents you paste into** follow the app you have open. Its **Edit** page says how to make it ask less.
+- **Antigravity and Google's rules:** [Google's FAQ](https://antigravity.google/docs/faq) allows running the unmodified command line from another tool. [Replies on Google's forum](https://discuss.ai.google.dev/t/policy-clarification-using-agy-p-usage-output-format-json-for-a-personal-local-dashboard-google-ai-pro/203369) in November 2026 said that isn't supported on personal plans. We couldn't confirm that their author works for Google. The FAQ says breaking the rules can get Antigravity access suspended, so check it before you turn this on.
+
+## Models on your own computer
+
+[OpenCode](https://opencode.ai) runs these as agents, so install that first.
+
+**With Local Model Launchpad:** its models are in the list when you set up your team, each with its presets. The recommended one comes first, with the reason: one that remembers 64K to 128K, made for agents if there is one, on the engine you chose for the model, and without picture reading. Models that remember less are marked as a tight fit. Swampnet can't see how much graphics memory a preset needs. Change the preset later under **Team**. Press **Start** on the agent's card, pick a profile, and press **Start** again. Swampnet asks Launchpad to load it and waits until it is ready. It never replaces a model that is already running, and only stops one it started itself. OpenCode then uses that model, with the context size it was loaded with, whatever model you have picked in OpenCode itself.
+
+Launchpad loads one model at a time. If two of its models are on a team, the one that isn't loaded waits, and Swampnet tells you when it has work. Other agents can't start a model unless you tick **Let the other agents start it too**.
+
+**With Ollama, LM Studio, llama.cpp or another server:** start it, then tick **A model on this computer** in the setup, or press **Team**, then **Add another agent or account**. Servers on their usual ports are found by themselves. Type the address of any other. Then choose how much the model remembers, and set the same size in that app. Ollama may start with only 4K, which is too little: use its context length slider or `OLLAMA_CONTEXT_LENGTH`. Agents need 64K or more to work well.
+
+Local models and agents from OpenRouter can work at the same time.
+
+## A Z.AI plan
+
+For the GLM Coding Plan. Z.AI [lists OpenCode as a supported tool](https://docs.z.ai/devpack/tool/opencode).
+
+1. Run `opencode auth login` in a terminal, choose **Z.AI Coding Plan**, and paste the key from your plan's page.
+2. Tick **Z.AI plan** in the setup, or press **Team**, **Add another agent or account**, then **The Z.AI plan**.
+
+The plan is [for your own use](https://docs.z.ai/legal-agreement/subscription-terms), in the tools they support. It has a five-hour limit and a weekly one. Swampnet can't read them, so type in what is left on the **Usage** page.
+
+## Free and cheap models from OpenRouter
+
+One [OpenRouter](https://openrouter.ai) key gives you many models, such as DeepSeek Flash and GLM. [OpenCode](https://opencode.ai) runs them, so install that first.
+
+1. Make a key on openrouter.ai and give it a spending limit there.
+2. In Swampnet tick **Models from OpenRouter** in the setup, or press **Team**, **Add another agent or account**, then **One from OpenRouter**. Then paste the key. It is kept in `.swampnet/settings.json` in your user folder and only sent to OpenRouter.
+3. Press **Add** next to a model. Without automatic mode, also press **Start watcher** on its card.
+
+- **Free models** allow 20 requests a minute and [50 a day](https://openrouter.ai/docs/api-reference/limits), or 1,000 a day once you have bought $10 of credit. The days start at midnight UTC. One task can take dozens of requests. Some of the companies behind them may train on what you send, so check OpenRouter's privacy settings.
+- **Paid models** stop at $1 a day until you change it on the **Usage** page. Swampnet checks about once a minute, so a little more can be spent. A limit on the key itself can't be passed.
+- **Easy, medium or hard:** the list says what each model is good for, and you can show one level only. This comes from [Artificial Analysis](https://artificialanalysis.ai)'s intelligence score, which OpenRouter passes on, compared with the best model on the list. Most models have no score. Those are marked **Not rated** and start as medium, or easy if they're small. After three tasks, Swampnet also counts how well a model's own tasks went.
+- Press **Edit** on an agent to give it another model, change its strength, or choose **How hard it thinks** where the model allows that.
+- On another computer, sign in to OpenRouter in OpenCode there. Swampnet doesn't send the key.
+
+## From your phone
+
+Off until you turn it on. Go to **Settings > Other devices**, pick your ZeroTier network, and choose a password. Then open the address it shows on your phone. Only that one network can connect, and only after logging in. The connection itself is plain http, which is fine inside ZeroTier because ZeroTier encrypts it. Don't forward the port on your router.
+
+Swampnet has to be running on the PC for this to work.
+
+## Several agents from one family, or on other computers
+
+Press **Team**, then **Add another agent or account**, as often as you like. Give each its own name, and give a second account its own account name, such as `Google 2`, so its usage is counted separately. The account is only a name. Capitals and spaces make no difference. Which sign-in an agent uses is the one in its app, on the computer where it runs. Reviews still go to a different model family first. Check that each provider's terms allow the accounts you use.
+
+To run an agent on a Linux or Mac computer:
+
+1. Go to **Settings > Other devices**, turn it on, and tick **Let agents on other computers join**.
+2. Press **Team**, then **Add another agent or account**, fill in the agent, and choose **On another computer** under **Where it runs**.
+3. On that computer, install the agent's app and sign in with the account it should use.
+4. Press **Copy the setup command** in Swampnet and run it in a terminal there. It needs Python 3.9 and curl.
+
+Once is enough for all your projects, now and later: when you pick the agent for a project, that computer copies the project into `~/swampnet` and starts the agent whenever there is work. Leave the terminal open, and run the same command again after a restart. The top of the page says when a computer isn't set up yet or has stopped answering. If you chose to paste, set the agent up from its card in each project instead.
+
+The copy is updated before each job, and the finished task's files are sent back for testing and review on this PC. Files that look like passwords or keys (such as `.env`), links, and folders like `node_modules` and `.git` are not copied. The agent's card names what was left out.
+
+To copy those too, open **Settings > This project > Other computers** and tick what the agents there should get. Everything is off at first, and each project has its own choice. Links, tool folders and `.git` go one way: changes made to them there don't come back, so commits made there stay there. A `node_modules` or `.git` that computer already has is left alone. Password files are only as safe as that computer and the network between, so use ZeroTier or similar.
+
+Projects of many gigabytes work. The first copy takes as long as your network needs, and carries on where it was if it is interrupted. After that only files that changed are sent. If the project is on the other computer already, type its folder there when you pick the agent for the project, and only what differs is sent. Files there that differ from this PC's are moved to `.swampnet` in that folder, and files this PC doesn't have are left alone and never sent.
+
+## Usage numbers
+
+Type these in on the **Usage** page. For Claude Code started by a watcher, Swampnet reads them itself while it runs, and for OpenRouter always. The other apps don't report theirs, so keep those numbers up to date. For Antigravity, `agy usage` in a terminal shows them.
+
+Each number stays as the last known one, with where it came from and how old it is.
+
+- **Resets** can repeat: pick **Every Monday** (or any day), **Every day** or **Every month**, and a time. When it comes, the account goes back to 100%.
+- **It has reset** sets it to 100% now, for when a provider resets your usage early. The usual day stays the same.
+- **Weekly and 5-hour limits** are kept apart, each with its own percentage and reset time. Claude Code started by a watcher reports both. For other apps, type both in, and leave the 5-hour one empty if the plan has none. When the 5-hour limit resets, the weekly number stays as it was.
+- **Ask each agent how much usage it has left when it joins** is in the project's Settings, and off at first. Agents often can't see this. They are told not to guess, and if one can't tell, the last known number stays. Antigravity is never asked, because it can't see its usage. The Usage page reminds you when its number is missing or more than a day old. Nobody is asked where Swampnet reads the number itself, for free models, or when the number is less than an hour old.
+
+### When usage runs low
+
+- **Save below** (weekly, 20% unless you change it): the agent only gets work that nobody else is strong enough for. If its usage resets within a day this is ignored, so what is left gets used.
+- **Stop at** (weekly, 5%): it finishes the task it is on and gets nothing new until the reset, however soon that is.
+- **Pause at** (5-hour, 10%): the same, but only for a few hours, and it carries on by itself. Before that, a medium task isn't started with less than 25% of the 5 hours left, or a hard one with less than 40%, if someone else can do it. Those two numbers are a guess.
+
+Tasks and reviews that wait for a stopped or paused agent go to others who are strong enough. If nobody is, or you chose the agent yourself, the task waits, and the top of the page says until when.
+
+## How full a conversation is
+
+For agents that a watcher starts in OpenCode, such as local models, the agent's card shows how full its conversation is, counted by OpenCode after each step. When the bar is full, OpenCode compacts the conversation into a summary. Swampnet keeps a quarter of the model's context free for answers, so a 64K profile compacts at about 49K, and a 128K one at about 98K. Each time the watcher starts the agent, it begins with an empty conversation.
+
+## One subagent at a time
+
+The start message tells agents to use one subagent at most and to report it. Swampnet can't see inside the apps, so this relies on them. Claude Code can enforce it. Add this to `.claude/settings.json` in your project:
+
+```json
+{ "env": { "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "1", "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1" } }
+```
+
+## Good to know
+
+- Everyone works in the same folder, so your tests may briefly see another agent's half-finished work. An agent can say a failure isn't its own, and the reviewer is told.
+- Each project's start messages act as keys. Don't share them.
+- Agents run as you, so an agent that can run commands can read any file you can, including Swampnet's own folder. On Windows the OpenRouter key is kept locked there, so it isn't shown to an agent that only looks around. Swampnet passes on what OpenRouter agents ask their model and adds the key itself, so they aren't given it. An agent that sets out to unlock the file could still do that. Give the key a spending limit on openrouter.ai, because no agent can get past that.
+- Your data is in the `.swampnet` folder in your user folder. Delete it to start fresh.
+- Tests: `python -m unittest discover tests`
+
+## License
+
+Swampnet is free to use, change and share for any noncommercial purpose, under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Selling it or using it commercially isn't covered.
+
+The two fonts in `app/web/fonts` have their own license, the [SIL Open Font License 1.1](app/web/fonts/LICENSE.txt).

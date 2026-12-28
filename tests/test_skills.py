@@ -1,0 +1,166 @@
+"""What only some agents can do, and pictures."""
+import json
+import os
+import struct
+import sys
+import unittest
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_swampnet as base  # noqa: E402
+from app import skills  # noqa: E402
+
+
+def png(w, h, shade=0):
+    part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))  # noqa: E731
+    rows = (b"\0" + bytes([shade]) * w * 3) * h
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows)) + part(b"IEND", b"")
+
+
+PICTURE = dict(title="Background", details="A pond at night", files=["art/**"], difficulty="easy", needs=["make images"])
+
+
+class Skills(base.Project):
+    def draw(self, data):
+        os.makedirs(os.path.join(self.dir, "art"), exist_ok=True)
+        with open(os.path.join(self.dir, "art", "pond.png"), "wb") as f:
+            f.write(data)
+
+    def task(self, n=1):
+        return next(t for t in self.state()["tasks"] if t["num"] == n)
+
+    def owner(self, n=1):
+        return next(a["name"] for a in self.state()["agents"] if a["id"] == self.task(n)["owner_id"])
+
+    def change(self, name, **d):
+        a = self.agent(name)
+        self.hub.human_call("update_agent", dict(dict(id=a["id"], family=a["family"], strength=a["strength"], cost=a["cost"], model=a["model"], wake=a["wake"]), **d))
+
+    def test_what_an_agent_can_do(self):
+        a = dict(skills="", family="gemini", model="", runs_on="")
+        self.assertEqual(skills.can_do(a), ["make images", "search the web"])
+        self.assertEqual(skills.can_do(dict(a, model="openrouter/google/gemini")), [])
+        self.assertEqual(skills.can_do(dict(a, skills="none")), [])
+        self.assertEqual(skills.can_do(dict(a, family="qwen", skills="Make Sounds, make sounds")), ["Make Sounds"])
+
+    def test_picture_facts(self):
+        self.assertRegex(skills.about("a.PNG", png(40, 30)), r"^PNG picture, 40 x 30, 1 KB$")
+        self.assertIn("NOT A PICTURE", skills.about("a.png", b"pretend"))
+        self.assertIn("NOT A PICTURE", skills.about("a.jpg", b"\xff\xd8\xff\xe0"))
+        jpg = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08" + struct.pack(">HH", 30, 40) + b"\0" * 9
+        self.assertIn("JPEG picture, 40 x 30", skills.about("a.jpg", jpg))
+        self.assertEqual(skills.about("a.zip", b"PK"), "")
+
+    def test_the_planners_know_and_the_task_goes_to_one_that_can(self):
+        self.build(PICTURE)
+        self.assertEqual(self.owner(), "gemini")
+        text = self.run_as("gemini", "next")
+        self.assertIn("THIS TASK NEEDS YOU TO: make images", text)
+        self.assertIn("--simple", text)
+
+    def test_a_plan_cannot_ask_for_what_nobody_can_do(self):
+        p = self.hub._project(self.pid)
+        with self.assertRaisesRegex(skills.Oops, "make music"):
+            self.hub._parse_plan(p, json.dumps([dict(PICTURE, needs="make music")]))
+        for who in self.badges:
+            self.run_as(who, "next")
+        with self.assertRaisesRegex(skills.Oops, "claude can't make images"):
+            self.hub._parse_plan(p, json.dumps([dict(PICTURE, owner="claude")]))
+
+    def test_a_simple_version_says_so(self):
+        self.build(PICTURE)
+        self.run_as("gemini", "next")
+        self.draw(png(20, 10))
+        self.run_as("gemini", "done", "1", "the image maker was at its limit, so I drew it with code", "--simple")
+        t = self.task()
+        self.assertEqual(t["simple"], 1)
+        self.assertIn("PNG picture, 20 x 10, 1 KB, new", t["diff"])
+        self.assertTrue(any("gemini couldn't make images for task 1, so it made a simple version" in m["body"] for m in self.state()["messages"]))
+        text = self.hub._review_text(self.agent("claude"), self.hub._project(self.pid), self.hub._one("SELECT * FROM tasks"))
+        self.assertIn("A SIMPLE VERSION", text)
+        self.assertIn("Open each changed picture", text)
+
+    def test_without_one_that_can_somebody_makes_a_simple_version(self):
+        self.build(PICTURE)
+        self.hub.human_call("set_aside", dict(id=self.agent("gemini")["id"]))
+        self.state()
+        self.assertNotEqual(self.owner(), "gemini")
+        self.assertIn("Nobody who can is free", self.run_as(self.owner(), "next"))
+
+    def test_a_plan_made_while_the_one_that_can_is_away_still_has_an_owner(self):
+        for who in self.badges:
+            self.run_as(who, "next")
+        self.hub._set("agents", self.agent("gemini")["id"], aside="x")
+        p = self.hub._project(self.pid)
+        self.hub._add_task(p, 1, dict(self.hub._valid_task(PICTURE)), [], "todo")
+        self.assertNotIn(self.owner(), ("gemini", None))
+
+    def test_undo_brings_a_picture_back_exactly(self):
+        old = png(20, 10, 7)
+        self.draw(old)
+        self.build(PICTURE)
+        self.run_as("gemini", "next")
+        self.draw(png(64, 64, 200))
+        self.run_as("gemini", "done", "1", "made it")
+        self.assertIn("64 x 64", self.task()["diff"])
+        self.hub.human_call("undo", dict(id=self.task()["id"]))
+        with open(os.path.join(self.dir, "art", "pond.png"), "rb") as f:
+            self.assertEqual(f.read(), old)
+
+    def test_the_owner_can_change_the_list(self):
+        self.change("gemini", skills="none")
+        self.change("qwen", skills="make images")
+        self.build(PICTURE)
+        self.assertEqual(self.owner(), "qwen")
+
+    def add(self, **d):
+        self.build(dict(title="T1", details="x", files=["src/a.py"], difficulty="easy", owner="claude"))
+        self.hub.human_call("add_task", dict(dict(project=self.pid, title="Loose", details="do it", files=[], difficulty="", owner_id=None), **d))
+
+    def test_a_task_without_files_or_difficulty(self):
+        self.add(owner_id=self.agent("gemini")["id"])
+        text = self.run_as("gemini", "next")
+        self.assertIn("work out which files it has to change, also new ones and how hard it is", text)
+        self.assertIn("First say what", self.run_as("gemini", "done", "2", "x", ok=False))
+        self.assertIn("Add the files", self.run_as("gemini", "needs", "2", "--easy", ok=False))
+        self.assertIn("how hard", self.run_as("gemini", "needs", "2", "art/pond.png", ok=False))
+        self.run_as("gemini", "needs", "2", "art/pond.png,", "src/b.py", "--hard")
+        self.assertEqual((self.task(2)["files"], self.task(2)["difficulty"], self.owner(2)), (["art/pond.png", "src/b.py"], "hard", "gemini"))
+        self.assertIn("ONLY CHANGE THESE FILES:\n- art/pond.png\n- src/b.py", self.run_as("gemini", "next"))
+        self.draw(png(5, 5))
+        self.run_as("gemini", "done", "2", "did it")
+        self.assertIn("5 x 5", self.task(2)["diff"])
+
+    def test_files_that_someone_uses_make_it_wait(self):
+        self.add(owner_id=self.agent("gemini")["id"], difficulty="easy")
+        self.run_as("claude", "next")
+        self.assertNotIn("how hard", self.run_as("gemini", "next"))
+        self.run_as("gemini", "needs", "2", "src/**")
+        self.assertNotIn("Loose", self.run_as("gemini", "next"))
+        self.assertIn("waiting for task 1", self.task(2)["blocked"])
+
+    def test_a_task_that_is_too_hard_goes_to_a_stronger_agent(self):
+        self.add()
+        who = self.owner(2)
+        self.hub._set("agents", self.agent(who)["id"], strength=3)
+        self.run_as(who, "next")
+        self.run_as(who, "needs", "2", "src/z.py", "--hard")
+        self.assertNotEqual(self.owner(2), who)
+        self.assertIn("found it hard", self.task(2)["why"])
+
+    def test_conversations_are_named_after_the_agent_and_its_task(self):
+        self.build(dict(PICTURE, title='Pond & "moon" %PATH%'))
+        a, p = self.hub._one("SELECT * FROM agents WHERE name='gemini'"), self.hub._project(self.pid)
+        self.assertEqual(self.hub._run_title(a, p), "Swampnet gemini 1. Pond moon PATH")
+
+    def test_tasks_of_a_removed_agent_go_to_someone_else(self):
+        t = lambda n, who, **d: dict(dict(title=f"T{n}", details="x", files=[f"src/{n}.py"], difficulty="easy", owner=who), **d)  # noqa: E731
+        self.build(t(1, "claude"), t(2, "qwen", after=[1]))
+        self.hub.human_call("remove_agent", dict(id=self.agent("qwen")["id"]))
+        self.assertIn(self.owner(2), ("claude", "gemini"))
+        self.hub.db.execute("UPDATE tasks SET owner_id=NULL WHERE num=2")       # as an older version left it
+        self.assertIn(self.owner(2), ("claude", "gemini"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1040 @@
+"""The one command every agent uses to talk to Swampnet.
+
+    python swamp.py <badge> next
+    python swamp.py <badge> say all "message"
+    python swamp.py <badge> wait             sleep until there is work, then exit
+    python swamp.py <badge> watch opencode   start the agent whenever there is work
+                                             (or: claude, antigravity, goose)
+    python swamp.py connect URL KEY BADGE    set up an agent on another computer
+    python swamp.py <badge> help
+
+It only talks to the Swampnet app: on this computer, or on the one it was
+connected to. In that case the agent works in its own copy of the project. The
+copy is brought up to date before each job, and the files of a finished task are
+sent back. The app refuses anything outside the task's files.
+"""
+import base64
+import contextlib
+import hashlib
+import functools
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.dirname(os.path.abspath(__file__))
+WAIT_HOURS = 12
+PIECE = 3_000_000    # bytes of a file in one request
+ASK_EVERY = 3        # seconds between asking whether the run may go on
+TRIES = 3            # starts in a row on the same work before the watcher gives up
+RUNNING = []                 # the app a watcher has started
+OFFLINE = "Swampnet is not running. Tell the user to open Swampnet, then end your turn."
+
+# Each is the app's own command line, signed in by its owner and otherwise left alone.
+# Only edits in the project and the Swampnet command are approved in advance.
+HARNESSES = {
+    "opencode": ["opencode", "run", "--title", "Swampnet", "{prompt}"],     # without a title it asks a model for one
+    "goose": ["goose", "run", "-t", "{prompt}"],
+    "claude": ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits", "--allowedTools", "{tools}",
+               "--output-format", "stream-json", "--verbose"],
+    "antigravity": ["agy", "-p", "{prompt}", "--mode", "accept-edits", "--settings", "{settings}"],
+}
+
+# Where their installers put them, since they aren't always on the PATH of an app opened from a menu.
+INSTALLED = {"opencode": ["Programs/OpenCode/opencode-cli.exe", "~/.opencode/bin/opencode"], "goose": ["Programs/Goose/resources/bin/goose.exe"],
+             "agy": ["agy/bin/agy.exe", "~/.local/bin/agy"], "claude": ["~/.local/bin/claude.exe", "~/.local/bin/claude"]}
+
+
+NO_AUTO = threading.Event()      # the app has said that its auto mode doesn't work here
+
+
+def log_name(badge):
+    """A badge lets its holder act as that agent, so it isn't used as a file name that others can see."""
+    return f"{badge.rsplit('-', 3)[0]}-{hashlib.sha256(badge.encode()).hexdigest()[:6]}.log"
+
+
+def new_places():
+    """The PATH as Windows has it now. A program keeps the one from when it was opened, so it misses what was installed since."""
+    import winreg
+    found = []
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"), (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, key) as k:
+                found += winreg.ExpandEnvironmentStrings(winreg.QueryValueEx(k, "Path")[0]).split(os.pathsep)
+        except OSError:
+            pass
+    return found
+
+
+def find(name):
+    if not shutil.which(name) and os.name == "nt":
+        have = os.environ.get("PATH", "").split(os.pathsep)
+        os.environ["PATH"] = os.pathsep.join(have + [p for p in dict.fromkeys(new_places()) if p and p not in have])
+    places = [os.path.join(os.environ.get("LOCALAPPDATA", ""), os.path.expanduser(p)) for p in INSTALLED.get(name, [])]
+    return shutil.which(name) or next((p for p in places if os.path.isfile(p)), None)
+
+
+def config():
+    with open(os.path.join(HOME, "server.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def call(payload, timeout=130, cfg=None):
+    cfg = cfg or config()
+    url = cfg.get("url") or f"http://127.0.0.1:{cfg['port']}"
+    headers = {"Content-Type": "application/json", "X-Swampnet-Agent": cfg.get("key", "")}
+    req = urllib.request.Request(url + "/agent", json.dumps(payload).encode(), headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def patiently(fn):
+    """What fn returns, with Ctrl+C working meanwhile: on Windows Python doesn't notice it while the network is slow to answer."""
+    out = {}
+
+    def work():
+        try:
+            out["value"] = fn()
+        except Exception as e:
+            out["error"] = e
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    while t.is_alive():
+        t.join(0.2)
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def poll(badge, give_up_at=None):
+    """Sleep until there is something for this agent. No model is involved, so
+    waiting is free. Returns the reply, or None when time ran out."""
+    offline_since = None
+    while give_up_at is None or time.time() < give_up_at:
+        try:
+            reply = patiently(lambda: call({"badge": badge, "cmd": "peek", "args": []}, 60))
+        except (OSError, ValueError):
+            offline_since = offline_since or time.time()
+            if give_up_at and time.time() - offline_since > 600:
+                return {"ok": False, "text": OFFLINE}
+            time.sleep(5)                    # Swampnet may just be restarting
+            continue
+        offline_since = None
+        if reply["text"] or not reply["ok"]:
+            return reply
+    return None
+
+
+def me():
+    return f"{sys.executable} {os.path.abspath(__file__)}".replace("\\", "/")
+
+
+def wait(badge):
+    reply = poll(badge, time.time() + WAIT_HOURS * 3600)
+    if reply is None:
+        print(f"Nothing happened for {WAIT_HOURS} hours. End your turn.")
+        return 0
+    if not reply["ok"]:
+        print(reply["text"])
+        return 1
+    print(f"There is work for you. NOW RUN:\n{command()} {badge} next")
+    return 0
+
+
+def command():
+    try:
+        return config()["command"]
+    except (OSError, ValueError, KeyError):
+        return me()
+
+
+# ---- an agent on another computer: its own copy of the project ----------------
+
+def safe(folder, rel):
+    """Where a project path lives in our copy. Refuses paths or links that lead out of it."""
+    full = os.path.realpath(os.path.join(folder, *rel.split("/")))
+    if not full.startswith(os.path.realpath(folder) + os.sep):
+        raise ValueError(f"{rel} is outside the project")
+    return full
+
+
+def digest(full):
+    h = hashlib.sha256()
+    try:
+        with open(full, "rb") as f:
+            for piece in iter(lambda: f.read(4 << 20), b""):
+                h.update(piece)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def gb(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e8 else f"{n / 1e6:.0f} MB"
+
+
+class Copy:
+    """This computer's copy. `base` remembers each file as the app last had it, `own` the files that were in the folder
+    already and are not the app's, and `seen` the hash of each file, so that it is read again only after a change."""
+
+    def __init__(self, badge, folder):
+        self.badge, self.folder = badge, folder
+        self.path = os.path.join(HOME, badge + ".files.json")
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                kept = json.load(f)
+        except (OSError, ValueError):
+            kept = {}
+        if not isinstance(kept.get("base"), dict):       # as it was kept before 0.11
+            kept = {"base": kept, "known": bool(kept)}
+        self.base, self.own, self.seen = kept["base"], kept.get("own") or {}, kept.get("seen") or {}
+        self.roots = set(kept.get("roots") or [])            # folders such as node_modules that came from the app
+        self.known = kept.get("known", bool(self.base))      # False until the first copy is complete
+
+    def ask(self, cmd, *args):
+        reply = call({"badge": self.badge, "cmd": cmd, "args": list(args)})
+        if not reply["ok"]:
+            raise ValueError(reply["text"])
+        return reply
+
+    def save(self):
+        with open(self.path + ".new", "w", encoding="utf-8") as f:
+            json.dump({"known": self.known, "roots": sorted(self.roots), "base": self.base, "own": self.own, "seen": self.seen}, f)
+        os.replace(self.path + ".new", self.path)
+
+    def listing(self):
+        while True:
+            reply = self.ask("files", "3")
+            if "wait" not in reply:
+                self.skip = set(reply["skip"])
+                return reply
+            print(f"Swampnet is reading the project, {gb(reply['wait'])} to go.", flush=True)
+
+    def now(self, rel):
+        """The hash of our own file, or None when there is none."""
+        full = safe(self.folder, rel)
+        try:
+            st = os.stat(full)
+        except OSError:
+            self.seen.pop(rel, None)
+            return None
+        kept = self.seen.get(rel)
+        if not kept or kept[:2] != [st.st_size, st.st_mtime_ns]:
+            kept = self.seen[rel] = [st.st_size, st.st_mtime_ns, digest(full)]
+        return kept[2]
+
+    def extra(self, rel):
+        """The folder such as node_modules or .git that this is in, or "". Those only come here, nothing goes back."""
+        parts = rel.split("/")
+        return next(("/".join(parts[:i + 1]) for i, x in enumerate(parts[:-1]) if x in self.skip), "")
+
+    def fetch(self, rel, want):
+        """Get one file in pieces. Ours is replaced only when all of it is here. False if it changed meanwhile."""
+        full, h, at, more = safe(self.folder, rel), hashlib.sha256(), 0, True
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        part = os.path.join(os.path.dirname(full), f".swampnet-{os.path.basename(full)[-80:]}.part")
+        try:
+            with open(part, "wb") as f:
+                locked = False
+                while more:
+                    reply = self.ask("getfile", rel, at)
+                    data, more = base64.b64decode(reply["data"]), reply["more"]
+                    if reply.get("private") and not locked:
+                        os.chmod(part, 0o600)            # a password or key: only for this user
+                        locked = True
+                    f.write(data)
+                    h.update(data)
+                    at += len(data)
+            if h.hexdigest() != want:
+                return False
+            os.replace(part, full)
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
+        st = os.stat(full)
+        self.seen[rel] = [st.st_size, st.st_mtime_ns, want]
+        return True
+
+    def pull(self):
+        """Match the app's files, but keep edits to the task in hand."""
+        listing = self.listing()
+        theirs, mine = listing["files"], set(listing["mine"])
+        first = not self.known
+        if first:                            # what is here already and isn't the app's is left alone, and never sent
+            self.own = {rel: self.now(rel) for rel in self.local() if rel not in theirs}
+        ours = {root for root in {self.extra(rel) for rel in theirs} - {""} - self.roots if os.path.exists(os.path.join(self.folder, *root.split("/")))}
+        self.roots |= {self.extra(rel) for rel in theirs} - {""} - ours
+        todo = []
+        for rel in sorted(theirs.keys() | self.base.keys()):
+            new, old = theirs.get(rel, [None])[0], self.base.get(rel)
+            root = self.extra(rel)
+            if root in ours:
+                continue                     # this computer has its own, made for its own system
+            now = self.now(rel)
+            if now != new:
+                if root and now != old:
+                    if new is None:
+                        self.base.pop(rel, None)
+                    continue                 # it was changed here, such as by installing packages: it stays
+                if now != old and not first and (rel in mine or (listing["busy"] and new == old)):
+                    continue                 # our own unfinished work
+                if new is None:
+                    if now is not None and rel not in self.own:
+                        os.remove(safe(self.folder, rel))
+                else:
+                    todo.append(rel)
+                    continue
+            if new is None:
+                self.base.pop(rel, None)
+            else:
+                self.base[rel] = new
+        size = sum(theirs[rel][1] for rel in todo)
+        if size > shutil.disk_usage(self.folder).free - 1e9:
+            raise ValueError(f"This needs {gb(size)}, and there isn't that much room on this computer.")
+        self.save()
+        done = told = saved = 0
+        aside = os.path.join(self.folder, ".swampnet", "replaced-" + time.strftime("%Y%m%d-%H%M%S"))
+        for rel in todo:
+            if (first and rel not in self.base or rel in self.own) and self.now(rel) is not None:      # not the app's: keep it, in case it matters
+                keep = os.path.join(aside, *rel.split("/"))
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                shutil.move(safe(self.folder, rel), keep)
+            if self.fetch(rel, theirs[rel][0]):
+                self.base[rel] = theirs[rel][0]
+                self.own.pop(rel, None)
+            done += theirs[rel][1]
+            if size > 5e7 and time.time() - told > 10:
+                told = time.time()
+                print(f"Copying the project: {gb(done)} of {gb(size)}", flush=True)
+            if done - saved > 2e8:           # so a broken connection doesn't start it all over
+                saved = done
+                self.save()
+        if os.path.isdir(aside):
+            print(f"Files here that differed from Swampnet's were moved to {aside}", flush=True)
+        self.known = True
+        self.save()
+
+    def local(self):
+        for root, dirs, names in os.walk(self.folder):
+            dirs[:] = [d for d in dirs if d not in self.skip]
+            for n in names:
+                full = os.path.join(root, n)
+                if not os.path.islink(full) and not (n.startswith(".swampnet-") and n.endswith(".part")):
+                    yield os.path.relpath(full, self.folder).replace(os.sep, "/")
+
+    def push(self):
+        """Send the task's changed files. Returns the changed files the app would not take."""
+        self.listing()
+        have = {rel: self.now(rel) for rel in self.local()}
+        changed = [rel for rel in sorted(have.keys() | self.base.keys())
+                   if not self.extra(rel) and have.get(rel) != self.base.get(rel) and not (rel in self.own and have.get(rel) in (self.own[rel], None))]
+        allowed = set(self.ask("mayput", *changed)["paths"]) if changed else set()
+        for rel in changed:
+            if rel not in allowed:
+                continue
+            if rel in have:
+                self.send(rel, have[rel])
+                self.base[rel] = have[rel]
+                self.own.pop(rel, None)
+            else:
+                self.ask("dropfile", rel)
+                self.base.pop(rel, None)
+            self.save()
+        return [rel for rel in changed if rel not in allowed]
+
+    def send(self, rel, want):
+        at = 0
+        with open(safe(self.folder, rel), "rb") as f:
+            piece = f.read(PIECE)
+            while True:
+                after = f.read(PIECE)
+                self.ask("putfile", rel, base64.b64encode(piece).decode(), at, 1 if after else 0, want)
+                if not after:
+                    return
+                at, piece = at + len(piece), after
+
+
+def my_copy(badge):
+    try:
+        folder = config().get("places", {}).get(badge)
+    except (OSError, ValueError):
+        return None
+    return Copy(badge, folder) if folder else None
+
+
+def places_differ(folder, badge):
+    return os.path.abspath(os.path.expanduser(folder)) != config().get("places", {}).get(badge)
+
+
+def stop(proc):
+    """A watcher started by serve_team ends itself, and the app it runs, when this closes."""
+    proc.stdin.close()
+    try:
+        proc.wait(15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+@contextlib.contextmanager
+def still_here(cfg, badge):
+    """Keep saying that this computer is connected while a project is being copied, which can take long."""
+    done = threading.Event()
+
+    def beat():
+        while not done.wait(10):
+            try:
+                call({"badge": badge, "cmd": "jobs", "args": [socket.gethostname()]}, 20, cfg)
+            except (OSError, ValueError):
+                pass
+
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        yield
+    finally:
+        done.set()
+
+
+def serve_team(cfg, url, key, badge, app):
+    """Work on every project that this member of the team is put on, also later ones."""
+    print("Connected. Projects start here by themselves when this agent is picked for them.\n"
+          "Keep this running; press Ctrl+C to stop. After a restart, run the same command again.", flush=True)
+    running, failed = {}, {}
+    try:
+        while True:
+            try:
+                reply = call({"badge": badge, "cmd": "jobs", "args": [socket.gethostname()]}, 20, cfg)
+            except (OSError, ValueError):
+                time.sleep(10)               # Swampnet is away, or no longer lets this computer in
+                continue
+            if not reply["ok"]:
+                print(reply["text"])
+                return 1
+            jobs, folders = reply["jobs"], reply.get("folders", {})
+            for job in jobs:
+                if job in running and job in folders and places_differ(folders[job], job):
+                    stop(running.pop(job))   # it was told to work in another folder
+                if job in running or time.time() < failed.get(job, 0):
+                    continue
+                with still_here(cfg, badge):
+                    bad = connect([url, key, job], quiet=True)
+                if bad:
+                    failed[job] = time.time() + 60
+                else:
+                    # It ends itself, and the app it runs, when this pipe closes, however this program ends
+                    running[job] = subprocess.Popen([sys.executable, os.path.abspath(__file__), job, "watch", app], stdin=subprocess.PIPE,
+                                                    env=dict(os.environ, SWAMPNET_HIDDEN="1"))
+            for job in [j for j in running if j not in jobs]:      # taken off the project, or it is finished
+                stop(running.pop(job))
+            time.sleep(10)
+    finally:
+        for proc in running.values():
+            stop(proc)
+
+
+def connect(args, quiet=False):
+    app = ""
+    if "--watch" in args:
+        at = args.index("--watch")
+        app, args = "".join(args[at + 1:at + 2]), args[:at] + args[at + 2:]
+    if len(args) not in (3, 4):
+        print("Copy the whole setup command from the agent's page in Swampnet and run it again.")
+        return 2
+    url, key, badge = args[0].rstrip("/"), args[1], args[2]
+    try:
+        cfg = config()
+    except (OSError, ValueError):
+        cfg = {}
+    if "port" in cfg:
+        print("This folder belongs to the Swampnet app itself. Run the setup command exactly as it was copied.")
+        return 1
+    cfg.update(url=url, key=key, command=me())
+    places = cfg.setdefault("places", {})
+    try:
+        about = call({"badge": badge, "cmd": "about", "args": []}, 20, cfg)
+        if not about["ok"]:
+            print(about["text"])
+            return 1
+        if about.get("team"):
+            return serve_team(cfg, url, key, badge, app or "opencode")
+        name = "".join(c if c.isalnum() or c in "-_" else "-" for c in about["project"]).strip("-") or "project"
+        chosen = args[3] if len(args) == 4 else about.get("folder")       # typed on Swampnet's page: a copy that is here already
+        folder = os.path.abspath(os.path.expanduser(chosen)) if chosen else places.get(badge) or os.path.abspath(os.path.expanduser(f"~/swampnet/{name}-{about['name']}"))
+        if about.get("folder") and not os.path.isdir(folder):
+            print(f"There is no folder {folder} on this computer. Correct it on {about['name']}'s card in Swampnet.")
+            return 1
+        if badge in places and places[badge] != folder and os.path.exists(os.path.join(HOME, badge + ".files.json")):
+            os.remove(os.path.join(HOME, badge + ".files.json"))         # that described the other folder
+        if places.get(badge) != folder and not about.get("folder") and os.path.isdir(folder) and os.listdir(folder):
+            print(f"{folder} already has files in it, so it was left alone. Add an empty folder's path to the end of the command, or if this is "
+                  f"a copy of the project, type it on {about['name']}'s card in Swampnet.")
+            return 1
+        os.makedirs(folder, exist_ok=True)
+        places[badge] = folder
+        with open(os.open(os.path.join(HOME, "server.json"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        Copy(badge, folder).pull()           # first, so nobody counts on this agent while gigabytes are on their way
+        done = call({"badge": badge, "cmd": "moved", "args": [folder, me(), socket.gethostname()]}, 20)
+    except (OSError, ValueError) as e:
+        print(f"Could not connect to {url}: {e}")
+        return 1
+    if quiet:
+        print(f"{about['name']} is on {about['project']}, in {folder}", flush=True)
+        return 0
+    if app:
+        print(f"Connected. The project is in {folder}\nAfter a restart, run the same command again.\n")
+        return watch(badge, [app])
+    print(f"Connected. The project is in {folder}\n\nOpen that folder in {about['name']}'s app and paste this message:\n\n{done['text']}")
+    return 0
+
+
+def antigravity_settings(badge, windows=os.name == "nt"):
+    """Settings for the runs started here: the owner's own permission rules, plus
+    the Swampnet command. The owner's settings file is only read, never changed."""
+    path = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "settings.json")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            rules = dict(json.load(f).get("permissions") or {})
+    except FileNotFoundError:
+        rules = {}
+    mine = f"{command()} {badge}"
+    if windows:              # there, plain rules must match the whole command
+        mine = "regex:" + " ".join(re.escape(word) for word in mine.split(" ")) + "( .*)?"
+    rules["allow"] = list(rules.get("allow") or []) + [f"command({mine})"]
+    out = os.path.join(HOME, badge + ".antigravity.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"permissions": rules}, f, indent=1)
+    return out
+
+
+def has_auto(exe, name):
+    """Can this app judge by itself which commands are safe? If it turns out later that it can't, NO_AUTO is set."""
+    if name == "agy":                        # it does that in a sandbox, which older Windows doesn't have
+        return os.name != "nt" or sys.getwindowsversion().build >= 26100
+    try:
+        about = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return bool(re.search(rb'--permission-mode[^-]*"auto"', about))
+
+
+def in_auto(argv, name, badge):
+    """The same command, but in the app's own auto mode: it runs ordinary commands and still refuses risky ones."""
+    if name == "agy":
+        return ["auto" if a == "accept-edits" else a for a in argv]
+    mine = f"Bash({command()} {badge}:*)"       # auto mode may drop rules with a wildcard, so the main command also goes in as it is
+    return ["auto" if a == "acceptEdits" else f"{mine},Bash({command()} {badge} next)" if a == mine else a for a in argv]
+
+
+def pass_on(stream):
+    """Show what Antigravity says on the side, and notice when it has no auto mode here."""
+    for line in stream:
+        say(line)
+        if re.search(r"\bauto\b.*(unavailable|not (available|supported))", line, re.I):
+            NO_AUTO.set()
+
+
+def chosen_model(reply, given, env):
+    """(extra options, environment) that make OpenCode use this agent's own model, whatever its default is.
+    Everything goes to this one run: OpenCode's own settings are not changed."""
+    try:
+        about = json.loads(reply)
+        model = about["model"]
+        maker, name = model.split("/", 1)
+    except (ValueError, KeyError, TypeError):
+        return [], env
+    if "--model" in given or "-m" in given:
+        return [], env
+    size, env = about.get("context") or 0, dict(env)
+    # OpenCode shortens the conversation when what is left can't hold a full answer, so half for answers would waste half.
+    limit = {"limit": {"context": size, "output": min(32768, max(1024, size // 4))}} if size else {}
+    if about.get("effort"):                  # how hard it thinks before it answers
+        limit["options"] = {"reasoning": {"effort": about["effort"]}}
+    provider = {"models": {name: limit}}
+    if maker == "launchpad":                 # like the settings Launchpad writes, but always for the model that is loaded now
+        provider = {"npm": "@ai-sdk/openai-compatible", "name": "Local Model Launchpad", "models": {name: dict(limit, name="Loaded model")},
+                    "options": {"baseURL": f"http://127.0.0.1:{about['port']}/v1", "timeout": 3600000, "chunkTimeout": 3600000}}
+    elif about.get("url"):                   # Ollama, LM Studio and the like
+        provider = {"npm": "@ai-sdk/openai-compatible", "name": "Local models", "models": {name: dict(limit, name=name)},
+                    "options": {"baseURL": about["url"], "timeout": 3600000, "chunkTimeout": 3600000}}
+    elif maker == "openrouter":
+        # Swampnet passes these requests on and adds the key, so neither OpenCode nor the model ever has it. On another
+        # computer OpenCode has to be signed in itself.
+        if about.get("via"):
+            provider["options"] = {"baseURL": f"http://127.0.0.1:{config()['port']}/openrouter/v1", "apiKey": about["via"]}
+            env["OPENROUTER_API_KEY"] = about["via"]
+    # A provider that OpenCode knows and is signed in to itself, such as Z.AI, needs nothing more than its name
+    env.setdefault("OPENCODE_CONFIG_CONTENT", json.dumps({"small_model": model, **({"provider": {maker: provider}} if limit or provider.get("options") else {})}))
+    return ["--model", model], env
+
+
+def opencode_options(exe, given):
+    """Options that not every OpenCode has. OpenCode 2 shares one background server that keeps the settings it was first
+    started with. Each agent needs its own model and key, so each run gets a server of its own. Its JSON output says how
+    full the conversation is."""
+    try:
+        about = subprocess.run([exe, "run", "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    known, more = about.stdout + about.stderr, []
+    if b"--standalone" in known and "--standalone" not in given and "--server" not in given:
+        more.append("--standalone")
+    if b"--format" in known and not any(g.startswith("--format") for g in given):
+        more += ["--format", "json"]
+    return more
+
+
+FAILED = threading.Event()               # the run that is on ended with an error or was closed, and Swampnet has been told
+
+
+MIDWAY = threading.Event()               # the app is reporting what it does, and has not said that it is done
+
+
+SAID = [""]                              # the last thing the app said
+
+
+def say(text):
+    if text.strip():
+        SAID[0] = " ".join(text.split())[-240:]
+    print(text, end="" if text.endswith("\n") else "\n", flush=True)
+
+
+def tell(badge, cmd, *args):
+    try:
+        call({"badge": badge, "cmd": cmd, "args": [str(a) for a in args]}, 10)
+        return True
+    except (OSError, ValueError):
+        return False                         # Swampnet is away
+
+
+def why_failed(error):
+    """(what went wrong, HTTP status or "") from OpenCode's report. "Provider returned error" is all OpenRouter says itself.
+    What the company behind the model said is further in."""
+    about = error.get("data") or error
+    status, text = about.get("status") or about.get("statusCode") or "", about.get("message") or error.get("name") or error.get("type") or ""
+    try:
+        inner = json.loads((about.get("response") or {}).get("body") or about.get("responseBody") or "{}")["error"]
+        more = inner.get("metadata") or {}
+        status = inner.get("code") if isinstance(inner.get("code"), int) else status
+        said = more.get("raw") or ""
+        try:
+            said = json.loads(said)
+            said = (said.get("error") or said) if isinstance(said, dict) else said
+            said = said.get("message") if isinstance(said, dict) else said
+        except (ValueError, TypeError):
+            pass
+        if said:
+            text = f"{more.get('provider_name') or 'Its provider'} said: {said}"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    kind = {429: "The model is busy or out of requests for now. ", 402: "The account has no credit for this. ", 401: "The sign-in or key wasn't accepted. ",
+            403: "The provider doesn't allow this. ", 404: "The provider doesn't have this model. "}.get(status, "")
+    if not kind and ("rate-limit" in str(error.get("type")) or "rate-limited" in str(text)):
+        kind = "The model is busy or out of requests for now. "
+    elif not kind and isinstance(status, int) and status >= 500:
+        kind = "The company running the model has a problem. "
+    return kind + str(text)[:300], status
+
+
+def claude_usage(event):
+    """{"five_hour": [percent left, reset time], "seven_day": ...} from Claude Code's own report. The report isn't
+    documented, so anything unexpected is ignored."""
+    windows = (event.get("rate_limit_info") or {}).get("unifiedWindows") or {}
+    return {k: [round(100 * (1 - min(1, max(0, w["utilization"]))), 1), w.get("resetsAt") if isinstance(w.get("resetsAt"), (int, float)) else None]
+            for k, w in windows.items() if isinstance(w, dict) and isinstance(w.get("utilization"), (int, float))}
+
+
+MODELS = {}                              # {helper id, or None for the agent itself: the model that Claude Code said it used}
+
+
+def show(line, badge):
+    """Print what Claude Code says, and pass on how much usage it has left."""
+    try:
+        event = json.loads(line)
+        kind = event.get("type")
+        MIDWAY.clear() if kind == "result" else MIDWAY.set()
+        if kind == "system" and event.get("subtype") == "init" and event.get("permissionMode") in ("default", "manual"):
+            NO_AUTO.set()                    # with -p that refuses even edits
+        elif kind == "assistant":
+            helper, model = event.get("parent_tool_use_id"), event["message"].get("model")
+            if model and model != "<synthetic>" and MODELS.get(helper) != model:
+                MODELS[helper] = model
+                tell(badge, *(("helper", helper, model) if helper else ("ran", model)))
+            for part in event["message"]["content"]:
+                if part.get("type") == "text":
+                    say(part["text"])
+                elif part.get("type") == "tool_use":
+                    print(f"  [{part.get('name')}]", flush=True)
+                    if part.get("name") in ("Agent", "Task"):
+                        about = part.get("input") or {}
+                        tell(badge, "helper", part.get("id"), about.get("model") or "", about.get("effort") or "", about.get("description") or "")
+        elif kind == "result" and event.get("is_error"):
+            said = event.get("result") or "Claude Code stopped with an error."
+            print(said, flush=True)
+            if tell(badge, "failed", said):
+                FAILED.set()
+        elif kind == "rate_limit_event" and claude_usage(event):
+            call({"badge": badge, "cmd": "usage", "args": [json.dumps(claude_usage(event))]}, 10)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        say(line)
+    except OSError:
+        pass                                 # Swampnet is away; the next report will do
+
+
+class OpenCodeOutput:
+    """Prints what OpenCode says, and passes on how full the conversation is. OpenCode makes room by itself, by
+    replacing the conversation with a summary; that shows as a sudden drop."""
+
+    def __init__(self, badge, env):
+        self.badge, self.peak, self.shortened, self.full = badge, 0, 0, 0
+        try:
+            about = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            maker, name = about["small_model"].split("/", 1)
+            limit = about["provider"][maker]["models"][name]["limit"]
+            self.full = limit["context"] - limit["output"]
+        except (KeyError, ValueError, TypeError, AttributeError):
+            pass                             # a model that Swampnet didn't choose
+
+    def show(self, line):
+        try:
+            event = json.loads(line)
+            kind, part = event.get("type"), event.get("part") or {}
+            MIDWAY.clear() if kind == "error" else MIDWAY.set()
+            if kind == "text":
+                say(part["text"])
+            elif kind == "tool_use":
+                print(f"  [{part.get('tool')}] {(part.get('state') or {}).get('title') or ''}".rstrip(), flush=True)
+                about = (part.get("state") or {}).get("input") or {}
+                if part.get("tool") in ("subagent", "task") and isinstance(about, dict):
+                    tell(self.badge, "helper", part.get("callID") or part.get("id"), about.get("model") or "", "", about.get("description") or "")
+            elif kind == "error":
+                said, status = why_failed(event.get("error") or {})
+                print("Error:", said, flush=True)
+                if tell(self.badge, "failed", said, status):
+                    FAILED.set()
+            elif kind == "retry" and event.get("attempt", 0) >= 3:      # it goes on trying for a minute or more
+                tell(self.badge, "trouble", why_failed(event.get("error") or {})[0])
+            elif kind == "step_finish":
+                self.count(part["tokens"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            say(line)
+        except OSError:
+            pass                             # Swampnet is away; the next step will do
+
+    def count(self, tokens):
+        cache = tokens.get("cache") or {}
+        used = sum(n or 0 for n in (tokens["input"], tokens["output"], tokens.get("reasoning"), cache.get("read"), cache.get("write")))
+        if not used:
+            return
+        if used < self.peak * 0.7:
+            self.shortened, self.peak = self.shortened + 1, used
+        self.peak = max(self.peak, used)
+        call({"badge": self.badge, "cmd": "context", "args": [used, self.full, self.shortened]}, 10)
+
+
+def end(proc):
+    """End the app and everything it started."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+                proc.wait(5)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+    proc.wait()
+
+
+def end_with_swampnet():
+    """In automatic mode Swampnet holds the other end of our input. When that closes it has stopped, so we do too."""
+    def listen():
+        try:
+            while os.read(0, 1024):          # not sys.stdin: Python can't end while a thread is reading that
+                pass
+        except OSError:
+            pass
+        for proc in list(RUNNING):
+            end(proc)
+        os._exit(0)
+    threading.Thread(target=listen, daemon=True).start()
+
+
+def ended_by_hand(code):
+    """Task Manager gives a program that it ends the code 1. That is also a common code for errors, so it only counts for an
+    app that was in the middle of its work and reported no error."""
+    return code in (-signal.SIGTERM, -signal.SIGKILL) if os.name != "nt" else code == 1 and MIDWAY.is_set()
+
+
+def run(badge, argv, folder, env):
+    """Run the app until it finishes. Returns True if the owner stopped the project meanwhile."""
+    reads = None                             # what turns the app's own report into plain lines
+    if "stream-json" in argv:
+        reads = functools.partial(show, badge=badge)
+    elif "--format" in argv and "json" in argv:
+        reads = OpenCodeOutput(badge, env).show
+    auto, says, plain = "auto" in argv, {}, not reads and "--settings" in argv
+    if plain:                                # Antigravity: plain text
+        reads = say
+    if auto and plain:
+        says = dict(stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, env=env, start_new_session=os.name != "nt",
+                            **dict(dict(stdout=subprocess.PIPE, encoding="utf-8", errors="replace") if reads else {}, **says))
+    RUNNING.append(proc)
+    try:
+        if says:
+            threading.Thread(target=pass_on, args=(proc.stderr,), daemon=True).start()
+        stopped = follow(badge, proc, reads, auto)
+        if auto and NO_AUTO.is_set():
+            print("Its auto mode isn't available here, so it may only edit files. Starting it again.", flush=True)
+            return True
+        if not stopped and not FAILED.is_set() and ended_by_hand(proc.returncode) and tell(badge, "ended"):
+            print("\nIts app was closed while it worked. It stays stopped until you press Try again in Swampnet.", flush=True)
+            FAILED.set()
+        elif plain and not stopped and proc.returncode and SAID[0] and tell(badge, "failed", SAID[0]):
+            FAILED.set()
+        return stopped
+    finally:
+        RUNNING.remove(proc)
+
+
+def follow(badge, proc, reads, auto=False):
+    heard = [time.time()]                    # when the app last printed something, where that passes through here
+
+    def read():
+        for line in proc.stdout:
+            heard[0] = time.time()
+            reads(line)
+    if reads:
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+    try:
+        while True:
+            try:
+                proc.wait(ASK_EVERY)
+                if reads:
+                    reader.join(5)           # its last lines
+                return False
+            except subprocess.TimeoutExpired:
+                pass
+            if auto and NO_AUTO.is_set():
+                end(proc)
+                return True
+            try:
+                if call({"badge": badge, "cmd": "running", "args": [int(time.time() - heard[0])] if reads else []}, 10)["text"] == "stop":
+                    end(proc)
+                    return True
+            except (OSError, ValueError, KeyError):
+                pass                         # Swampnet is restarting; let the agent carry on
+    except KeyboardInterrupt:
+        end(proc)
+        raise
+
+
+class Both:
+    """Prints to the window and keeps a copy, so what an agent said can still be read when its window is closed."""
+
+    def __init__(self, window, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.window, self.copy = window, open(path, "w", encoding="utf-8", errors="replace")
+
+    def write(self, text):
+        self.copy.write(text)
+        self.copy.flush()
+        return self.window.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self.window, name)
+
+
+def watch(badge, args):
+    """Poll for free and start the agent's own app only when there is work.
+    Each start is a fresh conversation, which suits small context windows."""
+    if args and args[0] == "--run" and len(args) > 1 and any("{prompt}" in a for a in args[1:]):
+        template = args[1:]
+    elif args and args[0] in HARNESSES:
+        template = HARNESSES[args[0]] + args[1:]
+    else:
+        print("Say what to start: " + ", ".join(HARNESSES) + "\nExtra options go after the name, for example: "
+              "watch opencode --model ollama/qwen3-coder\nFor another app: watch --run myapp {prompt}")
+        return 2
+    exe = find(template[0])
+    if not exe:
+        print(f"Could not find {template[0]}. Check that it runs from this window.")
+        return 1
+    try:
+        allowed = call({"badge": badge, "cmd": "watching", "args": [template[0]]}, 20)
+        settings = antigravity_settings(badge) if "{settings}" in template else ""
+    except OSError:
+        print("Swampnet is not running. Open it, then run this again.")
+        return 1
+    except (ValueError, AttributeError, TypeError):
+        print("Could not read Antigravity's own settings file (~/.gemini/antigravity-cli/settings.json), so it was not started.")
+        return 1
+    if not allowed["ok"]:
+        print(allowed["text"])
+        return 1
+    if os.name == "nt":                      # a window can inherit from the program that opened it that Ctrl+C does nothing
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+    # One plain line: on Windows this may pass through a .cmd file, which mangles quotes and newlines.
+    place = my_copy(badge)
+    prompt = ("You take your work from a terminal command. Each time you run it, it prints one job. Do that job yourself, then "
+              "run the same command again to get the next job. Keep going until it prints STOP. Run it exactly as written, "
+              f"never in a loop or a script. It prints everything you need, so don't look in the folder it is in. The command is: {command()} {badge} next")
+    argv = [exe] + [a.replace("{prompt}", prompt).replace("{tools}", f"Bash({command()} {badge}:*)").replace("{settings}", settings) for a in template[1:]]
+    can_auto = args[0] in ("claude", "antigravity") and has_auto(exe, template[0])
+    if args[0] == "opencode":
+        argv += opencode_options(exe, args)
+    print("Watching for work. Waiting costs nothing. Keep this running; press Ctrl+C to stop.", flush=True)
+    if allowed["text"]:
+        print(allowed["text"], flush=True)
+    env = dict(os.environ, CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS="1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH="1")
+    last, tries = None, 0
+    while True:
+        reply = poll(badge)
+        if not reply["ok"]:
+            print(reply["text"])
+            return 1
+        tries = tries + 1 if reply["text"] == last else 1
+        last = reply["text"]
+        if tries > TRIES:
+            tell(badge, "gaveup", TRIES, SAID[0])
+            print(f"\nStarted {TRIES} times but the same work is still waiting ({last}). Check the messages above.\n"
+                  "It is set aside now. To go on, press Try again in Swampnet.", flush=True)
+            last = None
+            continue
+        try:
+            allowed = call({"badge": badge, "cmd": "watching", "args": [template[0], "start"]}, 20)
+        except (OSError, ValueError):
+            continue                         # Swampnet just went away; poll waits for it
+        if not allowed["ok"]:                # switched off while this window was open
+            print(allowed["text"])
+            return 1
+        print(f"\n[{time.strftime('%H:%M')}] {last}. Starting {template[0]}.", flush=True)
+        try:
+            more, its_env = chosen_model(allowed["text"], args, env) if template[0] == "opencode" else ([], env)
+            titled = [reply.get("title") or x if x == "Swampnet" else x for x in argv]
+            auto = can_auto and allowed["text"] == "auto" and not NO_AUTO.is_set()
+            FAILED.clear()
+            MIDWAY.clear()
+            SAID[0] = ""
+            if run(badge, (in_auto(titled, template[0], badge) if auto else titled) + more, place.folder if place else reply["folder"], its_env):
+                if not (auto and NO_AUTO.is_set()):
+                    print("\nStopped from Swampnet. Waiting until it may work again.", flush=True)
+                last = None
+            if FAILED.is_set():
+                last = None                  # Swampnet knows, and says when to try again
+        except OSError as e:
+            print(f"Could not start {template[0]}: {e}")
+            return 1
+
+
+def window(badge):
+    """A window that shows what a watcher prints that Swampnet runs out of sight. It closes when Swampnet says so."""
+    if os.name == "nt":
+        import ctypes
+        sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")      # its own window, not the one Swampnet has
+        ctypes.windll.kernel32.SetConsoleTitleW(f"Swampnet: {badge.rsplit('-', 3)[0]}")
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
+    print("What this agent's app prints. You can close this window, the agent carries on.\n", flush=True)
+    path, at = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", log_name(badge)), 0
+    while True:
+        try:
+            with open(path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size < at:                # it was started again
+                    at = 0
+                f.seek(at)
+                new = f.read()
+        except OSError:
+            new = b""
+        cut = len(new) if new.endswith(b"\n") else new.rfind(b"\n") + 1      # whole lines, so no letter is cut in half
+        if cut:
+            print(new[:cut].decode("utf-8", "replace").replace("\r", ""), end="", flush=True)
+            at += cut
+        time.sleep(0.5)
+
+
+def main(argv):
+    for s in (sys.stdout, sys.stderr):
+        s.reconfigure(encoding="utf-8", errors="replace")
+    if argv and argv[0] == "connect":
+        try:
+            return connect(argv[1:])
+        except KeyboardInterrupt:
+            return 0
+    if len(argv) < 2:
+        print("Usage: python swamp.py <badge> next")
+        return 2
+    badge, cmd, args = argv[0], argv[1].lower(), argv[2:]
+    if cmd == "window":
+        end_with_swampnet()
+        try:
+            window(badge)
+        except KeyboardInterrupt:
+            return 0
+    if cmd in ("wait", "watch"):
+        try:
+            if os.environ.pop("SWAMPNET_HIDDEN", ""):
+                end_with_swampnet()          # Swampnet keeps what this prints
+            elif cmd == "watch":
+                try:
+                    sys.stdout = Both(sys.stdout, os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", log_name(badge)))
+                except OSError:
+                    pass
+            code = wait(badge) if cmd == "wait" else watch(badge, args)
+            return code
+        except KeyboardInterrupt:
+            return 0
+    if "--file" in args:                    # long text is safer in a file than in quotes
+        i = args.index("--file")
+        try:
+            with open(args[i + 1], encoding="utf-8-sig") as f:
+                args[i:i + 2] = [f.read()]
+        except (IndexError, OSError, UnicodeDecodeError) as e:
+            print(f"Could not read the file after --file: {e}")
+            return 1
+    elif cmd == "plan" and args:
+        try:
+            with open(args[0], encoding="utf-8-sig") as f:
+                args = [f.read()]
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"Could not read the plan file: {e}")
+            return 1
+    try:
+        place, left = my_copy(badge), []
+        if place and cmd in ("done", "stuck", "refuse"):
+            left = place.push()
+        if cmd in ("propose", "done") and os.environ.get("CLAUDECODE") and os.environ.get("CLAUDE_EFFORT"):
+            tell(badge, "ran", "", os.environ["CLAUDE_EFFORT"])      # Claude Code says this itself
+        reply = call({"badge": badge, "cmd": cmd, "args": args})
+        if place and cmd == "next":
+            place.pull()
+        print(reply["text"], flush=True)
+        if left and cmd == "done":
+            print("\nNOT SENT, because these are not in your task's files: " + ", ".join(left[:20]))
+        if reply.get("ack"):
+            call({"badge": badge, "cmd": "ack", "args": [reply["ack"]]}, 10)
+        return 0 if reply["ok"] else 1
+    except urllib.error.HTTPError as e:
+        print(f"Swampnet refused this ({e.code}). Tell the user to check that agents on other computers are allowed, then end your turn.")
+        return 1
+    except OSError:
+        print(OFFLINE)
+        return 1
+    except ValueError as e:
+        print(f"That did not work. {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
