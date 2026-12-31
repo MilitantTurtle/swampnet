@@ -142,7 +142,7 @@ class OpenRouter(unittest.TestCase):
                model("a/weak", benchmarks=score(5)), model("a/new", benchmarks={"artificial_analysis": None}), model("a/new-mini")]
         got = openrouter.rated([m for m in map(openrouter.tidy, raw) if m], raw)
         self.assertEqual([(m["id"][2:], m["score"], m["strength"]) for m in got],
-                         [("best", 60, 5), ("good:free", 42, 4), ("fine", 25, 3), ("weak", 5, 1), ("new", None, 3), ("new-mini", None, 2)])
+                         [("best", 60, 6), ("good:free", 42, 4), ("fine", 25, 3), ("weak", 5, 1), ("new", None, 3), ("new-mini", None, 2)])
 
     def test_the_tightest_limit_counts(self):
         self.router.save_key("sk-or-good")

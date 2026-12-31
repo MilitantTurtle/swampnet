@@ -88,7 +88,7 @@ class Usage:
     def _do_context(self, a, p, args):
         """Its watcher counted the conversation: tokens used, where it gets shortened (0: not known), how often it was."""
         used, full, shortened = (max(0, int(x)) for x in args[:3])
-        self._set("agents", a["id"], ctx_used=used, ctx_full=full or None, ctx_short=shortened)
+        self._set("agents", a["id"], ctx_used=used, ctx_full=full or None, ctx_short=shortened, heard_at=time.time())
         if a["trouble"] and not a["aside"]:    # its model answered
             self._bring_back(a, a["fails"])
         return ""

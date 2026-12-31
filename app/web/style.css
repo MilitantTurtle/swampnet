@@ -68,6 +68,17 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); margin: 0
 #alert div + div { border-top: 1px solid color-mix(in srgb, var(--call) 25%, transparent); }
 #columns { flex: 1; min-height: 0; display: flex; }
 #columns > section { flex: 1; min-width: 0; }
+#columns.side-right > section { order: 1; }
+#columns.side-right > #side-split { order: 2; }
+#columns.side-right > #side { order: 3; }
+#view-project.swap { grid-template-columns: minmax(340px, 1.05fr) 10px minmax(320px, 1fr); }
+#view-project.swap.work-split { grid-template-columns: minmax(340px, 1fr) 10px minmax(320px, var(--talk)); }
+#view-project.swap #work { order: 1; }
+#view-project.swap #work-split { order: 2; border-right: 0; border-left: 1px solid var(--line); }
+#view-project.swap #talk { order: 3; border-left: 0; border-right: 1px solid var(--line); }
+.col-grip { cursor: grab; }
+.col-grip:active { cursor: grabbing; }
+.drop-target { outline: 2px dashed var(--accent); outline-offset: -3px; }
 #side { width: var(--side, 280px); flex: none; display: flex; flex-direction: column; min-height: 0; }
 #side-split { flex: none; width: 10px; position: relative; z-index: 2; cursor: col-resize; touch-action: none; background: var(--bg); }
 #side-split::after { content: ""; position: absolute; top: 50%; left: 3px; width: 4px; height: 36px; margin-top: -18px; border-radius: 3px; background: var(--line); }
@@ -245,6 +256,22 @@ pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { c
 @media (max-width: 560px) { .two, .three, .pick { grid-template-columns: 1fr; } .page { padding: var(--s4); } #composer { flex-wrap: wrap; } #composer textarea { flex: 1; } .stages li:not(.now) { display: none; } #top .push { margin-left: 0; } .settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; } .set-tabs { flex-direction: row; border: 0; padding: 0 0 8px; } .set-foot { grid-column: 1; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 .offers { max-height: 46vh; overflow: auto; } .offer { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: 8px 0; border-top: 1px solid var(--line); }
+.free-tag, .meta-tag { display: inline-block; font-size: 11px; font-weight: 600; line-height: 1.4; padding: 0 6px; border-radius: 4px; margin-left: 6px; vertical-align: middle; }
+.free-tag { background: color-mix(in srgb, var(--accent, #3ad6b5) 18%, transparent); color: var(--accent, #3ad6b5); border: 1px solid color-mix(in srgb, var(--accent, #3ad6b5) 40%, transparent); }
+.meta-tag { background: var(--wash); color: var(--muted); border: 1px solid var(--line); font-weight: 500; }
+a.btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--raised); color: inherit; border-radius: 7px; padding: 5px 12px; text-decoration: none; cursor: pointer; font: inherit; }
+a.btn:hover { border-color: var(--accent); text-decoration: none; }
+a.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+a.btn.primary:hover { filter: brightness(1.1); }
+.prov-card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.prov-card .row { gap: 6px; flex-wrap: wrap; align-items: center; }
+.status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.status-dot.ok { background: var(--accent, #3ad6b5); }
+.status-dot.down { background: var(--bad, #e5534b); }
+.bf-provs { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+.bf-chip { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); }
+.bf-chip button, .bf-chip a { background: none; border: 0; padding: 0; font-size: 11.5px; color: var(--accent, #3ad6b5); cursor: pointer; text-decoration: none; }
+.bf-chip button:hover, .bf-chip a:hover { text-decoration: underline; }
 .offer.pad { align-items: flex-start; } .offer.pad > div { flex: 1; min-width: 0; } .offer.pad .two { grid-template-columns: 2fr 1fr; margin: 8px 0 4px; } .offer.pad select { width: 100%; min-width: 0; } .offer.pad p { margin: 0; }
 .project-row { display: flex; align-items: center; } .project-row .project { flex: 1; min-width: 0; } .project-row .dots { flex: none; padding: 4px 8px; color: var(--muted); }
 .archived { margin-top: 8px; } .archived summary { cursor: pointer; padding: 6px 8px; }

@@ -141,6 +141,15 @@ class LocalModels(unittest.TestCase):
         self.assertEqual((new["family"], new["strength"], new["card"]), ("dory", 3, "dory2-4b"))
         self.assertEqual(core.model_of(new), core.model_of(self.agent("dory")))      # so its score is the same one
 
+    def test_opencode_models_filters_and_handles_missing(self):
+        with mock.patch.object(localmodels, "find", return_value=None):
+            res = self.local.opencode_models("zai-coding-plan/")
+            self.assertEqual((res["found"], res["models"]), (False, []))
+        fake = mock.Mock(returncode=0, stdout="openrouter/a/b\nzai-coding-plan/glm-5.3\nzai-coding-plan/glm-5.3-flash\n", stderr="")
+        with mock.patch.object(localmodels, "find", return_value="opencode"), mock.patch.object(localmodels.subprocess, "run", return_value=fake):
+            res = self.local.opencode_models("zai-coding-plan/")
+            self.assertEqual(res, {"found": True, "models": ["zai-coding-plan/glm-5.3", "zai-coding-plan/glm-5.3-flash"], "error": ""})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ import time
 from . import routing
 from .checks import model_of
 
-SIZE = {"easy": 1, "medium": 2.5, "hard": 5}
+SIZE = {"easy": 1, "medium": 2.5, "hard": 5, "extreme": 8}
 LINES = 60                # changed lines that make one unit of size
 LAST = 8                  # tasks of a model that count
 ENOUGH = 2                # tasks before a model's speed is compared with the others

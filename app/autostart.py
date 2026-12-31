@@ -184,6 +184,17 @@ class AutoStart:
                 raise Oops("It is running already.")
         self.app.hub.touch()
 
+    def restart(self, aid):
+        """End a hung watcher cleanly and let it start again."""
+        with self.lock:
+            keep_manual = aid in self.manual
+        self.let_go([aid])
+        if keep_manual:
+            with self.lock:
+                self.manual.add(aid)
+        self.app.hub.touch()
+        self.look()
+
     def status(self):
         return {"running": list(self.running), "manual": list(self.manual), "shown": [aid for aid, w in list(self.windows.items()) if w.poll() is None], "problems": dict(self.problems),
                 "missing": {aid: how for aid, how in list(self.missing.items()) if aid in self.problems}}

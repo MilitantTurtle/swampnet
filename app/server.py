@@ -27,6 +27,7 @@ from .desktop import Desktop, add_to_menu, quit_later
 from .launchpad import Launchpad
 from .localmodels import LocalModels
 from .openrouter import OpenRouter, lock
+from .ratings import ModelRatings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
@@ -212,7 +213,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(403, {"error": "Reload this page."})
                     if data["action"] in ("pick_folder", "remote_choices", "set_remote", "get_window", "open_window", "use_browser", "quit",
                                           "openrouter_key", "openrouter_daily", "openrouter_models", "openrouter_add",
-                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget") and door:
+                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings") and door:
                         raise Oops("Do this on the computer that runs Swampnet.")
                     if data["action"] in ("model_choices", "model_save", "model_start", "model_stop"):
                         return self._send(200, app.model(data["action"], data) or {})
@@ -224,6 +225,8 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(200, {"log": app.auto.log(int(data["id"]))})
                     if data["action"] == "try_again":
                         return self._send(200, app.auto.again(int(data["id"])) or {})
+                    if data["action"] == "restart_agent":
+                        return self._send(200, app.auto.restart(int(data["id"])) or {})
                     if data["action"] == "close_watcher":
                         app.auto.shut(int(data["id"]))
                         return self._send(200, {})
@@ -240,6 +243,10 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(200, hub.about_project(data["project"], app.ours))
                     if data["action"] in ("delete_project", "recycle_project"):
                         return self._send(200, app.delete_project(data["project"], data["action"] == "recycle_project", data.get("folder")))
+                    if data["action"] == "opencode_models":
+                        return self._send(200, app.local.opencode_models(str(data.get("prefix") or "")))
+                    if data["action"] == "model_ratings":
+                        return self._send(200, app.ratings.get(bool(data.get("refresh"))))
                     if data["action"].startswith("local_"):
                         m = app.local
                         return self._send(200, {"local_models": m.look, "local_add": lambda: m.add(data), "local_preset": lambda: m.preset(data), "local_server": lambda: m.add_server(data["address"]),
@@ -318,6 +325,7 @@ class App:
         self.client = [sys.executable, os.path.join(self.commands, "swamp.py")]
         self.launchpad, self.openrouter = Launchpad(self), OpenRouter(self)
         self.local, self.auto = LocalModels(self), AutoStart(self, self.commands)
+        self.ratings = ModelRatings(HOME)
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
                 self.settings = json.load(f)

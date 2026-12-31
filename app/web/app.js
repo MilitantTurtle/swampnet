@@ -13,6 +13,8 @@ let current = Number(localStorage.project) || null;
 let tab = "project";
 let open = null;                 // what the dialog shows: {kind, id?}
 let models = null;               // what Launchpad offers, for the Start dialog
+let apiState = null;             // API provider setup step: null (step 1), {checking}, or {found, models, error}
+let apiTab = "connect";          // "connect" or "best" in the Add an API dialog
 let local = null;                // the models on this computer, and which apps are installed
 let next = [];                   // dialogs that follow a new project, to pick its other agents
 let stash = null;                // a half-filled New project form, while the team is changed
@@ -23,6 +25,7 @@ let settingsTab = "project";
 let side = localStorage.side ? localStorage.side === "1" : innerWidth > 1080;      // is the left column open
 let mateBack = "team";           // where the page of someone on the team goes back to
 let offers = null;               // the models OpenRouter offers
+let ratings = null;              // public ratings & provider pricing (no key needed)
 let deleting = null;            // the project that may be deleted, as the server described it
 let undoing = null;             // the undo that needs an answer first: {id, later, lost, ready}
 let addresses = [];              // this computer's networks, for the remote access dialog
@@ -309,10 +312,11 @@ function drawAgents() {
     const all = S.passes.find((x) => x.reviewer_id === a.id && x.status === "open");
     const doing = r ? `Reviewing task ${r.num}` : all ? `Reviewing tasks ${all.tasks.join(", ")}` : t ? `Task ${t.num}: ${esc(t.title)}` : "";
     return `<div class="agent" style="${agentColor(a)}">
-      <div class="name"><span class="dot ${a.state}"></span><strong>${esc(a.name)}</strong><span class="agent-rate" title="Strength ${a.strength} of 5, cost: ${esc(a.cost)}">${a.strength}/5 · ${esc(a.cost)}</span>
+      <div class="name"><span class="dot ${a.state}"></span><strong>${esc(a.name)}</strong><span class="agent-rate" title="Strength ${a.strength} of 6, cost: ${costLabel(a.cost)}">${a.strength}/6 · ${costLabel(a.cost)}</span>
         <span class="agent-end">${S.project.lead_id === a.id ? '<span class="agent-lead">lead</span>' : ""}<button class="plain" data-act="agent" data-id="${a.id}" aria-label="Edit ${esc(a.name)}">Edit</button></span></div>
       <div class="small muted">${state}${a.machine ? ` · on ${esc(a.machine)}` : ""}${a.last_seen && a.state !== "waiting" && !a.aside && !a.trouble ? `, last seen ${ago(a.last_seen)}` : ""}</div>
       ${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by) ? `<div class="small muted">${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by)}</div>` : ""}
+      ${a.hung_since ? `<div class="small late">No log activity for ${ago(a.hung_since).replace(/ ago$/, "")}. May be hung.</div><div class="row"><button class="primary" data-act="hung-retry" data-id="${a.id}">Stop &amp; retry</button>${a.hung_task ? `<button data-act="hung-pass" data-id="${a.hung_task}">Pass task on</button>` : ""}</div>` : ""}
       ${a.aside || a.trouble ? `<div class="small late">${esc(a.aside || a.trouble)}</div><div><button class="primary" data-act="bring-back" data-id="${a.id}">Try again</button></div>` : ""}
       ${doing ? `<div class="small">${doing}</div>` : ""}
       ${a.sub_at ? `<div class="small helper">Helper: ${esc(a.sub_model)}, ${esc(a.sub_job)}</div>` : ""}
@@ -562,7 +566,7 @@ function drawUsage() {
       ${one ? "" : `<tr><td>5-hour<div class="small muted">${shortSource(a)}</div></td>${cell("short_left", box("short_stop", "Pause at", 10))}
       <td><input type="time" id="short-${a.id}" data-short="${a.id}" value="${localTime(a.short_resets).slice(-5)}" aria-label="When ${name}'s 5-hour limit resets">${a.short_resets ? `<div class="small muted">It ${until(a.short_resets)}</div>` : ""}</td></tr>`}`;
   });
-  const team = S.agents.map((a) => `<tr><td>${who(a)}<div class="small muted">${esc(modelName(a))}</div></td><td>${a.strength} of 5</td><td>${{ free: "Free", low: "Low", medium: "Medium", high: "High" }[a.cost]}</td><td>${pace(a.speed)}</td>
+  const team = S.agents.map((a) => `<tr><td>${who(a)}<div class="small muted">${esc(modelName(a))}</div></td><td>${a.strength} of 6</td><td>${COST_NAMES[a.cost] || esc(a.cost)}</td><td>${pace(a.speed)}</td>
     <td>${esc(account(a)?.name || "None")}</td><td><button data-act="agent" data-id="${a.id}">Edit</button></td></tr>`);
   put(el, `<div class="inner"><div class="stack"><div class="head"><h2>Usage left</h2><button data-act="add-agent">Add an account</button></div><p class="muted">An account is a name you give an agent, to count its usage. To add one, add an agent to your team and type a new account name.</p><p class="muted">Copy these numbers from each app's usage page. Claude Code fills in its own when a watcher starts it, and OpenRouter always does. Where a plan has both a weekly and a 5-hour limit, fill in both. Swampnet uses them to decide who gets each new task. An account with usage that resets within a day is used up first.</p>
     <p class="muted">Where the app can't say what is left, such as Antigravity, Swampnet lowers your last number a little with each task and calls it an estimate. Each time you type a new number, it learns how much its tasks really take. It can't see what you use the app for yourself, so type a new number now and then. An old one counts for less. At its reset time, an account goes back to 100%. Choose a day under <strong>Resets</strong> to repeat it every week. The 5-hour limit does this by itself, five hours later at most. If a provider resets your usage early, press <strong>It has reset</strong>.</p>
@@ -636,7 +640,7 @@ function setupChoices() {
   return [setupBox("claude", "Claude Code", missing("claude"), onTeam.claude()), setupBox("antigravity", "Antigravity", missing("agy"), onTeam.antigravity()),
     ...pad.map((m) => setupBox(`pad:${m.card}`, m.name, m.context && m.context < 65536 ? `on this computer, remembers only ${Math.round(m.context / 1024)}K` : "on this computer", onTeam.card(m))),
     ...(S.openrouter ? [setupBox("local", pad.length ? "Another local model" : "A model on this computer", local?.servers.length ? `from ${esc(local.servers.map((x) => x.name).join(" or "))}` : "from Ollama, LM Studio or similar"),
-    setupBox("openrouter", "Models from OpenRouter", "free and cheap ones, such as DeepSeek"), setupBox("zai", "Z.AI plan", "GLM")] : [])].join("");
+    setupBox("openrouter", "Models from OpenRouter", "free and cheap ones, such as DeepSeek"), setupBox("api", "Add an API (BYOK)", "free tiers & subscriptions via OpenCode")] : [])].join("");
 }
 /* Who works on the new project. Everyone, or whoever was ticked last time. */
 function pickChoices() {
@@ -666,7 +670,7 @@ function agentFields(a, auto = true) {
       ${isOffer(f) && offers?.length ? field("Model", modelSelect(f)) : field("Model", `<input name="model" ${draftAttr("d-model")} value="${esc(f.model)}" placeholder="Opus, Sonnet, Haiku...">`)}</div>
     ${isOffer(f) ? `${offers?.length ? `<p class="small muted">With another model, ${esc(f.name)} keeps its name.</p>` : ""}${effortField(f)}` : ""}
     <div class="three">${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, f.strength)}</select>`)}
-      ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options([["free", "Free"], ["low", "Low"], ["medium", "Medium"], ["high", "High"]], f.cost)}</select>`)}
+      ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), f.cost)}</select>`)}
       ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(a ? account(a)?.name : "")}" placeholder="Any name" autocomplete="off">`)}</div>
     <p class="small muted">The account is only a name for counting usage. Agents with the same name share one figure on the Usage page. Leave it empty for free models. Which sign-in an agent really uses is the one in its own app, on the computer where it runs.</p>
     ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(f.skills || "")}" placeholder="${esc(usual(f) || "Nothing special")}">`, "Special things that others may not be able to do, separated by commas. Leave it empty for the usual ones of its app, or type none.")}
@@ -685,7 +689,9 @@ const offer = (name, about, attrs, again) => `<div class="offer"><div><strong>${
 /* A Launchpad model to add: which of its presets, the recommended one first, and how hard its tasks may be. */
 const presetOptions = (m, now) => options((m.presets || []).map((x) => [x.id, `${x.short}${x.id === m.profile && m.presets.length > 1 ? " (recommended)" : ""}${x.about ? `, ${x.about}` : ""}`]), now || m.profile);
 const presetWhy = (m) => `${m.presets.length > 1 && !m.tight ? `<strong>${esc(m.presets[0].short)}</strong> is recommended. ` : ""}${esc(m.why || "")}`;
-const STRENGTHS = [[1, "1, small jobs only"], [2, "2, easy tasks"], [3, "3, medium tasks"], [4, "4, hard tasks"], [5, "5, the hardest"]];
+const COST_NAMES = { free: "Free", low: "Low", medium: "Medium", high: "High", very_high: "Very high" };
+const costLabel = (c) => (COST_NAMES[c] || c || "").toLowerCase();
+const STRENGTHS = [[1, "1, small jobs only"], [2, "2, easy tasks"], [3, "3, medium tasks"], [4, "4, good (hard tasks)"], [5, "5, very good (hard tasks)"], [6, "6, extreme (hardest tasks)"]];
 function padModel(m) {
   const k = esc(m.card), again = onTeam.card(m), n = (m.presets || []).length;
   return `<div class="offer pad"><div><strong>${esc(m.name)}</strong> <span class="small muted">Local Model Launchpad${m.tight ? ", tight fit" : ""}</span>
@@ -695,11 +701,75 @@ function padModel(m) {
 }
 const padOf = (a) => a.runs_on === "launchpad" && local?.launchpad.models.find((m) => m.card === a.card && m.presets?.length);
 
-/* What OpenRouter's list says about an agent's model, once the list is here. */
-const LEVELS = [["hard", "Good for hard tasks", (m) => m.score != null && m.strength > 3], ["medium", "Good for medium tasks", (m) => m.score != null && m.strength === 3],
-  ["easy", "Good for easy tasks", (m) => m.score != null && m.strength < 3], ["unrated", "Not rated", (m) => m.score == null]];
-const levelOf = (m) => LEVELS.find(([, , is]) => is(m))[1] + (m.score == null ? "" : ` (score ${Math.round(m.score)})`);
-const priceOf = (m) => m.free ? "Free" : `${dollars(m.price_in)} in, ${dollars(m.price_out)} out per million tokens`;
+/* What OpenRouter's list and the public ratings DB say about a model. */
+const hasRating = (m) => m?.score != null || m?.coding_score != null;
+const LEVELS = [["extreme", "Good for extreme tasks", (m) => hasRating(m) && m.strength >= 6], ["hard", "Good for hard tasks", (m) => hasRating(m) && m.strength >= 4 && m.strength < 6], ["medium", "Good for medium tasks", (m) => hasRating(m) && m.strength === 3],
+  ["easy", "Good for easy tasks", (m) => hasRating(m) && m.strength < 3], ["unrated", "Not rated", (m) => !hasRating(m)]];
+const scoreBits = (m) => [m?.coding_score != null ? `coding ${Math.round(m.coding_score)}` : "",
+  m?.score != null ? `${m.coding_score != null ? "intel" : "score"} ${Math.round(m.score)}` : "",
+  !hasRating(m) && m?.engineering_score != null ? `eng ${Math.round(m.engineering_score)}` : ""].filter(Boolean).join(", ");
+const levelOf = (m) => LEVELS.find(([, , is]) => is(m))[1] + (scoreBits(m) ? ` (${scoreBits(m)})` : "");
+const priceOf = (m) => m.free ? "Free" : m.price_in != null && m.price_out != null ? `${dollars(m.price_in)} in, ${dollars(m.price_out)} out per million tokens` : "";
+const ZAI_FREE_FALLBACK = new Set(["glm-4.5-flash", "glm-4.6v-flash", "glm-4.7-flash"]);
+const API_PROVIDERS = [
+  { id: "zai", label: "Z.AI API key", account: "Z.AI", group: "Free tiers & popular", flSlug: "z-ai", scorePrefix: "z-ai/", keyUrl: "https://z.ai/manage-apikey/apikey-list", sample: "glm-4.7-flash" },
+  { id: "google", label: "Google AI Studio (Gemini)", account: "Google AI Studio", group: "Free tiers & popular", flSlug: "google-ai-studio", scorePrefix: "google/", keyUrl: "https://aistudio.google.com/apikey", sample: "gemini-3.8-flash" },
+  { id: "groq", label: "Groq", account: "Groq", group: "Free tiers & popular", flSlug: "groq-cloud", scorePrefix: "openai/", keyUrl: "https://console.groq.com/keys", sample: "openai/gpt-oss-120b" },
+  { id: "nvidia", label: "NVIDIA NIM", account: "NVIDIA NIM", group: "Free tiers & popular", flSlug: "nvidia-nim", scorePrefix: "nvidia/", keyUrl: "https://build.nvidia.com/settings/api-keys", sample: "z-ai/glm-5.3-flash" },
+  { id: "cohere", label: "Cohere", account: "Cohere", group: "Free tiers & popular", flSlug: "cohere", scorePrefix: "cohere/", keyUrl: "https://dashboard.cohere.com/api-keys", sample: "command-a-03-2025" },
+  { id: "cloudflare-workers-ai", label: "Cloudflare Workers AI", account: "Cloudflare", group: "Free tiers & popular", flSlug: "cloudflare-workers-ai", scorePrefix: "", keyUrl: "https://dash.cloudflare.com/profile/api-tokens", sample: "@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
+  { id: "openrouter", label: "OpenRouter", account: "OpenRouter", group: "Free tiers & popular", flSlug: "openrouter", scorePrefix: "", keyUrl: "https://openrouter.ai/settings/keys", sample: "deepseek/deepseek-v4.1-flash-1214" },
+  { id: "opencode", label: "OpenCode (Zen / free)", account: "OpenCode", group: "Free tiers & popular", flSlug: "", scorePrefix: "", keyUrl: "https://opencode.ai/", sample: "" },
+  { id: "zai-coding-plan", label: "Z.AI Coding Plan (subscription)", account: "Z.AI Coding Plan", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "z-ai/", keyUrl: "https://z.ai/manage-apikey/apikey-list", sub: true, sample: "glm-5.3" },
+  { id: "github-copilot", label: "GitHub Copilot (subscription)", account: "GitHub Copilot", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "", keyUrl: "https://github.com/settings/copilot", sub: true, sample: "" },
+  { id: "mistral", label: "Mistral", account: "Mistral", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "mistralai/", keyUrl: "https://console.mistral.ai/api-keys", sample: "mistral-large-latest" },
+  { id: "deepseek", label: "DeepSeek", account: "DeepSeek", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "deepseek/", keyUrl: "https://platform.deepseek.com/api_keys", sample: "deepseek-chat" },
+  { id: "cerebras", label: "Cerebras", account: "Cerebras", group: "Subscriptions & BYOK", flSlug: "cerebras", scorePrefix: "", keyUrl: "https://cloud.cerebras.ai/", sample: "" },
+  { id: "fireworks-ai", label: "Fireworks AI", account: "Fireworks AI", group: "Subscriptions & BYOK", flSlug: "fireworks-ai", scorePrefix: "", keyUrl: "https://app.fireworks.ai/settings/users/api-keys", sample: "" },
+  { id: "togetherai", label: "Together AI", account: "Together AI", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "", keyUrl: "https://api.together.ai/settings/api-keys", sample: "" },
+  { id: "moonshotai", label: "Moonshot / Kimi", account: "Moonshot", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "moonshotai/", keyUrl: "https://platform.moonshot.ai/console/api-keys", sample: "" },
+  { id: "minimax", label: "MiniMax", account: "MiniMax", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "minimax/", keyUrl: "https://platform.minimax.io/user-center/basic-information/interface-key", sample: "" },
+  { id: "xai", label: "xAI (Grok)", account: "xAI", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "x-ai/", keyUrl: "https://console.x.ai/", sample: "" },
+  { id: "huggingface", label: "Hugging Face", account: "Hugging Face", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "", keyUrl: "https://huggingface.co/settings/tokens", sample: "" },
+  { id: "siliconflow", label: "SiliconFlow", account: "SiliconFlow", group: "Subscriptions & BYOK", flSlug: "siliconflow", scorePrefix: "", keyUrl: "https://www.siliconflow.cn/pricing", sample: "" },
+  { id: "anthropic", label: "Anthropic (API key)", account: "Anthropic", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "anthropic/", keyUrl: "https://console.anthropic.com/settings/keys", sample: "" },
+  { id: "openai", label: "OpenAI (API key)", account: "OpenAI", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "openai/", keyUrl: "https://platform.openai.com/api-keys", sample: "" },
+];
+const apiProv = (id) => API_PROVIDERS.find((p) => p.id === id) || API_PROVIDERS[0];
+const apiByFlSlug = (slug) => API_PROVIDERS.find((p) => p.flSlug === slug);
+const guessFamily = (text) => {
+  const t = String(text || "").toLowerCase();
+  const pairs = [["claude", "claude"], ["opus", "claude"], ["sonnet", "claude"], ["haiku", "claude"],
+    ["gemini", "gemini"], ["gemma", "gemini"], ["google", "gemini"], ["antigravity", "gemini"],
+    ["qwen", "qwen"], ["gpt", "gpt"], ["openai", "gpt"], ["codex", "gpt"],
+    ["deepseek", "deepseek"], ["glm", "glm"], ["z-ai", "glm"], ["zai/", "glm"]];
+  const hit = pairs.find(([k]) => t.includes(k));
+  return hit ? hit[1] : "other";
+};
+const costLevel = (pin, pout) => { if (pin == null || pout == null) return "low"; const p = (3 * pin + pout) / 4; return !p ? "free" : p < 1 ? "low" : p < 4 ? "medium" : p < 10 ? "high" : "very_high"; };
+const ratingFor = (short, pref = "") => {
+  const s = ratings?.scores; if (!s) return null;
+  const raw = String(short || "").toLowerCase().split(":")[0];
+  const tail = raw.split("/").pop();
+  if (s[raw]) return s[raw];
+  if (pref && s[pref + tail]) return s[pref + tail];
+  const hit = Object.keys(s).find((k) => k.endsWith(`/${tail}`));
+  return hit ? s[hit] : null;
+};
+const apiModelMeta = (short, target) => {
+  const p = apiProv(target), isSub = !!p.sub;
+  const slug = String(short || "").toLowerCase();
+  const prov = ratings?.providers?.[target]?.[slug] || null;
+  const flModels = p.flSlug ? (ratings?.free_llm?.[p.flSlug]?.models || []) : [];
+  const flHit = flModels.find((x) => (x.id || "").toLowerCase() === slug || (x.key || "").toLowerCase() === slug.split("/").pop());
+  const free = !isSub && (prov && !prov.subscription ? !!prov.free : !!flHit || (target === "zai" && ZAI_FREE_FALLBACK.has(slug)));
+  const price_in = isSub ? null : free ? 0 : prov?.price_in ?? null;
+  const price_out = isSub ? null : free ? 0 : prov?.price_out ?? null;
+  const cost = isSub ? "low" : free ? "free" : costLevel(price_in, price_out);
+  return { free, isSub, price_in, price_out, cost, context: prov?.context || flHit?.context || 0, vision: !!(prov?.vision || flHit?.vision) };
+};
+const flCatLabel = (c) => ({ permanent: "Permanent free", renewable: "Daily/monthly free", trial_credit: "Trial credit", local: "Local" }[c] || "");
+const flCardLabel = (s) => ({ no: "No card", registration: "Sign-up", phone_verification: "Phone check", credit_card: "Card needed" }[s] || "");
 const isOffer = (a) => (a?.model || "").startsWith("openrouter/");
 const offerOf = (model) => (offers || []).find((m) => `openrouter/${m.id}` === model);
 const withOffer = (d) => offerOf(d.model) ? { ...d, context: offerOf(d.model).context } : d;
@@ -716,18 +786,19 @@ const modelSelect = (f) => {
 const modelLabel = (name) => esc(name).replace(/\(TEE\)/g, '<abbr class="hint" title="Trusted Execution Environment: same model inside a hardware-encrypted enclave for extra privacy. Usually much more expensive.">(TEE)</abbr>');
 function pickModel(o) {
   const find = (drafts["d-find"] || "").toLowerCase().split(/\s+/).filter(Boolean), only = drafts["d-onlyfree"], level = LEVELS.find(([k]) => k === drafts["d-level"]);
-  const sort = drafts["d-sort"] || (level && level[0] !== "unrated" ? "score" : "");
+  const sort = drafts["d-sort"] || (level && level[0] !== "unrated" ? "coding" : "");
   const price = (m) => (3 * m.price_in + m.price_out) / 4;
   const list = (offers || []).filter((m) => (!only || m.free) && find.every((w) => `${m.id} ${m.name}`.toLowerCase().includes(w)) && (!level || level[2](m)));
-  if (sort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || price(a) - price(b));
-  else if (sort === "cost") list.sort((a, b) => price(a) - price(b) || (b.score ?? -1) - (a.score ?? -1));
-  else if (sort === "cost-desc") list.sort((a, b) => price(b) - price(a) || (b.score ?? -1) - (a.score ?? -1));
-  else if (sort === "context") list.sort((a, b) => b.context - a.context || (b.score ?? -1) - (a.score ?? -1));
+  if (sort === "coding") list.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.score ?? -1) - (a.score ?? -1) || price(a) - price(b));
+  else if (sort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.coding_score ?? -1) - (a.coding_score ?? -1) || price(a) - price(b));
+  else if (sort === "cost") list.sort((a, b) => price(a) - price(b) || (b.coding_score ?? b.score ?? -1) - (a.coding_score ?? a.score ?? -1));
+  else if (sort === "cost-desc") list.sort((a, b) => price(b) - price(a) || (b.coding_score ?? b.score ?? -1) - (a.coding_score ?? a.score ?? -1));
+  else if (sort === "context") list.sort((a, b) => b.context - a.context || (b.coding_score ?? b.score ?? -1) - (a.coding_score ?? a.score ?? -1));
   return `<div class="stack"><h2>Models from OpenRouter</h2>
     <p class="small muted">${o.free_left != null ? `${o.free_left} of ${o.free_limit} free requests left today. One task can take dozens. ` : ""}${o.new ? "OpenRouter says you haven't bought credit yet, so paid models won't answer. " : ""}Some companies behind free models may train on what you send. You choose that in OpenRouter's privacy settings.</p>
-    <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus style="flex:1;min-width:140px"><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k} tasks`])], "")}</select><select ${draftAttr("d-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Free, newest"], ["score", "Sort: Score"], ["cost", "Sort: Cheapest"], ["cost-desc", "Sort: Costliest"], ["context", "Sort: Context"]], sort)}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
-    <p class="small muted">The score is Artificial Analysis's intelligence index, and the level compares it with the best model. Not rated doesn't mean weak: most models have no score, also most free ones. Those start as medium, or easy if they're small. Swampnet also counts how well each one's own tasks go.</p>
-    <div class="offers">${offers ? list.slice(0, 60).map((m) => `<div class="offer"><div><strong>${modelLabel(m.name)}</strong><div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div></div>
+    <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus style="flex:1;min-width:140px"><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k} tasks`])], "")}</select><select ${draftAttr("d-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Free, newest"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["cost", "Sort: Cheapest"], ["cost-desc", "Sort: Costliest"], ["context", "Sort: Context"]], sort)}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
+    <p class="small muted">Scores are Artificial Analysis's v5 coding agent and intelligence indices, compared with the best model. Not rated doesn't mean weak: most models have no score yet, including most free ones. Those start as medium, or easy if they're small. Swampnet also counts how well each one's own tasks go.</p>
+    <div class="offers">${offers ? list.slice(0, 60).map((m) => `<div class="offer"><div><strong>${modelLabel(m.name)}</strong>${m.free ? `<span class="free-tag">Free</span>` : ""}<div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div></div>
       <button type="button" data-act="openrouter-add" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">${S.team.some((a) => a.model === `openrouter/${m.id}`) ? "Add another" : "Add"}</button></div>`).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
     <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain danger" data-act="openrouter-forget" style="margin-left:auto">Remove the key</button></div></div>`;
 }
@@ -832,15 +903,15 @@ const DIALOGS = {
     ${padOf(m) ? field("Launchpad preset", `<select name="preset" ${draftAttr("d-preset")}>${presetOptions(padOf(m), m.profile)}</select>`, presetWhy(padOf(m))) : ""}${agentFields(m)}${whereField(m)}
     <p class="small muted">This is for your team, so it counts in every project. To change it for one project only, press Edit on its card there.</p><div class="row"><button class="primary">Save</button><button type="button" class="plain" data-act="${mateBack}">Back</button><button type="button" class="plain danger" data-act="remove-mate" data-id="${id}" style="margin-left:auto">Remove from the team</button></div></form>`; },
 
-  "add-agent": () => `<form data-form="add-agent" class="stack"><h2>Add to your team</h2>${S.openrouter ? '<div class="row"><button type="button" data-act="local">A model on this computer...</button><button type="button" data-act="openrouter">One from OpenRouter...</button><button type="button" data-act="zai">The Z.AI plan...</button></div><p class="small muted">Or fill this in for Claude Code, Antigravity and others, also for a second account.</p>' : ""}
+  "add-agent": () => `<form data-form="add-agent" class="stack"><h2>Add to your team</h2>${S.openrouter ? '<div class="row"><button type="button" data-act="local">A model on this computer...</button><button type="button" data-act="openrouter">One from OpenRouter...</button><button type="button" data-act="api">Add an API...</button></div><p class="small muted">Or fill this in for Claude Code, Antigravity and others, also for a second account.</p>' : ""}
     ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus placeholder="gemini-2">`, "Letters, numbers and dashes.")}${agentFields()}
     ${whereField()}
     <div class="row"><button class="primary">Add agent</button><button type="button" class="plain" data-act="next">Cancel</button></div></form>`,
 
   planners: () => `<form data-form="planners" class="stack"><h2>Who plans</h2>
     <p>These agents suggest how to do the work and check the plan. The others only build and review, which saves time and usage.</p>
-    <p class="muted">Normally that's every agent with strength 4 or 5. If none of those is available, the strongest one plans.</p>
-    <div>${S.agents.map((a) => `<label class="check"><input type="checkbox" name="planner" value="${a.id}"${(S.project.planners.length ? S.project.planners : S.planning).includes(a.id) ? " checked" : ""}> ${who(a)} <span class="small muted">strength ${a.strength} of 5${a.joined_at ? "" : ", not joined yet"}</span></label>`).join("")}</div>
+    <p class="muted">Normally that's every agent with strength 4 to 6. If none of those is available, the strongest one plans.</p>
+    <div>${S.agents.map((a) => `<label class="check"><input type="checkbox" name="planner" value="${a.id}"${(S.project.planners.length ? S.project.planners : S.planning).includes(a.id) ? " checked" : ""}> ${who(a)} <span class="small muted">strength ${a.strength} of 6${a.joined_at ? "" : ", not joined yet"}</span></label>`).join("")}</div>
     <div class="row"><button class="primary">Save</button>${S.project.planners.length ? '<button type="button" data-act="planners-auto">Let Swampnet choose</button>' : ""}<button type="button" class="plain" data-act="close">Cancel</button></div></form>`,
   rename: (id) => `<form data-form="rename" data-id="${id}" class="stack"><h2>Rename project</h2>
     ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus value="${esc(S.projects.find((x) => x.id === id)?.name)}">`, "Its folder keeps its name.")}${closeRow('<button class="primary">Rename</button>')}</form>`,
@@ -863,13 +934,138 @@ const DIALOGS = {
     ${(local?.typed || []).map((x) => `<div class="row small"><code>${esc(x)}</code><button type="button" class="link" data-act="local-forget" data-id="${esc(x)}">Forget it</button></div>`).join("")}
     <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" data-act="local-look">Look again</button></div></div>`,
 
-  zai: () => `<form data-form="zai" class="stack"><h2>Your Z.AI plan</h2>
-    <p>For the GLM Coding Plan. OpenCode runs it, which Z.AI lists as a supported tool. The plan is for your own use only.</p>
-    <p><strong>1.</strong> Get a key from your plan's page on z.ai. <strong>2.</strong> Run this in a terminal, choose <strong>Z.AI Coding Plan</strong> and paste the key: <code>${local?.apps.opencode ? esc(local.apps.opencode) : "opencode"} auth login</code></p>
-    <p class="small muted">OpenCode keeps the key. Swampnet never sees it.</p>
-    <div class="three">${field("Name", `<input name="name" ${draftAttr("d-name")} required value="glm">`)}${field("Model", `<input name="model" ${draftAttr("d-model")} required value="glm-5.3" title="As OpenCode's model list calls it, such as glm-5.3-flash">`)}${field("Account", `<input name="account" ${draftAttr("d-account")} value="Z.AI" autocomplete="off">`)}</div>
-    <p class="small muted">Its weekly limit starts again every 7 days from the day you subscribed. You can set that on the Usage page.</p>
-    <div class="row"><button class="primary">Add agent</button><button type="button" class="plain" data-act="next">Skip</button></div></form>`,
+  api: () => {
+    const target = drafts["d-api-target"] || "zai";
+    const prov = apiProv(target), isSub = !!prov.sub;
+    const fl = prov.flSlug ? ratings?.free_llm?.[prov.flSlug] : null;
+    const exe = (local?.apps.opencode || "opencode").replace(/\//g, S.windows ? "\\" : "/");
+    const cmd = S.windows && exe !== "opencode" ? `"${exe}" auth login ${target}` : `${exe} auth login ${target}`;
+    const account = drafts["d-api-account"] ?? prov.account;
+    const tabs = `<div class="tabs" style="margin-bottom:4px"><button type="button" data-act="api-tab" data-tab="connect" aria-pressed="${apiTab === "connect"}">Connect a provider</button><button type="button" data-act="api-tab" data-tab="best" aria-pressed="${apiTab === "best"}">Best free right now</button></div>`;
+    const credit = `<p class="small muted">Free-tier limits &amp; uptime from <a href="https://free-llm.com" target="_blank" rel="noopener">free-llm.com</a> · Scores from OpenRouter's Artificial Analysis v5 feed · Pricing from models.dev.</p>`;
+
+    if (apiTab === "best") {
+      const bfFind = (drafts["d-bf-find"] || "").toLowerCase().split(/\s+/).filter(Boolean);
+      const noCard = !!drafts["d-bf-nocard"], onlyOC = drafts["d-bf-opencode"] ?? true;
+      const bfSort = drafts["d-bf-sort"] || "coding";
+      const grouped = new Map();
+      for (const [slug, p] of Object.entries(ratings?.free_llm || {})) {
+        if (noCard && p.signup !== "no") continue;
+        const oc = apiByFlSlug(slug);
+        if (onlyOC && !oc) continue;
+        for (const m of p.models || []) {
+          const norm = (m.key || m.id || m.name).toLowerCase().split(":")[0];
+          if (!grouped.has(norm)) {
+            const rt = ratingFor(m.id || m.key || norm, oc?.scorePrefix || "");
+            grouped.set(norm, { key: norm, name: m.name, id: m.id, context: m.context || 0, vision: !!m.vision,
+              score: rt?.score ?? null, coding_score: rt?.coding_score ?? null, engineering_score: rt?.engineering_score ?? null,
+              strength: rt?.strength ?? 3, providers: [] });
+          }
+          const g = grouped.get(norm);
+          if (m.context > g.context) g.context = m.context;
+          if (m.vision) g.vision = true;
+          if (!g.providers.some((x) => x.slug === slug)) {
+            g.providers.push({ slug, name: p.name, status: p.status, signup: p.signup, rate_limit: p.rate_limit,
+              daily_limit: p.daily_limit, url: p.key_help_url || p.website, ocId: oc?.id || "" });
+          }
+        }
+      }
+      const list = [...grouped.values()].filter((g) => bfFind.every((w) => `${g.name} ${g.key} ${g.providers.map((p) => p.name).join(" ")}`.toLowerCase().includes(w)));
+      if (bfSort === "coding") list.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.score ?? -1) - (a.score ?? -1) || b.providers.length - a.providers.length);
+      else if (bfSort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.coding_score ?? -1) - (a.coding_score ?? -1) || b.providers.length - a.providers.length);
+      else if (bfSort === "providers") list.sort((a, b) => b.providers.length - a.providers.length || (b.coding_score ?? b.score ?? -1) - (a.coding_score ?? a.score ?? -1));
+      else if (bfSort === "context") list.sort((a, b) => b.context - a.context || (b.coding_score ?? b.score ?? -1) - (a.coding_score ?? a.score ?? -1));
+      const rows = list.slice(0, 60).map((g) => {
+        const chips = g.providers.slice(0, 5).map((p) => {
+          const isUp = p.status === "ok" || p.status === "up";
+          const st = isUp ? "ok" : p.status === "down" ? "down" : "";
+          const stText = p.status === "ok" ? "Inference verified today" : p.status === "up" ? "Online today" : p.status === "down" ? "Down today" : p.status ? `Status: ${p.status}` : "";
+          const tip = [stText, flCardLabel(p.signup), p.rate_limit, p.daily_limit].filter(Boolean).join(" · ");
+          const act = p.ocId ? `<button type="button" data-act="api-pick" data-target="${esc(p.ocId)}">${esc(p.name)}</button>` : `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)} ↗</a>`;
+          return `<span class="bf-chip" title="${esc(tip)}"><span class="status-dot ${st}"></span>${act}</span>`;
+        }).join("") + (g.providers.length > 5 ? `<span class="bf-chip">+${g.providers.length - 5} more</span>` : "");
+        const tags = `<span class="free-tag">Free</span>${g.vision ? `<span class="meta-tag">Vision</span>` : ""}`;
+        return `<div class="offer"><div><strong>${esc(g.name)}</strong>${tags}<div class="small muted"><strong>${levelOf(g)}</strong>${g.context ? ` · remembers ${room(g.context)} tokens` : ""} · ${g.providers.length} provider${g.providers.length === 1 ? "" : "s"}</div><div class="bf-provs">${chips}</div></div></div>`;
+      }).join("");
+      const ready = ratings?.sources?.free_llm;
+      return `<div class="stack"><h2>Add an API</h2>${tabs}
+        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-bf-find")} placeholder="glm deepseek gemini" aria-label="Find a free model" style="flex:1;min-width:140px"><select ${draftAttr("d-bf-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["providers", "Sort: Most providers"], ["context", "Sort: Context"]], bfSort)}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-opencode")}${onlyOC ? " checked" : ""}> In OpenCode</label><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-nocard")}> No card only</label></div>
+        <div class="offers">${ready ? (rows || "<p>Nothing matches.</p>") : "<p>Loading live free-tier directory from free-llm.com...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
+        ${credit}
+        <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain" data-act="api-refresh">Refresh data</button></div></div>`;
+    }
+
+    const groups = [...new Set(API_PROVIDERS.map((p) => p.group))];
+    const provSelect = `<select ${draftAttr("d-api-target")}>${groups.map((gr) => `<optgroup label="${esc(gr)}">${options(API_PROVIDERS.filter((p) => p.group === gr).map((p) => [p.id, p.label]), target)}</optgroup>`).join("")}</select>`;
+    const isUp = fl?.status === "ok" || fl?.status === "up";
+    const statusDot = fl?.status ? `<span class="status-dot ${isUp ? "ok" : fl.status === "down" ? "down" : ""}"></span><span class="small muted">${fl.status === "ok" ? "Verified today" : fl.status === "up" ? "Online today" : fl.status === "down" ? "Down today" : esc(fl.status)}</span>` : "";
+    const badges = [isSub ? `<span class="meta-tag">Subscription</span>` : fl?.category ? `<span class="free-tag">${esc(flCardLabel(fl.signup) === "No card" ? `${flCatLabel(fl.category)}` : flCatLabel(fl.category))}</span>` : "",
+      !isSub && fl?.signup ? `<span class="meta-tag">${esc(flCardLabel(fl.signup))}</span>` : ""].filter(Boolean).join("");
+    const limits = [fl?.rate_limit, fl?.daily_limit].filter(Boolean).join(" · ");
+    const infoCard = `<div class="prov-card"><div class="row" style="justify-content:space-between"><div><strong>${esc(prov.label)}</strong>${badges}</div><div class="row">${statusDot}</div></div>
+      ${limits ? `<div class="small muted">${esc(limits)}</div>` : isSub ? `<div class="small muted">Uses your existing subscription quota.</div>` : ""}
+      <div class="row"><a class="btn primary" href="${esc(prov.keyUrl)}" target="_blank" rel="noopener">Open the key page ↗</a>${fl?.key_help_url ? `<a class="btn" href="${esc(fl.key_help_url)}" target="_blank" rel="noopener">Setup guide ↗</a>` : ""}</div></div>`;
+    const manual = `<form data-form="api" class="stack" style="margin-top:8px"><div class="three">${field("Name", `<input name="name" ${draftAttr("d-name")} required value="${esc(prov.id === "zai" || isSub && prov.id.startsWith("zai") ? "glm" : prov.id.split("-")[0])}">`)}${field("Model", `<input name="model" ${draftAttr("d-model")} required value="${esc(prov.sample || "")}" title="As OpenCode's model list calls it">`)}${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(account)}" autocomplete="off">`)}</div>
+      <div class="row"><button class="primary">Add agent</button></div></form>`;
+
+    if (!apiState) return `<div class="stack"><h2>Add an API</h2>${tabs}
+      ${field("Provider", provSelect)}
+      ${infoCard}
+      ${target === "openrouter" ? `<p class="small muted">Tip: Swampnet also has its built-in <strong>Models from OpenRouter</strong> button if you want Swampnet to track daily dollar limits automatically.</p>` : ""}
+      <p>Run this in ${S.windows ? "Command Prompt" : "a terminal"} and paste your <strong>${esc(prov.label)}</strong> key:</p>
+      <div class="row" style="flex-wrap:nowrap"><code style="flex:1;overflow-wrap:anywhere">${esc(cmd)}</code><button type="button" data-act="copy-api">Copy</button></div>
+      <p class="small muted">OpenCode keeps the key. Swampnet never sees it. OpenCode is only needed for APIs or local models — not for Claude Code or Antigravity.</p>
+      <div class="row"><button type="button" class="primary" data-act="api-check">I've signed in — Check models</button><button type="button" class="plain" data-act="next">Skip</button></div></div>`;
+    if (apiState.checking) return `<div class="stack"><h2>Add an API</h2>${tabs}<p>Checking OpenCode's model list for <strong>${esc(prov.label)}</strong>...</p><div class="row"><button type="button" class="plain" data-act="api-back">Back</button></div></div>`;
+
+    const list = apiState.models || [];
+    const matchOffer = (short) => {
+      if (!offers?.length) return null;
+      const slug = short.toLowerCase().split("/").pop();
+      return offers.find((m) => m.id.split("/").pop().split(":")[0].toLowerCase() === slug)
+        || offers.find((m) => m.id.toLowerCase().includes(`/${slug}`) && !m.id.includes(":"));
+    };
+    const aFind = (drafts["d-api-find"] || "").toLowerCase().split(/\s+/).filter(Boolean);
+    const aOnlyFree = !isSub && !!drafts["d-api-onlyfree"];
+    const aLevel = LEVELS.find(([k]) => k === drafts["d-api-level"]);
+    const aSort = drafts["d-api-sort"] || (aLevel && aLevel[0] !== "unrated" ? "coding" : "");
+    const priceVal = (x) => x.meta.free ? 0 : x.meta.price_in != null && x.meta.price_out != null ? (3 * x.meta.price_in + x.meta.price_out) / 4 : 999;
+    const entries = list.map((full) => {
+      const short = full.replace(new RegExp(`^${target}/`), "");
+      const meta = apiModelMeta(short, target);
+      const r = ratingFor(short, prov.scorePrefix || ""), om = matchOffer(short);
+      const m = (r || om) ? {
+        score: om?.score ?? r?.score ?? null,
+        coding_score: om?.coding_score ?? r?.coding_score ?? null,
+        engineering_score: om?.engineering_score ?? r?.engineering_score ?? null,
+        strength: om?.strength ?? r?.strength ?? 3,
+        context: meta.context || om?.context || r?.context || 0,
+      } : { score: null, coding_score: null, engineering_score: null, strength: 3, context: meta.context };
+      return { full, short, meta, m };
+    }).filter((x) => (!aOnlyFree || x.meta.free) && aFind.every((w) => x.full.toLowerCase().includes(w)) && (!aLevel || aLevel[2](x.m)));
+    if (aSort === "coding") entries.sort((a, b) => (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || (b.m.score ?? -1) - (a.m.score ?? -1) || a.short.localeCompare(b.short));
+    else if (aSort === "score") entries.sort((a, b) => (b.m.score ?? -1) - (a.m.score ?? -1) || (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || a.short.localeCompare(b.short));
+    else if (aSort === "cost") entries.sort((a, b) => priceVal(a) - priceVal(b) || (b.m.coding_score ?? b.m.score ?? -1) - (a.m.coding_score ?? a.m.score ?? -1));
+    else if (aSort === "context") entries.sort((a, b) => (b.m.context || 0) - (a.m.context || 0) || (b.m.coding_score ?? b.m.score ?? -1) - (a.m.coding_score ?? a.m.score ?? -1));
+    else if (aSort === "name") entries.sort((a, b) => a.short.localeCompare(b.short));
+    const rows = entries.slice(0, 80).map(({ full, short, meta, m }) => {
+      const has = S.team.some((a) => a.model === full);
+      const tags = `${meta.free ? `<span class="free-tag">Free</span>` : ""}${meta.vision ? `<span class="meta-tag">Vision</span>` : ""}`;
+      const priceText = meta.isSub ? "Included in plan" : priceOf(meta);
+      const parts = [`<strong>${levelOf(m)}</strong>`, priceText, m.context ? `remembers ${room(m.context)} tokens` : ""].filter(Boolean);
+      return `<div class="offer"><div><strong>${esc(short)}</strong>${tags}<div class="small muted">${parts.join(" · ")}<br>${esc(full)}</div></div>
+        <button type="button" data-act="api-add" data-model="${esc(full)}" data-strength="${m.strength || 3}" data-context="${m.context || ""}" data-cost="${meta.cost}">${has ? "Add another" : "Add"}</button></div>`;
+    }).join("");
+    return `<div class="stack"><h2>Pick your ${esc(prov.label)} models</h2>${tabs}
+      ${apiState.error ? `<p class="small late">${esc(apiState.error)}</p>` : ""}
+      ${list.length ? `${field("Account", `<input ${draftAttr("d-api-account")} value="${esc(account)}" autocomplete="off">`, "All models you add here share this account's usage limits.")}
+        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-api-find")} placeholder="flash" aria-label="Find a model" style="flex:1;min-width:120px"><select ${draftAttr("d-api-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k} tasks`])], "")}</select><select ${draftAttr("d-api-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Default"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ...(isSub ? [] : [["cost", "Sort: Cheapest"]]), ["context", "Sort: Context"], ["name", "Sort: Name"]], aSort)}</select>${isSub ? "" : `<label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-api-onlyfree")}> Only free</label>`}</div>
+        <div class="offers">${rows || "<p>Nothing matches.</p>"}${entries.length > 80 ? `<p class="small muted">${entries.length - 80} more. Type a name to narrow it down.</p>` : ""}</div>`
+        : `<p>No <strong>${esc(prov.label)}</strong> models showed up yet. Make sure you finished <code>auth login ${esc(target)}</code>, then check again.</p>`}
+      ${list.length ? `<details class="group-fold"><summary><h3>Add a model manually</h3></summary><div class="stack">${manual}</div></details>` : manual}
+      ${credit}
+      <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" data-act="api-check">Check again</button><button type="button" class="plain" data-act="api-refresh">Refresh data</button><button type="button" class="plain" data-act="api-back">Back</button></div></div>`;
+  },
 
   pasting: (id) => { const a = byId(id); return a && `<div class="stack"><h2>Paste this into ${who(a)}</h2><p>Open its app in the project folder, <code>${esc(S.project.folder)}</code>, and paste this in. ${POLLS} Swampnet no longer starts it in this project. The others stay as they are.</p>${inOpenCode(a) ? `<p class="small muted">${OPENCODE}</p>` : ""}
     <pre tabindex="0"><span>${esc(a.message)}</span></pre><div class="row"><button class="primary" data-act="copy-start" data-id="${id}">Copy start message</button><button class="plain" data-act="close">Close</button><button class="plain" data-act="self-start" data-id="${id}" style="margin-left:auto">Start it automatically again</button></div></div>`; },
@@ -878,6 +1074,7 @@ const DIALOGS = {
 
   openrouter: () => S.openrouter && (S.openrouter.on ? pickModel(S.openrouter) : `<form data-form="openrouter" class="stack"><h2>Models from OpenRouter</h2>
     <p>One key gives you many models. OpenCode runs them on this computer, so install that first.</p>
+    <div class="row"><a class="btn" href="https://openrouter.ai/settings/keys" target="_blank" rel="noopener">Open the key page ↗</a></div>
     ${field("OpenRouter key", `<input type="password" name="key" ${draftAttr("d-orkey")} required autofocus autocomplete="off">`, "Make one on openrouter.ai under Keys, and give it a spending limit there. It is kept in Swampnet's own folder on this computer.")}
     <div class="row"><button class="primary">Save key</button><button type="button" class="plain" data-act="next">Skip</button></div></form>`),
 
@@ -893,7 +1090,7 @@ const DIALOGS = {
   "add-task": () => `<form data-form="add-task" class="stack"><h2>Add a task</h2>${field("Title", `<input name="title" ${draftAttr("d-title")} required autofocus>`)}
     ${field("What to do", `<textarea name="details" ${draftAttr("d-details")} rows="4" required></textarea>`)}
     ${field("Files it may change", `<input name="files" ${draftAttr("d-files")} placeholder="Leave empty to let the agent work it out">`, "Or name them, separated by commas, like src/app.py, tests/**.")}
-    <div class="two">${field("Difficulty", `<select name="difficulty" ${draftAttr("d-diff")}>${options([["", "Let the agent judge"], ["easy", "Easy"], ["medium", "Medium"], ["hard", "Hard"]], "")}</select>`)}
+    <div class="two">${field("Difficulty", `<select name="difficulty" ${draftAttr("d-diff")}>${options([["", "Let the agent judge"], ["easy", "Easy"], ["medium", "Medium"], ["hard", "Hard"], ["extreme", "Extreme"]], "")}</select>`)}
     ${field("Who", `<select name="owner_id" ${draftAttr("d-owner")}>${options([["", "Let Swampnet choose"], ...S.agents.map((a) => [a.id, a.name])])}</select>`)}</div>
     ${abilities().length ? field("Needs someone who can", `<select name="needs" ${draftAttr("d-needs")}>${options([["", "Anyone can do it"], ...abilities().map((x) => [x, x[0].toUpperCase() + x.slice(1)])])}</select>`) : ""}
     <label class="check"><input type="checkbox" name="risky" ${draftAttr("d-risky")}> A mistake here would be costly, so use a strong reviewer</label>${closeRow('<button class="primary">Add task</button>')}</form>`,
@@ -987,13 +1184,43 @@ const ACTS = {
   "local-add": async (_, b) => { const r = await send("local_add", { project: 0, ...b.dataset, context: +(drafts["d-context"] || 65536),
     ...(b.dataset.card ? { profile: $(`d-preset-${b.dataset.card}`)?.value, strength: +$(`d-strong-${b.dataset.card}`)?.value || 0 } : {}) }); if (r) toast(`${r.name} is on your team.`); },
   "local-forget": async (id) => { const r = await send("local_forget", { address: id }); if (r) { local = r; drawDialog(); } },
-  zai: () => { show("zai"); if (!local) lookLocal(); },
+  api: () => { apiState = null; apiTab = "connect"; show("api"); if (!local) lookLocal(); if (!ratings) loadRatings(); },
+  "api-tab": (_, b) => { apiTab = b.dataset.tab || "connect"; if (!ratings) loadRatings(); drawDialog(); },
+  "api-pick": (_, b) => { drafts["d-api-target"] = b.dataset.target || "zai"; delete drafts["d-api-account"]; apiState = null; apiTab = "connect"; drawDialog(); },
+  "copy-api": () => {
+    const target = drafts["d-api-target"] || "zai";
+    const exe = (local?.apps.opencode || "opencode").replace(/\//g, S.windows ? "\\" : "/");
+    copy(S.windows && exe !== "opencode" ? `"${exe}" auth login ${target}` : `${exe} auth login ${target}`, "Command copied.");
+  },
+  "api-back": () => { apiState = null; drawDialog(); },
+  "api-check": async () => {
+    const target = drafts["d-api-target"] || "zai";
+    apiState = { checking: true }; drawDialog();
+    if (!ratings) loadRatings();
+    if (S.openrouter?.on && !offers?.length) loadOffers();
+    const r = await send("opencode_models", { prefix: `${target}/` });
+    apiState = r || { found: false, models: [], error: "Could not check OpenCode's models." };
+    drawDialog();
+  },
+  "api-refresh": async () => { toast("Refreshing model data..."); await loadRatings(true); toast("Model data updated."); },
+  "api-add": async (_, b) => {
+    const target = drafts["d-api-target"] || "zai", prov = apiProv(target);
+    const full = b.dataset.model, short = full.replace(new RegExp(`^${target}/`), "");
+    const base = short.toLowerCase().split("/").pop().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || target;
+    const name = [base, ...Array.from({ length: 98 }, (_, i) => `${base}-${i + 2}`)].find((n) => !S.team.some((a) => a.name === n));
+    const cost = b.dataset.cost || apiModelMeta(short, target).cost;
+    const strength = +b.dataset.strength || 3, context = +b.dataset.context || 0;
+    const r = await send("add_agent", { project: 0, name, family: guessFamily(full), model: full, account: drafts["d-api-account"] || prov.account, wake: "watcher", strength, cost, ...(context ? { context } : {}) });
+    if (r) { toast(`${r.name} is on your team.`); drawDialog(); }
+  },
   hide: (keys) => { localStorage.hidden = JSON.stringify([...hidden(), ...keys.split(" ")]); draw(); },
   "dismiss-updated": () => { sessionStorage.hideUpdated = "1"; draw(); },
   dismiss: (id) => { localStorage[`hide-${id}`] = S.auto.problems[id]; draw(); },
   undismiss: (id) => { delete localStorage[`hide-${id}`]; draw(); },
   "paste-instead": async (id) => { if (await send("set_wake", { id: +id, wake: "self" })) { await heard(() => byId(+id)?.wake === "self"); show("pasting", +id); } },
   "try-again": async (id) => { delete localStorage[`hide-${id}`]; if (await send("try_again", { id: +id })) toast("Trying again."); },
+  "hung-retry": async (id) => { if (await send("restart_agent", { id: +id })) toast("Restarting watcher..."); },
+  "hung-pass": async (id) => { if (await send("task", { id: +id, do: "pass" })) toast("Task passed on."); },
   "copy-install": (id) => copy(S.auto.missing?.[id].command, `Install command copied. Paste it into ${S.auto.missing?.[id].shell}.`),
   "ran-model": async (id) => { if (await send("task", { id: +id, do: "model", model: $(`ran-${id}`).value })) { delete drafts["d-ran"]; drawDialog(); } },
   "right-number": (id, b) => { const a = S.accounts.find((a) => a.id === +id); send("update_account", { id: +id, [b.dataset.field]: a[b.dataset.field] }); },
@@ -1134,12 +1361,15 @@ const FORMS = {
       if (presets[k] && !await send("add_agent", { ...presets[k], project: 0, wake: "watcher" })) return;
       if (k.startsWith("pad:")) await send("local_add", { project: 0, card: k.slice(4) });
     }
-    next = [...["local", "openrouter", "zai"].filter((k) => picked.includes(k)), "team", ...next];
+    next = [...["local", "openrouter", "api"].filter((k) => picked.includes(k)), "team", ...next];
     ACTS.next();
   },
   mate: async (d, f) => { if (d.preset && d.preset !== mate(+f.dataset.id).profile && !await send("local_preset", { id: +f.dataset.id, profile: d.preset })) return; if (await send("update_agent", { ...withOffer(d), id: +f.dataset.id })) { d.elsewhere && !mate(+f.dataset.id).connected ? (await heard(() => mate(+f.dataset.id).machine), show("mate", +f.dataset.id)) : ACTS[mateBack](); } },
-  zai: async (d) => {
-    const r = await send("add_agent", { project: 0, name: d.name, family: "glm", model: `zai-coding-plan/${d.model.trim()}`, account: d.account, wake: "watcher", strength: 3, cost: "low" });
+  api: async (d) => {
+    const target = drafts["d-api-target"] || "zai", prov = apiProv(target), short = d.model.trim();
+    const meta = apiModelMeta(short, target), rt = ratingFor(short, prov.scorePrefix || "");
+    const context = meta.context || rt?.context || 0, full = `${target}/${short}`;
+    const r = await send("add_agent", { project: 0, name: d.name, family: guessFamily(full), model: full, account: d.account, wake: "watcher", strength: rt?.strength || 3, cost: meta.cost, ...(context ? { context } : {}) });
     if (r) { toast(`${r.name} is on your team.`); ACTS.next(); }
   },
   server: async (d) => { const r = await send("local_server", { address: d.address }); if (r) { delete drafts["d-address"]; local = r; drawDialog(); } },
@@ -1200,10 +1430,69 @@ function drawWorkSplit() {
   $("work-split").setAttribute("aria-valuenow", Math.round(at || talkShare()));
 }
 const talkShare = () => 100 * $("talk").offsetWidth / ($("view-project").clientWidth || 1);
+const workSwapped = () => localStorage.workPos === "swap";
+const sideRight = () => localStorage.sidePos === "right";
+function drawColumnOrder() {
+  $("columns").classList.toggle("side-right", sideRight());
+  $("view-project").classList.toggle("swap", workSwapped());
+}
+function wireColDrag() {
+  let dragKind = "";
+  const clearDrop = () => document.querySelectorAll(".drop-target").forEach((el) => el.classList.remove("drop-target"));
+  const markHandles = () => {
+    for (const sel of ["#projects .head .foldhead", "#agents .head .foldhead", "#talk .head h2", "#work .head h2"]) {
+      const h = document.querySelector(sel);
+      if (!h || h.draggable) continue;
+      h.draggable = true;
+      h.classList.add("col-grip");
+      h.title = "Drag to swap columns";
+    }
+  };
+  document.addEventListener("dragstart", (e) => {
+    const h = e.target.closest?.("#projects .head .foldhead, #agents .head .foldhead, #talk .head h2, #work .head h2");
+    if (!h) return;
+    dragKind = h.closest("#side") ? "side" : h.closest("#talk") ? "talk" : "work";
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", dragKind);
+  });
+  document.addEventListener("dragend", () => { dragKind = ""; clearDrop(); });
+  document.addEventListener("dragover", (e) => {
+    if (!dragKind) return;
+    const hit = dragKind === "side"
+      ? e.target.closest?.("#side, #talk, #work")
+      : e.target.closest?.(dragKind === "talk" ? "#work" : "#talk");
+    if (!hit) return;
+    e.preventDefault();
+    clearDrop();
+    hit.classList.add("drop-target");
+  });
+  document.addEventListener("drop", (e) => {
+    if (!dragKind) return;
+    const hit = dragKind === "side"
+      ? e.target.closest?.("#side, #talk, #work")
+      : e.target.closest?.(dragKind === "talk" ? "#work" : "#talk");
+    if (!hit) return;
+    e.preventDefault();
+    if (dragKind === "side") {
+      const r = $("columns").getBoundingClientRect();
+      const right = e.clientX > r.left + r.width / 2;
+      if (right) localStorage.sidePos = "right"; else delete localStorage.sidePos;
+    } else if ((dragKind === "talk" && hit.id === "work") || (dragKind === "work" && hit.id === "talk")) {
+      if (workSwapped()) delete localStorage.workPos; else localStorage.workPos = "swap";
+    }
+    dragKind = ""; clearDrop(); drawColumnOrder();
+  });
+  drawColumnOrder();
+  markHandles();
+  new MutationObserver(markHandles).observe($("columns"), { childList: true, subtree: true });
+}
+wireColDrag();
+
 $("work-split").addEventListener("pointerdown", (e) => {
   if (e.button) return;
-  const bar = e.currentTarget, box = $("view-project").getBoundingClientRect(), off = e.clientX - $("talk").getBoundingClientRect().right;
-  const move = (m) => workSplitAt(100 * (m.clientX - off - box.left) / box.width);
+  const bar = e.currentTarget, box = $("view-project").getBoundingClientRect(), swap = workSwapped();
+  const talk = $("talk").getBoundingClientRect(), off = e.clientX - (swap ? talk.left : talk.right);
+  const move = (m) => workSplitAt(100 * (swap ? box.right - (m.clientX - off) : (m.clientX - off) - box.left) / box.width);
   const stop = () => { bar.classList.remove("on"); bar.removeEventListener("pointermove", move); };
   bar.setPointerCapture(e.pointerId); bar.classList.add("on");
   bar.addEventListener("pointermove", move);
@@ -1211,7 +1500,8 @@ $("work-split").addEventListener("pointerdown", (e) => {
 });
 $("work-split").addEventListener("dblclick", () => workSplitAt(0));
 $("work-split").addEventListener("keydown", (e) => {
-  const step = { ArrowLeft: -4, ArrowRight: 4 }[e.key];
+  const dir = workSwapped() ? -1 : 1;
+  const step = { ArrowLeft: -4 * dir, ArrowRight: 4 * dir }[e.key];
   if (step) { e.preventDefault(); workSplitAt(talkShare() + step); }
 });
 drawWorkSplit();
@@ -1227,8 +1517,9 @@ function drawSideSplit() {
 }
 $("side-split").addEventListener("pointerdown", (e) => {
   if (e.button) return;
-  const bar = e.currentTarget, box = $("side").getBoundingClientRect(), off = e.clientX - box.right;
-  const move = (m) => sideSplitAt(m.clientX - off - box.left);
+  const bar = e.currentTarget, box = $("side").getBoundingClientRect(), right = sideRight();
+  const off = e.clientX - (right ? box.left : box.right);
+  const move = (m) => sideSplitAt(right ? box.right - (m.clientX - off) : (m.clientX - off) - box.left);
   const stop = () => { bar.classList.remove("on"); bar.removeEventListener("pointermove", move); };
   bar.setPointerCapture(e.pointerId); bar.classList.add("on");
   bar.addEventListener("pointermove", move);
@@ -1236,7 +1527,8 @@ $("side-split").addEventListener("pointerdown", (e) => {
 });
 $("side-split").addEventListener("dblclick", () => sideSplitAt(0));
 $("side-split").addEventListener("keydown", (e) => {
-  const step = { ArrowLeft: -20, ArrowRight: 20 }[e.key];
+  const dir = sideRight() ? -1 : 1;
+  const step = { ArrowLeft: -20 * dir, ArrowRight: 20 * dir }[e.key];
   if (step) { e.preventDefault(); sideSplitAt(($("side").offsetWidth || 280) + step); }
 });
 drawSideSplit();
@@ -1256,11 +1548,12 @@ document.addEventListener("submit", (e) => {
 document.addEventListener("input", (e) => {
   const k = e.target.dataset?.draft;
   if (k) drafts[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
-  if (k === "d-find" || k === "d-onlyfree" || k === "d-level" || k === "d-sort") drawDialog();
+  if (k === "d-find" || k === "d-onlyfree" || k === "d-level" || k === "d-sort" || k === "d-api-find" || k === "d-api-onlyfree" || k === "d-api-level" || k === "d-api-sort" || k === "d-bf-find" || k === "d-bf-nocard" || k === "d-bf-opencode" || k === "d-bf-sort") drawDialog();
 });
 document.addEventListener("change", (e) => {
   const x = e.target;
   if (x.id === "quiet") return drawFeed();
+  if (x.dataset?.draft === "d-api-target") { drafts["d-api-target"] = x.value; delete drafts["d-api-account"]; apiState = null; return drawDialog(); }
   if ("prefer" in x.dataset) return send("update_project", { project: current, prefer: x.value }).then((r) => r && toast("Tasks that haven't started may move to other agents."));
   if (x.id === "or-daily") return send("openrouter_daily", { daily: x.value });
   if (x.id === "d-model" && offerOf(x.value)) {      // what goes with the model that was picked
@@ -1299,6 +1592,11 @@ document.addEventListener("change", (e) => {
 async function lookLocal() {
   const r = await send("local_models");
   if (r) local = r;
+  if (open) drawDialog();
+}
+async function loadRatings(refresh = false) {
+  const r = await send("model_ratings", refresh ? { refresh: true } : {});
+  if (r) ratings = r;
   if (open) drawDialog();
 }
 const needOffers = (a) => { if (isOffer(a) && !offers?.length && S.openrouter?.on) loadOffers(); };

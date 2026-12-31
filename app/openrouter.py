@@ -15,14 +15,13 @@ import urllib.error
 import urllib.request
 
 from .core import OPENROUTER, Oops, guess_family
+from .ratings import LEVELS, SMALL, base_slug, strength_from
 
 BASE = "https://openrouter.ai/api/v1"
 FREE, PAID = "OpenRouter free", "OpenRouter"       # the names of its two accounts on the Usage page
 DAILY = 1.0                 # dollars a day for paid models, until the owner changes it
 KEEP_LIST = 3600
 CHECK_EVERY, CHECK_IDLE = 60, 600
-LEVELS = (.25, .4, .65, .85)         # the share of the best score where strengths 2 to 5 start
-SMALL = re.compile(r"nano|tiny|\bmini\b|\b[1-9](\.\d+)?b\b")
 
 
 def midnight(now=None):
@@ -41,7 +40,7 @@ def when(text):
 def cost_of(price_in, price_out):
     """Dollars per million tokens as one of Swampnet's cost levels. Agents read far more than they write."""
     price = (3 * price_in + price_out) / 4
-    return "free" if not price else "low" if price < 1 else "medium" if price < 4 else "high"
+    return "free" if not price else "low" if price < 1 else "medium" if price < 4 else "high" if price < 10 else "very_high"
 
 
 def tidy(m):
@@ -63,21 +62,31 @@ def tidy(m):
 
 
 def rated(models, raw):
-    """Fill in how hard a task each model can do, 1 to 5. OpenRouter passes on Artificial Analysis's intelligence score
-    for some of them. It is compared with the best one's, since what counts as clever moves on. The rest get a guess."""
-    scores = {}
+    """Fill in how hard a task each model can do, 1 to 6. OpenRouter passes on Artificial Analysis's intelligence
+    and coding agent scores for some of them. Each is compared with the best one's on the same scale. The rest get a guess."""
+    scores, coding, eng = {}, {}, {}
     for m in raw:                            # a free or private version of a model is the same model
-        try:
-            scores.setdefault(m["id"].split(":")[0], float(m["benchmarks"]["artificial_analysis"]["intelligence_index"]))
-        except (KeyError, TypeError, ValueError):
-            pass
-    best = max(scores.values(), default=0)
+        slug = base_slug(m.get("id"))
+        aa = (m.get("benchmarks") or {}).get("artificial_analysis") or {}
+        for field, target in (("intelligence_index", scores), ("coding_agent_index", coding), ("engineering_index", eng)):
+            try:
+                val = aa.get(field)
+                if val is not None:
+                    target.setdefault(slug, float(val))
+            except (KeyError, TypeError, ValueError):
+                pass
+    best, best_code = max(scores.values(), default=0), max(coding.values(), default=0)
     for m in models:
-        m["score"] = scores.get(m["id"].split(":")[0])
+        slug = base_slug(m["id"])
+        m["score"] = scores.get(slug)
+        m["coding_score"] = coding.get(slug)
+        m["engineering_score"] = eng.get(slug)
         if m["score"] is not None and best > 0:
-            m["strength"] = 1 + sum(m["score"] >= best * step for step in LEVELS)
+            m["strength"] = strength_from(m["score"], best)
+        elif m["coding_score"] is not None and best_code > 0:
+            m["strength"] = strength_from(m["coding_score"], best_code)
         else:
-            m["score"], m["strength"] = None, 2 if SMALL.search(m["id"].lower()) else 3
+            m["strength"] = 2 if SMALL.search(m["id"].lower()) else 3
     return models
 
 

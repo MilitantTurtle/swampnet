@@ -140,6 +140,7 @@ REVIEWER_GRACE = 120      # seconds the best reviewer has to turn up before anot
 QUIET = 5 * 60            # seconds an agent's app may be silent before the page points it out
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
+HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or message) during building before flagging as hung
 FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
@@ -212,6 +213,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self.waiting, self.polling = {}, {}        # agents in any waiting call; those in the free poller
         self.left, self.answered_at = {}, {}       # when an agent last ended such a call; when a project last got an answer about its plan
         self.began, self.goal_at = time.time(), {}  # when Swampnet started; when each project got its goal
+        self.hung_warned = {}                      # (agent_id, task_id, last_active) already posted in chat
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -443,7 +445,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
 
     def _best_lead(self, agents):
         """Strongest first, then whoever is cheapest to use."""
-        ranked = self._rank(agents, 5)
+        ranked = self._rank(agents, 6)
         return ranked[0][1] if ranked else max(agents, key=lambda a: a["strength"])
 
     def _left_out(self, p, rev):
@@ -782,6 +784,50 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             self._assign_reviews(p)
             self._assign_pass(p)
             self._chase_opinions(p)
+            self._check_hung(p)
+
+    def _last_activity(self, a, p, t=None):
+        """Last real sign of work from an agent (tool call, thinking, message, context or helper update).
+        Deliberately ignores watcher heartbeats (last_seen) when ran_at/heard_at exist so a frozen app can't hide."""
+        marks = [self.began]
+        for col in ("heard_at", "ran_at", "sub_at"):
+            if a[col]:
+                marks.append(a[col])
+        if t and t["started_at"]:
+            marks.append(t["started_at"])
+        msg = self._one("SELECT MAX(at) t FROM messages WHERE project_id=? AND sender=? AND kind IN ('output','chat','ask','event')", p["id"], a["name"])
+        if msg and msg["t"]:
+            marks.append(msg["t"])
+        if not a["heard_at"] and not a["ran_at"] and a["last_seen"]:
+            marks.append(a["last_seen"])
+        return max(marks)
+
+    def _hung_info(self, a, p, now=None):
+        """(last_active, task) if an awake agent on an active building task has had no real activity for HUNG_AFTER."""
+        now = time.time() if now is None else now
+        if p["phase"] != "building" or p["paused"] or a["aside"] or a["trouble"] or self._is_out(a) or not self._awake(a):
+            return None
+        t = self._one("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status IN ('doing','changes') ORDER BY status, num", p["id"], a["id"])
+        if not t:
+            return None
+        last = self._last_activity(a, p, t)
+        return (last, t) if now - last >= HUNG_AFTER else None
+
+    def _check_hung(self, p):
+        """Warn once in Conversation after 60 minutes of total silence — never interrupts automatically."""
+        if p["paused"]:
+            return
+        now = time.time()
+        for a in self._agents(p["id"], joined=True):
+            info = self._hung_info(a, p, now)
+            if not info:
+                continue
+            last, t = info
+            key = (a["id"], t["id"], int(last))
+            if key in self.hung_warned:
+                continue
+            self.hung_warned[key] = True
+            self._post(p["id"], "Swampnet", f"{a['name']} has had no log activity on task {t['num']} for over an hour. Stop & retry it, or pass the task on.", kind="event")
 
     def _last_task(self, a, p):
         """An agent at its limit may finish the task it is on, but gets nothing new."""
@@ -1061,6 +1107,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         text = str(args[0] if args else "").strip()
         if text:
             self._post(p["id"], a["name"], text[:4000], self.human, kind="output")
+            self._set("agents", a["id"], heard_at=time.time())
             if a["trouble"] and not a["aside"]:    # its model answered again
                 self._bring_back(a, a["fails"])
         return ""
@@ -1113,7 +1160,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             acc = self._account(g)
             left = f", {acc['left_pct']:.0f}% usage left" if acc and acc["left_pct"] is not None else ""
             left += f", {acc['short_left']:.0f}% of its 5-hour limit left" if acc and acc["short_left"] is not None else ""
-            team.append(f"- {g['name']}: {g['model'] or g['family']}, strength {g['strength']} of 5, cost {g['cost']}{self._pace_words(g, speeds)}{left}")
+            team.append(f"- {g['name']}: {g['model'] or g['family']}, strength {g['strength']} of 6, cost {g['cost']}{self._pace_words(g, speeds)}{left}")
         text = f"{self._goal(p, a)}{self._prefers()}\n\n{self._read_first(p)}TEAM\n" + "\n".join(team) + "\n\n" + self._known_text(p) + f"PROPOSALS\n{said}\n\n"
         if p["rev"]:
             text += "YOUR LAST PLAN (it needs changes)\n" + self._plan_text(p) + "\n\n"
@@ -1125,7 +1172,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         return (text + "WHAT TO DO\nYou are the lead. Split the work into tasks and save them as a JSON file outside the "
                 f"project folder, like this:\n{example}\n\n"
                 "- files: every file or folder the task may change. Tasks that share files cannot run at the same time.\n"
-                "- difficulty: easy, medium or hard. Give weak agents small tasks with exact details.\n"
+                "- difficulty: easy, medium, hard or extreme. Reserve extreme for the hardest tasks that need top-tier models. Give weak agents small tasks with exact details.\n"
                 "- risky: true if a mistake would be costly. A strong agent will review it.\n"
                 "- owner: \"auto\" lets Swampnet choose by ability, cost and remaining usage. Name an agent only for a good reason.\n"
                 "- after: numbers of tasks in this list that must finish first, counting from 1.\n"
@@ -1224,7 +1271,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         cols, hard = {}, next((x for x in flags if x in routing.STRENGTH_FOR), "")
         if t["guess"]:
             if not hard:
-                raise Oops("Add how hard it is: --easy, --medium or --hard.")
+                raise Oops("Add how hard it is: --easy, --medium, --hard or --extreme.")
             cols["difficulty"] = hard
         self._set("tasks", t["id"], files=json.dumps(scope), guess=0, status="todo", started_at=None, baseline="{}", tick_at=None, busy=0,
                   note="" if t["note"].startswith("You are taking this over") else t["note"], **cols)
@@ -1677,7 +1724,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             raise Oops('"files" must list the files or folders the task may change.')
         difficulty = str(t.get("difficulty") or "medium").lower()
         if difficulty not in routing.STRENGTH_FOR:
-            raise Oops("difficulty must be easy, medium or hard.")
+            raise Oops("difficulty must be easy, medium, hard or extreme.")
         return dict(title=title[:120], details=details, files=[files.clean_scope(f) for f in scope],
                     difficulty=difficulty, risky=int(t.get("risky") is True),
                     needs=skills._split(t.get("needs") if not isinstance(t.get("needs"), list) else ",".join(map(str, t["needs"]))))
@@ -2032,7 +2079,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         """`now`: the family it has. Local models can have one that isn't on the list."""
         family = d["family"] if d.get("family") and d["family"] in (*FAMILIES, now) else guess_family(d.get("name", ""))
         base = FAMILIES.get(family, FAMILIES["other"])
-        strength = min(5, max(1, int(d.get("strength") or base["strength"])))
+        strength = min(6, max(1, int(d.get("strength") or base["strength"])))
         cost = d.get("cost") if d.get("cost") in routing.COST else base["cost"]
         account = str(d.get("account") or "").strip()
         aid = None
@@ -2289,6 +2336,11 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             self._set("tasks", t["id"], did_model=new, did_by="you")
             self.db.execute("UPDATE OR REPLACE results SET model=? WHERE task_id=? AND model=?", (new, t["id"], was))
             self.db.execute("UPDATE reviews SET author_model=? WHERE task_id=? AND author_model=?", (new, t["id"], was))
+        elif do == "pass":
+            owner = self._agent(t["owner_id"])
+            if not owner or t["status"] not in ("todo", "doing", "changes", "stuck"):
+                raise Oops("That task can't be passed on right now.")
+            self._pass_on(p, t, owner, note or "passed on by you")
         elif do == "drop":
             if t["status"] in ("done", "undone"):
                 raise Oops("That task is already done.")
@@ -2360,6 +2412,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 m = self._agent(a["member_id"]) if a["machine"] and a["wake"] == "watcher" else None
                 a["setup"] = m["badge"] if m else a["badge"]      # one setup command does for all of a member's projects
                 a["ready"] = bool(m) and any(x["id"] == m["id"] and x["connected"] for x in out["team"])
+                hung = self._hung_info(a, p, out["now"])
+                a["hung_since"] = hung[0] if hung else None
+                a["hung_task"] = hung[1]["id"] if hung else None
             speeds = self._speeds()
             for a in agents:
                 a["can"] = skills.can_do(a)
