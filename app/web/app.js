@@ -229,7 +229,8 @@ function drawProjects() {
 function drawAlert() {
   const rows = [], p = S.project;
   if (document.body.dataset.offline) rows.push("<div>Swampnet has stopped. Start it again and this page will reconnect.</div>");
-  if (S.updated) rows.push(`<div>Swampnet was updated, but the old version is still running. ${RESTART(S)}</div>`);
+  if (!S.updated) delete sessionStorage.hideUpdated;
+  if (S.updated && !sessionStorage.hideUpdated) rows.push(`<div>Swampnet was updated, but the old version is still running. ${RESTART(S)} <button class="plain" data-act="dismiss-updated">Dismiss</button></div>`);
   if (p) {
     /* Reminders. Each can be dismissed, and comes back once it was over and happens again. */
     const live = [], remind = (key, html) => { live.push(key); if (!hidden().includes(key)) rows.push(`<div>${html} ${hideButton([key])}</div>`); };
@@ -286,7 +287,7 @@ function installing(id) {
 }
 const itself = (a) => S.project.auto && a.wake === "watcher" && !a.machine;       // Swampnet starts it out of sight
 /* Said on every card, so nobody has to guess. */
-const howStarted = (a) => itself(a) ? (S.auto.problems[a.id] ? (dismissed(a.id) ? "Isn't running" : "Isn't running, see above") : a.runs_on === "launchpad" ? "Works by itself while its model is loaded" : "Starts by itself when there's work")
+const howStarted = (a) => itself(a) ? (S.auto.problems[a.id] ? (dismissed(a.id) ? "Isn't running" : "Isn't running, see above") : a.runs_on === "launchpad" ? "Works by itself while its model is loaded" : "Starts by itself")
   : a.machine ? (a.folder ? `Runs on ${esc(a.machine)}` : a.ready ? "Getting ready on the other computer" : "Not set up on the other computer yet")
   : a.wake === "watcher" ? (byHand(a) ? S.auto.problems[a.id] ? "Its watcher stopped" : runs(a) ? "Works by itself until you stop its watcher" : "Its watcher starts again when you press Resume" : "Starts when you start its watcher") : "Starts when you paste its message into its app";
 const runs = (a) => S.auto.running.includes(a.id), byHand = (a) => S.auto.manual.includes(a.id);
@@ -297,15 +298,14 @@ const wakeButton = (a, look = "") => `<button class="${look}" data-act="${canOpe
 function contextLine(a) {
   const k = (n) => `${Math.round(n / 1000)}K`, share = a.ctx_full ? Math.min(100, Math.round(100 * a.ctx_used / a.ctx_full)) : 0;
   const times = a.ctx_short ? ` Compacted ${a.ctx_short === 1 ? "once" : `${a.ctx_short} times`} on this run.` : "";
-  return `${a.ctx_full ? `<div class="meter context${share >= 85 ? " near" : ""}" title="How close ${esc(a.name)}'s conversation is to being compacted"><i style="width:${share}%"></i></div>` : ""}
-    <div class="small muted">${a.state === "working" ? "Context" : "Context at last count"}: ${k(a.ctx_used)}${a.ctx_full ? ` of ${k(a.ctx_full)} before it compacts` : ""}.${share >= 85 ? " <strong>Close to compacting.</strong>" : ""}${times}</div>`;
+  return `<div class="small muted">${a.state === "working" ? "Context" : "Context at last count"}: ${k(a.ctx_used)}${a.ctx_full ? ` of ${k(a.ctx_full)} before it compacts` : ""}.${share >= 85 ? " <strong>Close to compacting.</strong>" : ""}${times}</div>`;
 }
 
 function drawAgents() {
   const cards = S.agents.map((a) => {
     const acc = account(a), t = S.tasks.find((t) => t.owner_id === a.id && ["doing", "testing", "changes"].includes(t.status));
     const r = S.tasks.find((t) => t.reviewer_id === a.id && t.status === "review");
-    const state = a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? `Failed.${nextTry(a)}` : a.out && a.state !== "working" ? (a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
+    const state = a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? (a.state === "working" && !a.retry_at ? "Retrying..." : `Failed.${nextTry(a)}`) : a.out && a.state !== "working" ? (a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
     const all = S.passes.find((x) => x.reviewer_id === a.id && x.status === "open");
     const doing = r ? `Reviewing task ${r.num}` : all ? `Reviewing tasks ${all.tasks.join(", ")}` : t ? `Task ${t.num}: ${esc(t.title)}` : "";
     return `<div class="agent" style="${agentColor(a)}">
@@ -316,7 +316,7 @@ function drawAgents() {
       ${a.aside || a.trouble ? `<div class="small late">${esc(a.aside || a.trouble)}</div><div><button class="primary" data-act="bring-back" data-id="${a.id}">Try again</button></div>` : ""}
       ${doing ? `<div class="small">${doing}</div>` : ""}
       ${a.sub_at ? `<div class="small helper">Helper: ${esc(a.sub_model)}, ${esc(a.sub_job)}</div>` : ""}
-      ${acc && acc.left_pct != null ? `<div class="meter" title="Usage left on ${esc(acc.name)}"><i style="width:${acc.left_pct}%"></i></div><div class="small muted">${guessed(acc) ? "About " : ""}${Math.round(acc.left_pct)}% left${acc.resets_at ? `, ${until(acc.resets_at)}` : ""}${S.now - acc.updated_at > 86400 ? `, last update: ${ago(acc.updated_at).replace(/ ago$/, "")}` : ""}</div>` : ""}
+      ${acc && acc.left_pct != null ? `<div class="agent-usage"><div class="meter" title="Usage left on ${esc(acc.name)}"><i style="width:${acc.left_pct}%"></i></div><div class="small muted">${guessed(acc) ? "About " : ""}${Math.round(acc.left_pct)}% left${acc.resets_at ? `, ${until(acc.resets_at)}` : ""}${S.now - acc.updated_at > 86400 ? `, last update: ${ago(acc.updated_at).replace(/ ago$/, "")}` : ""}</div></div>` : ""}
       ${acc && acc.short_left != null ? `<div class="small muted">5-hour limit: ${guessed(acc, "short_") ? "about " : ""}${Math.round(acc.short_left)}% left${acc.short_resets ? `, ${until(acc.short_resets)}` : ""}</div>` : ""}
       ${a.ctx_used ? contextLine(a) : ""}
       ${a.local ? `<div class="row"><button data-act="model" data-id="${a.id}">${S.model?.agent === a.id && ["loading", "ready"].includes(S.model.state) ? "Model" : `Start ${esc(a.name)}`}</button>${S.model?.agent === a.id ? `<span class="small muted">${{ loading: "Loading the model", ready: "Model is ready", failed: "Model did not start", stopped: "Model stopped" }[S.model.state]}</span>` : ""}</div>${S.model?.agent === a.id && S.model.message ? `<div class="small">${esc(S.model.message)}</div>` : ""}` : ""}
@@ -367,11 +367,27 @@ function drawFeed() {
   const list = S.messages.filter((m) => !quiet || !["event", "output"].includes(m.kind));
   const about = new Map();                   // the newest message about each agent in trouble
   for (const a of S.agents.filter((a) => a.aside || a.trouble)) { const m = list.findLast((m) => m.kind === "alert" && m.body.startsWith(`${a.name} `)); if (m) about.set(m.id, a); }
-  const key = `${S.project.id}:${quiet}:${list.length ? list[list.length - 1].id : 0}:${[...about].map(([id, a]) => `${id}.${mend(a).length}`).join()}`;
+  const seenKey = S.agents.map((x) => `${x.id}.${x.read_upto || 0}.${x.state}`).join(",");
+  const key = `${S.project.id}:${quiet}:${list.length ? list[list.length - 1].id : 0}:${[...about].map(([id, a]) => `${id}.${mend(a).length}`).join()}:${seenKey}`;
   if (el.dataset.key === key) return;
   const fresh = !el.dataset.key.startsWith(`${S.project.id}:`), low = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   el.dataset.key = key;
   const TAGS = { proposal: "Proposal", objection: "Objection", question: "Question", brief: "Goal", alert: "Problem", output: "From log" };
+  const readNote = (m) => {
+    if (m.sender !== S.human || m.kind !== "chat") return "";
+    if (m.recipient !== "all") {
+      const target = S.agents.find((x) => x.name === m.recipient);
+      if (!target) return "";
+      if ((target.read_upto || 0) >= m.id) return '<div class="msg-state">Read</div>';
+      return `<div class="msg-state">Queued — ${esc(target.name)} will read this at its next step${target.state === "working" ? " (busy right now, don't worry)" : ""}</div>`;
+    }
+    const joined = S.agents.filter((x) => x.joined_at);
+    if (!joined.length) return "";
+    const read = joined.filter((x) => (x.read_upto || 0) >= m.id).length;
+    if (read >= joined.length) return '<div class="msg-state">Read by all</div>';
+    if (read) return `<div class="msg-state">Read by ${read} of ${joined.length} — the rest will see it at their next step</div>`;
+    return `<div class="msg-state">Queued — agents will read this at their next step${joined.some((x) => x.state === "working") ? " (don't worry if they're busy)" : ""}</div>`;
+  };
   el.innerHTML = list.map((m) => {
     const a = S.agents.find((x) => x.name === m.sender), you = m.sender === S.human;
     if (m.kind === "event") return `<div class="msg event"><time>${clock(m.at)}</time><div class="body">${esc(m.body)}</div></div>`;
@@ -383,7 +399,7 @@ function drawFeed() {
     }
     return `<div class="msg ${m.kind}${you ? " you" : ""}"><div class="who"><span class="fam" style="${you ? color("you") : a ? agentColor(a) : color("other")}">${esc(m.sender)}</span>
       ${m.recipient !== "all" ? `<span class="muted">to ${esc(m.recipient)}</span>` : ""} ${TAGS[m.kind] ? `<span class="tag">${TAGS[m.kind]}</span>` : ""} <time>${clock(m.at)}</time></div>
-      ${bodyHtml}${about.has(m.id) ? `<div class="row">${mend(about.get(m.id))}</div>` : ""}</div>`;
+      ${bodyHtml}${readNote(m)}${about.has(m.id) ? `<div class="row">${mend(about.get(m.id))}</div>` : ""}</div>`;
   }).join("") || '<p class="muted">Messages between you and the agents appear here.</p>';
   if (fresh || low) el.scrollTop = el.scrollHeight;
 }
@@ -697,15 +713,21 @@ const modelSelect = (f) => {
   return `<select name="model" ${draftAttr("d-model")}>${offerOf(f.model) ? "" : options([[f.model, `${modelName(f)}, not on the list any more`]], f.model)}${LEVELS.map(([, l, is]) => `<optgroup label="${l}">${options(offers.filter(is).sort(by).map(row), f.model)}</optgroup>`).join("")}</select>`;
 };
 
+const modelLabel = (name) => esc(name).replace(/\(TEE\)/g, '<abbr class="hint" title="Trusted Execution Environment: same model inside a hardware-encrypted enclave for extra privacy. Usually much more expensive.">(TEE)</abbr>');
 function pickModel(o) {
   const find = (drafts["d-find"] || "").toLowerCase().split(/\s+/).filter(Boolean), only = drafts["d-onlyfree"], level = LEVELS.find(([k]) => k === drafts["d-level"]);
+  const sort = drafts["d-sort"] || (level && level[0] !== "unrated" ? "score" : "");
+  const price = (m) => (3 * m.price_in + m.price_out) / 4;
   const list = (offers || []).filter((m) => (!only || m.free) && find.every((w) => `${m.id} ${m.name}`.toLowerCase().includes(w)) && (!level || level[2](m)));
-  if (level && level[0] !== "unrated") list.sort((a, b) => b.score - a.score);
+  if (sort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || price(a) - price(b));
+  else if (sort === "cost") list.sort((a, b) => price(a) - price(b) || (b.score ?? -1) - (a.score ?? -1));
+  else if (sort === "cost-desc") list.sort((a, b) => price(b) - price(a) || (b.score ?? -1) - (a.score ?? -1));
+  else if (sort === "context") list.sort((a, b) => b.context - a.context || (b.score ?? -1) - (a.score ?? -1));
   return `<div class="stack"><h2>Models from OpenRouter</h2>
     <p class="small muted">${o.free_left != null ? `${o.free_left} of ${o.free_limit} free requests left today. One task can take dozens. ` : ""}${o.new ? "OpenRouter says you haven't bought credit yet, so paid models won't answer. " : ""}Some companies behind free models may train on what you send. You choose that in OpenRouter's privacy settings.</p>
-    <div class="row" style="flex-wrap:nowrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k} tasks`])], "")}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
+    <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus style="flex:1;min-width:140px"><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k} tasks`])], "")}</select><select ${draftAttr("d-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Free, newest"], ["score", "Sort: Score"], ["cost", "Sort: Cheapest"], ["cost-desc", "Sort: Costliest"], ["context", "Sort: Context"]], sort)}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
     <p class="small muted">The score is Artificial Analysis's intelligence index, and the level compares it with the best model. Not rated doesn't mean weak: most models have no score, also most free ones. Those start as medium, or easy if they're small. Swampnet also counts how well each one's own tasks go.</p>
-    <div class="offers">${offers ? list.slice(0, 60).map((m) => `<div class="offer"><div><strong>${esc(m.name)}</strong><div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div></div>
+    <div class="offers">${offers ? list.slice(0, 60).map((m) => `<div class="offer"><div><strong>${modelLabel(m.name)}</strong><div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div></div>
       <button type="button" data-act="openrouter-add" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">${S.team.some((a) => a.model === `openrouter/${m.id}`) ? "Add another" : "Add"}</button></div>`).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
     <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain danger" data-act="openrouter-forget" style="margin-left:auto">Remove the key</button></div></div>`;
 }
@@ -967,6 +989,7 @@ const ACTS = {
   "local-forget": async (id) => { const r = await send("local_forget", { address: id }); if (r) { local = r; drawDialog(); } },
   zai: () => { show("zai"); if (!local) lookLocal(); },
   hide: (keys) => { localStorage.hidden = JSON.stringify([...hidden(), ...keys.split(" ")]); draw(); },
+  "dismiss-updated": () => { sessionStorage.hideUpdated = "1"; draw(); },
   dismiss: (id) => { localStorage[`hide-${id}`] = S.auto.problems[id]; draw(); },
   undismiss: (id) => { delete localStorage[`hide-${id}`]; draw(); },
   "paste-instead": async (id) => { if (await send("set_wake", { id: +id, wake: "self" })) { await heard(() => byId(+id)?.wake === "self"); show("pasting", +id); } },
@@ -1233,7 +1256,7 @@ document.addEventListener("submit", (e) => {
 document.addEventListener("input", (e) => {
   const k = e.target.dataset?.draft;
   if (k) drafts[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
-  if (k === "d-find" || k === "d-onlyfree" || k === "d-level") drawDialog();
+  if (k === "d-find" || k === "d-onlyfree" || k === "d-level" || k === "d-sort") drawDialog();
 });
 document.addEventListener("change", (e) => {
   const x = e.target;
@@ -1296,6 +1319,10 @@ async function speak() {
   if (await send(to === "goal" ? "start_planning" : "say", to === "goal" ? { project: p.id, brief: body } : { project: p.id, to, body })) {
     delete drafts[`say-${p.id}`];
     if (current === p.id) $("say").value = "";
+    if (to !== "goal") {
+      const busy = to === "all" ? S.agents.some((a) => a.state === "working") : S.agents.some((a) => a.name === to && a.state === "working");
+      if (busy) toast("Sent. It may take a while if the model is busy — it'll read this at its next step.");
+    }
   }
   $("say-go").disabled = false;
 }

@@ -1061,6 +1061,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         text = str(args[0] if args else "").strip()
         if text:
             self._post(p["id"], a["name"], text[:4000], self.human, kind="output")
+            if a["trouble"] and not a["aside"]:    # its model answered again
+                self._bring_back(a, a["fails"])
         return ""
 
     # ---- deciding what an agent does next ------------------------------
@@ -1245,8 +1247,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         if t["progress"]:
             text += f"\n\nYOUR LAST PROGRESS NOTE ({_ago(t['progress_at'])}):\n{t['progress']}"
         text += self._read_if_needed(p) + self._needs_text(a, t)
-        return (text + "\n\nWHAT TO DO\nDo the task now. After each step, save a short note so you can pick up again "
-                "if you lose track:\n" + self._cmd(a, f'note {n} "what is done and what is left"') + "\nWhen it is finished, run:\n"
+        return (text + "\n\nWHAT TO DO\nDo the task now. Check in every 4-5 steps with a short note so you pick up "
+                f"urgent messages from {self.human} and don't lose progress:\n"
+                + self._cmd(a, f'note {n} "what is done and what is left"') + "\nWhen it is finished, run:\n"
                 + self._cmd(a, f'done {n} "what you changed"' + self._who_flags(a)) + self._who_hint(a)
                 + "\nIf you need another file, run:\n" + self._cmd(a, f"grow {n} path/to/file")
                 + "\nIf a design choice affects the others, run:\n" + self._cmd(a, 'suggest "what you want to do and why"')
@@ -2321,7 +2324,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 "5. Do not debate. You get two turns at most on any question. If it says the user will decide, drop it and do other work. "
                 "Never reply just to be polite.\n"
                 "6. If you ever lose track, for example after your conversation was shortened, run the command above again. "
-                "It gives you back your task, your notes and your messages.")
+                "It gives you back your task, your notes and your messages.\n"
+                "7. While working on a long task, check in every 4-5 steps using the note command shown in your task so you see urgent messages from the user right away.")
 
     def state(self, pid=None, since=0, wait=0):
         """Everything the GUI shows. Blocks until something changed after `since`."""

@@ -539,6 +539,10 @@ class Flow(Project):
         with self.hub.lock:
             unread = self.hub._unread(self.hub._agent(self.id("claude")))
         self.assertEqual(unread, [])
+        self.run_as("qwen", "trouble", "429 busy")
+        self.assertTrue(self.hub.agent_row(self.id("qwen"))["trouble"])
+        self.run_as("qwen", "output", "back again")
+        self.assertEqual(self.hub.agent_row(self.id("qwen"))["trouble"], "")
 
     def test_unsure_goes_to_someone_stronger(self):
         self.build(dict(self.T1, owner="claude"))
