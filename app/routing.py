@@ -6,21 +6,21 @@ the GUI can show why an agent was picked.
 import math
 import time
 
-STRENGTH_FOR = {"easy": 1, "medium": 3, "hard": 4, "extreme": 6}
-REVIEW_STRENGTH_FOR = {"easy": 2, "medium": 3, "hard": 4, "extreme": 5}
+STRENGTH_FOR = {"basic": 1, "easy": 2, "medium": 3, "hard": 4, "very_hard": 5, "extreme": 6}
+REVIEW_STRENGTH_FOR = {"basic": 1, "easy": 2, "medium": 3, "hard": 4, "very_hard": 5, "extreme": 5}
 COST = {"free": 0, "low": 1, "medium": 2, "high": 3, "very_high": 4}
 OUT_OF_USAGE = 5          # percent left at which an account gets no new work, unless its owner set another limit
 SAVE_BELOW = 20           # percent left below which it is saved for work that others can't do, unless its week ends soon
 SPEND_WITHIN = 24 * 3600  # that soon, in seconds
 PAUSE_AT = 10             # percent left of a 5-hour limit at which it gets no new work until that starts again
-ROOM = {2: 15, 3: 25, 4: 40, 5: 40, 6: 50}      # percent of a 5-hour limit that work of each strength may take; a guess
+ROOM = {1: 10, 2: 15, 3: 25, 4: 40, 5: 45, 6: 50}      # percent of a 5-hour limit that work of each strength may take; a guess
 FRESH, OLD = 86400, 5 * 86400        # a typed number counts in full for a day, and says nothing after five
 SOON = 1800               # seconds: a 5-hour limit that starts again before that leaves room enough
 FAMILY_BONUS = 40
 FAST, SLOW = 0.7, 1.5     # an agent's time for the same amount of work, against the typical one
 # What each project choice makes of (speed, cost, how well earlier tasks went, tasks already waiting)
 PREFER = {"balanced": (5, 1, 1, 1), "fast": (15, 0.5, 1, 1.5), "value": (0, 2, 1.5, 0.5)}
-SPEED_FOR = {1: 0.4, 3: 1, 4: 1.5, 5: 1.5, 6: 2}     # speed matters more the bigger the task
+SPEED_FOR = {1: 0.3, 2: 0.5, 3: 1, 4: 1.5, 5: 1.75, 6: 2}     # speed matters more the bigger the task
 PLAN_FOR = {
     "balanced": "",
     "fast": "- {human} wants this finished soon. Make tasks that can run at the same time, and give slow agents only small ones that nothing waits for.\n",

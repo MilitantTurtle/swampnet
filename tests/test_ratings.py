@@ -104,7 +104,75 @@ SAMPLE_STATUS = {
 }
 
 
+SAMPLE_SWE = {
+    "leaderboards": [
+        {
+            "name": "Verified",
+            "results": [
+                {"resolved": 72.8, "tags": ["Model: glm-5", "System: Attempts - 1"]},
+                {"resolved": 55.4, "tags": ["Model: glm-4.6"]},
+                {"resolved": 68.2, "tags": ["Model: https://huggingface.co/zai-org/GLM-4.6"]},
+                {"resolved": 99.0, "tags": ["Model: glm-5", "Model: claude-4-sonnet"]},  # ensemble, must skip
+            ],
+        },
+        {
+            "name": "Lite",
+            "results": [
+                {"resolved": 65.33, "tags": ["Model: glm-5.3-flash"]},
+                {"resolved": 90.0, "tags": ["Model: glm-5"]},  # Verified must win over Lite
+            ],
+        },
+    ]
+}
+
+
 class RatingsTests(unittest.TestCase):
+    def test_parse_aa_free_extracts_efforts_and_speed(self):
+        pages = [
+            {
+                "tier": "free",
+                "intelligence_index_version": "v5.1.1",
+                "data": [
+                    {
+                        "name": "Gemini 4 Neon (Extra High)",
+                        "slug": "gemini-4-neon-xhigh",
+                        "evaluations": {"artificial_analysis_intelligence_index": 61.2, "artificial_analysis_coding_index": 59.0, "artificial_analysis_agentic_index": None},
+                        "pricing": {"price_1m_input_tokens": 3.0, "price_1m_output_tokens": 15.0},
+                        "performance": {"median_output_tokens_per_second": 110.4},
+                    },
+                    {
+                        "name": "Gemini 4 Neon (Medium Effort)",
+                        "slug": "gemini-4-neon-medium",
+                        "evaluations": {"artificial_analysis_intelligence_index": 51.0, "artificial_analysis_coding_index": None, "artificial_analysis_agentic_index": None},
+                        "pricing": {"price_1m_input_tokens": 3.0, "price_1m_output_tokens": 15.0},
+                        "performance": {"median_output_tokens_per_second": 115.2},
+                    },
+                    {
+                        "name": "Unscored Model",
+                        "slug": "unscored",
+                        "evaluations": {"artificial_analysis_intelligence_index": None, "artificial_analysis_coding_index": None, "artificial_analysis_agentic_index": None},
+                    },
+                ],
+            }
+        ]
+        models, ver = ratings.parse_aa_free(pages)
+        self.assertEqual(ver, "v5.1.1")
+        self.assertEqual(len(models), 2)
+        self.assertEqual((models[0]["key"], models[0]["effort"], models[0]["score"], models[0]["coding_score"], models[0]["tok_s"]),
+                         ("gemini4neon", "xhigh", 61.2, 59.0, 110))
+        self.assertEqual((models[1]["key"], models[1]["effort"], models[1]["score"], models[1]["tok_s"]),
+                         ("gemini4neon", "medium", 51.0, 115))
+
+    def test_parse_swe_bench_skips_ensembles_prefers_verified_and_marks_self_reported(self):
+        got = ratings.parse_swe_bench(SAMPLE_SWE)
+        self.assertEqual(got["glm5"], {"resolved": 72.8, "board": "verified", "self_reported": False, "label": "glm-5"})
+        self.assertEqual(got["glm46"]["resolved"], 68.2)
+        self.assertEqual(got["glm53flash"], {"resolved": 65.3, "board": "lite", "self_reported": False, "label": "glm-5.3-flash"})
+        self.assertTrue(got["glm47flash"]["self_reported"])
+        self.assertEqual(got["glm47flash"]["resolved"], 59.2)
+        self.assertEqual(ratings.swe_norm("accounts/fireworks/models/deepseek-v4p1-flash"), "deepseekv41flash")
+        self.assertEqual(ratings.swe_norm("accounts/fireworks/models/glm-5p3-flash"), "glm53flash")
+
     def test_parse_free_llm_merges_status_and_filters_chat_models(self):
         provs, meta = ratings.parse_free_llm(SAMPLE_FL, SAMPLE_STATUS)
         self.assertEqual(meta["source"], "https://free-llm.com")
@@ -151,6 +219,8 @@ class RatingsTests(unittest.TestCase):
                     return SAMPLE_STATUS
                 if "catalog.json" in url:
                     return SAMPLE_FL
+                if "leaderboards.json" in url:
+                    return SAMPLE_SWE
                 return SAMPLE_MD
 
             with mock.patch.object(ratings, "_get_json", fake_get):
@@ -158,6 +228,8 @@ class RatingsTests(unittest.TestCase):
             self.assertTrue(got["sources"]["openrouter"])
             self.assertTrue(got["sources"]["models_dev"])
             self.assertTrue(got["sources"]["free_llm"])
+            self.assertTrue(got["sources"]["swe_bench"])
+            self.assertEqual(got["swe_scores"]["glm5"]["resolved"], 72.8)
             self.assertEqual(got["free_llm"]["z-ai"]["status"], "ok")
             self.assertTrue(os.path.exists(db.path))
 
@@ -170,6 +242,13 @@ class RatingsTests(unittest.TestCase):
             with mock.patch.object(ratings, "_get_json", side_effect=OSError("offline")):
                 after = reloaded.get(refresh=True)
             self.assertEqual(after["scores"]["z-ai/glm-5.3"]["coding_score"], 40)
+            self.assertEqual(reloaded.summary_for("openrouter/z-ai/glm-5.3-flash:free"), "coding 37, intel 26, SWE Lite 65.3%")
+            self.assertEqual(reloaded.summary_for("zai/glm-4.7-flash"), "SWE 59.2% self-reported")
+            self.assertEqual(reloaded.summary_for("zai/glm-5.2"), "SWE Pro 62.1% self-reported")
+            self.assertEqual(reloaded.summary_for("openrouter/prime-intellect/intellect-4:free"), "TB 2.1 81.0% self-reported")
+            self.assertEqual(reloaded.summary_for("openrouter/google/gemma-4-31b-it:free"), "LCB v6 80.0% self-reported")
+            self.assertEqual(reloaded.rank_score("z-ai/glm-5.3"), 67.0)
+            self.assertEqual(reloaded.summary_for("unknown/model-x"), "")
 
 
 if __name__ == "__main__":

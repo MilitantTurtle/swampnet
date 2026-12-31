@@ -206,6 +206,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self.preferences_path = preferences_path
         self.start_model, self.agents_may_start = None, False     # set by the server; see launchpad.py
         self.openrouter_key = lambda: ""           # set by the server
+        self.ratings = None                        # optional ModelRatings cache, set by the server
         self.loaded = None                         # the model Launchpad is running: {card, name, family, context, port, ready}
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
@@ -443,10 +444,19 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             strong = [max(there, key=lambda a: (a["strength"], a["id"] == p["lead_id"], -a["id"]))]
         return strong + [a for a in there if p["lead_by_you"] and a["id"] == p["lead_id"] and a not in strong]
 
+    def _rank_score(self, a):
+        return self.ratings.rank_score(a["model"] or a["now_model"] or "") if self.ratings else 0
+
     def _best_lead(self, agents):
-        """Strongest first, then whoever is cheapest to use."""
+        """Strongest first (breaking ties with the ratings DB), then whoever is best ranked."""
         ranked = self._rank(agents, 6)
-        return ranked[0][1] if ranked else max(agents, key=lambda a: a["strength"])
+        if not ranked:
+            return max(agents, key=lambda a: (a["strength"], self._rank_score(a)))
+        best_str = max(x[1]["strength"] for x in ranked)
+        top = [x for x in ranked if x[1]["strength"] == best_str]
+        if len(top) > 1 and any(self._rank_score(x[1]) > 0 for x in top):
+            return max(top, key=lambda x: (self._rank_score(x[1]), x[0]))[1]
+        return ranked[0][1]
 
     def _left_out(self, p, rev):
         """", without NAME": the strong agents that this step didn't wait for."""
@@ -1160,7 +1170,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             acc = self._account(g)
             left = f", {acc['left_pct']:.0f}% usage left" if acc and acc["left_pct"] is not None else ""
             left += f", {acc['short_left']:.0f}% of its 5-hour limit left" if acc and acc["short_left"] is not None else ""
-            team.append(f"- {g['name']}: {g['model'] or g['family']}, strength {g['strength']} of 6, cost {g['cost']}{self._pace_words(g, speeds)}{left}")
+            scores = self._rating_words(g)
+            team.append(f"- {g['name']}: {g['model'] or g['family']}, strength {g['strength']} of 6, cost {g['cost']}{scores}{self._pace_words(g, speeds)}{left}")
         text = f"{self._goal(p, a)}{self._prefers()}\n\n{self._read_first(p)}TEAM\n" + "\n".join(team) + "\n\n" + self._known_text(p) + f"PROPOSALS\n{said}\n\n"
         if p["rev"]:
             text += "YOUR LAST PLAN (it needs changes)\n" + self._plan_text(p) + "\n\n"
@@ -1172,7 +1183,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         return (text + "WHAT TO DO\nYou are the lead. Split the work into tasks and save them as a JSON file outside the "
                 f"project folder, like this:\n{example}\n\n"
                 "- files: every file or folder the task may change. Tasks that share files cannot run at the same time.\n"
-                "- difficulty: easy, medium, hard or extreme. Reserve extreme for the hardest tasks that need top-tier models. Give weak agents small tasks with exact details.\n"
+                "- difficulty: basic, easy, medium, hard, very_hard or extreme. Reserve very_hard and extreme for the hardest tasks that need top-tier models. Give weak agents basic or easy tasks with exact details.\n"
                 "- risky: true if a mistake would be costly. A strong agent will review it.\n"
                 "- owner: \"auto\" lets Swampnet choose by ability, cost and remaining usage. Name an agent only for a good reason.\n"
                 "- after: numbers of tasks in this list that must finish first, counting from 1.\n"
@@ -1180,6 +1191,12 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                    "that can. Such a thing can fail, so put it in a small task of its own, and say what a simple version would be.\n" if known else "")
                 + self._pick_rules_text(p) + routing.PLAN_FOR[p["prefer"]].format(human=self.human) +
                 "Do not write any code yet. Send the plan with:\n" + self._cmd(a, "plan PATH-TO-FILE"))
+
+    def _rating_words(self, a):
+        if not self.ratings:
+            return ""
+        text = self.ratings.summary_for(a["model"] or a["now_model"] or "")
+        return f", {text}" if text else ""
 
     def _when_agreeing(self, a, p):
         if (a["id"] == p["lead_id"] or any(x["agent_id"] == a["id"] for x in self._answers(p, p["rev"]))
@@ -1271,7 +1288,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         cols, hard = {}, next((x for x in flags if x in routing.STRENGTH_FOR), "")
         if t["guess"]:
             if not hard:
-                raise Oops("Add how hard it is: --easy, --medium, --hard or --extreme.")
+                raise Oops("Add how hard it is: --basic, --easy, --medium, --hard, --very_hard or --extreme.")
             cols["difficulty"] = hard
         self._set("tasks", t["id"], files=json.dumps(scope), guess=0, status="todo", started_at=None, baseline="{}", tick_at=None, busy=0,
                   note="" if t["note"].startswith("You are taking this over") else t["note"], **cols)
@@ -1724,7 +1741,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             raise Oops('"files" must list the files or folders the task may change.')
         difficulty = str(t.get("difficulty") or "medium").lower()
         if difficulty not in routing.STRENGTH_FOR:
-            raise Oops("difficulty must be easy, medium, hard or extreme.")
+            raise Oops("difficulty must be basic, easy, medium, hard, very_hard or extreme.")
         return dict(title=title[:120], details=details, files=[files.clean_scope(f) for f in scope],
                     difficulty=difficulty, risky=int(t.get("risky") is True),
                     needs=skills._split(t.get("needs") if not isinstance(t.get("needs"), list) else ",".join(map(str, t["needs"]))))
@@ -2433,6 +2450,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 t["helpers"] = helpers.get(t["id"], [])
                 del t["baseline"]
             p["planners"] = json.loads(p["planners"])
+            lead_pool = [a for a in agents if a["id"] in planning] or [a for a in agents if a["joined_at"] and not a["aside"]]
+            sug = self._best_lead(lead_pool) if lead_pool else None
+            p["suggested_lead"] = {"id": sug["id"], "name": sug["name"], "why": self.ratings.summary_for(sug["model"] or sug["now_model"] or "") if self.ratings else ""} if sug else None
             p["guides"] = [dict(name=n, rules=found) for n, found, own in self._guides(p) if found and not (own and p["rules"])]
             out.update(project=p, agents=agents, tasks=tasks, planning=planning,
                        messages=self._all("SELECT * FROM (SELECT * FROM messages WHERE project_id=? ORDER BY id DESC LIMIT 400) ORDER BY id", pid),

@@ -103,19 +103,24 @@ class LocalModels:
         return self.look()
 
     def opencode_models(self, prefix=""):
-        """Ask OpenCode which models it can use, optionally filtered by provider prefix (e.g. 'zai-coding-plan/')."""
+        """Ask OpenCode which models it can use, optionally filtered by provider prefix (e.g. 'zai/')."""
         exe = find("opencode")
         if not exe:
-            return {"found": False, "models": [], "error": "OpenCode wasn't found on this computer. Install it first to use Z.AI Coding Plan."}
+            return {"found": False, "models": [], "providers": {}, "error": "OpenCode wasn't found on this computer. Install it first to connect API providers."}
         try:
             r = subprocess.run([exe, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
                                encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.TimeoutExpired):
-            return {"found": True, "models": [], "error": "OpenCode didn't answer when asked for its models."}
+            return {"found": True, "models": [], "providers": {}, "error": "OpenCode didn't answer when asked for its models."}
         if r.returncode != 0:
-            return {"found": True, "models": [], "error": (r.stderr or r.stdout or "OpenCode couldn't list its models.").strip()[:200]}
-        models = [line.strip() for line in r.stdout.splitlines() if "/" in line and (not prefix or line.strip().startswith(prefix))]
-        return {"found": True, "models": models, "error": ""}
+            return {"found": True, "models": [], "providers": {}, "error": (r.stderr or r.stdout or "OpenCode couldn't list its models.").strip()[:200]}
+        all_lines = [line.strip() for line in r.stdout.splitlines() if "/" in line]
+        providers = {}
+        for line in all_lines:
+            p = line.split("/", 1)[0]
+            providers[p] = providers.get(p, 0) + 1
+        models = [line for line in all_lines if not prefix or line.startswith(prefix)]
+        return {"found": True, "models": models, "providers": providers, "error": ""}
 
     def forget_server(self, address):
         self.app.save(model_servers=[a for a in self.addresses if a != address])

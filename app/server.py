@@ -26,8 +26,8 @@ from .core import Hub, Oops, is_local, watcher_app
 from .desktop import Desktop, add_to_menu, quit_later
 from .launchpad import Launchpad
 from .localmodels import LocalModels
-from .openrouter import OpenRouter, lock
-from .ratings import ModelRatings
+from .openrouter import OpenRouter, lock, unlock
+from .ratings import ModelRatings, fetch_aa_free
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
@@ -213,7 +213,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(403, {"error": "Reload this page."})
                     if data["action"] in ("pick_folder", "remote_choices", "set_remote", "get_window", "open_window", "use_browser", "quit",
                                           "openrouter_key", "openrouter_daily", "openrouter_models", "openrouter_add",
-                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings") and door:
+                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key") and door:
                         raise Oops("Do this on the computer that runs Swampnet.")
                     if data["action"] in ("model_choices", "model_save", "model_start", "model_stop"):
                         return self._send(200, app.model(data["action"], data) or {})
@@ -246,7 +246,27 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                     if data["action"] == "opencode_models":
                         return self._send(200, app.local.opencode_models(str(data.get("prefix") or "")))
                     if data["action"] == "model_ratings":
-                        return self._send(200, app.ratings.get(bool(data.get("refresh"))))
+                        aa_key = unlock(app.settings.get("aa_api_key") or "")
+                        return self._send(200, dict(app.ratings.get(bool(data.get("refresh")), aa_key=aa_key), aa_on=bool(aa_key)))
+                    if data["action"] == "aa_key":
+                        key = str(data.get("key") or "").strip()
+                        if not key:
+                            app.save(aa_api_key="")
+                            return self._send(200, dict(app.ratings.clear_aa(), aa_on=False))
+                        if not re.fullmatch(r"[\x21-\x7e]{8,300}", key):
+                            raise Oops("That doesn't look like an Artificial Analysis API key.")
+                        aa_models, aa_ver = fetch_aa_free(key, app.ratings.aa_free_url)
+                        app.save(aa_api_key=lock(key))
+                        with app.ratings.lock:
+                            new = dict(app.ratings.data, aa_models=aa_models, aa_version=aa_ver)
+                            new["sources"] = dict(new.get("sources") or {}, aa_api=True)
+                            new["fetched_at"] = int(time.time())
+                            try:
+                                app.ratings._save(new)
+                            except OSError:
+                                pass
+                            app.ratings.data = new
+                        return self._send(200, dict(app.ratings.data, aa_on=True))
                     if data["action"].startswith("local_"):
                         m = app.local
                         return self._send(200, {"local_models": m.look, "local_add": lambda: m.add(data), "local_preset": lambda: m.preset(data), "local_server": lambda: m.add_server(data["address"]),
@@ -540,6 +560,7 @@ def main():
     if app.settings.get("called") != human:
         app.save(called=human)
     hub.openrouter_key = lambda: app.openrouter.settings["key"]
+    hub.ratings = app.ratings
     hub.start_model, hub.agents_may_start = app.launchpad.start, app.launchpad.settings["agents"]
     try:
         server = Server(("127.0.0.1", opts.port), make_handler(hub, opts.port, app.key, app))

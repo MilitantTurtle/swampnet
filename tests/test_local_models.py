@@ -148,7 +148,8 @@ class LocalModels(unittest.TestCase):
         fake = mock.Mock(returncode=0, stdout="openrouter/a/b\nzai-coding-plan/glm-5.3\nzai-coding-plan/glm-5.3-flash\n", stderr="")
         with mock.patch.object(localmodels, "find", return_value="opencode"), mock.patch.object(localmodels.subprocess, "run", return_value=fake):
             res = self.local.opencode_models("zai-coding-plan/")
-            self.assertEqual(res, {"found": True, "models": ["zai-coding-plan/glm-5.3", "zai-coding-plan/glm-5.3-flash"], "error": ""})
+            self.assertEqual(res, {"found": True, "models": ["zai-coding-plan/glm-5.3", "zai-coding-plan/glm-5.3-flash"],
+                                   "providers": {"openrouter": 1, "zai-coding-plan": 2}, "error": ""})
 
 
 if __name__ == "__main__":

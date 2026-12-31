@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 from .core import OPENROUTER, Oops, guess_family
-from .ratings import LEVELS, SMALL, base_slug, strength_from
+from .ratings import SMALL, base_slug, combined_ratio, strength_from
 
 BASE = "https://openrouter.ai/api/v1"
 FREE, PAID = "OpenRouter free", "OpenRouter"       # the names of its two accounts on the Usage page
@@ -81,10 +81,10 @@ def rated(models, raw):
         m["score"] = scores.get(slug)
         m["coding_score"] = coding.get(slug)
         m["engineering_score"] = eng.get(slug)
-        if m["score"] is not None and best > 0:
-            m["strength"] = strength_from(m["score"], best)
-        elif m["coding_score"] is not None and best_code > 0:
-            m["strength"] = strength_from(m["coding_score"], best_code)
+        ratio = combined_ratio(m["score"], m["coding_score"], best, best_code)
+        if ratio is not None:
+            m["strength"] = strength_from(ratio, 1.0)
+            m["both_score"] = round(ratio * 100)
         else:
             m["strength"] = 2 if SMALL.search(m["id"].lower()) else 3
     return models

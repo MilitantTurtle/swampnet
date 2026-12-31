@@ -86,6 +86,7 @@ class TierTests(unittest.TestCase):
 
         mid = dict(id=1, family="glm", strength=4, cost="low")
         top = dict(id=2, family="claude", strength=6, cost="very_high")
+        self.assertEqual(routing.STRENGTH_FOR, {"basic": 1, "easy": 2, "medium": 3, "hard": 4, "very_hard": 5, "extreme": 6})
         # Ordinary hard task goes to strength 4 low-cost agent, saving strength 6 very_high
         hard_rank = routing.rank([(mid, None, 0), (top, None, 0)], routing.STRENGTH_FOR["hard"])
         self.assertEqual(hard_rank[0][1]["id"], 1)
@@ -107,6 +108,33 @@ class TierTests(unittest.TestCase):
                 hub.human_call("add_task", dict(project=pid, title="Hardest", details="x", files=["a.py"], difficulty="extreme"))
                 t = hub._one("SELECT * FROM tasks WHERE project_id=? AND num=1", pid)
                 self.assertEqual(t["difficulty"], "extreme")
+            finally:
+                hub.db.close()
+
+    def test_best_lead_uses_ratings_db_to_break_strength_ties(self):
+        class FakeRatings:
+            def rank_score(self, model_name):
+                return {"high-model": 95, "low-model": 60}.get(model_name, 0)
+
+            def summary_for(self, model_name):
+                return {"high-model": "coding 59, intel 59", "low-model": "coding 40"}.get(model_name, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = os.path.join(tmp, "proj")
+            os.makedirs(proj)
+            hub = core.Hub(os.path.join(tmp, "swampnet.db"), "python swamp.py", "User", wait_seconds=0)
+            try:
+                hub.ratings = FakeRatings()
+                pid = hub.human_call("create_project", dict(name="P", folder=proj, agents=[
+                    dict(name="first", family="claude", model="low-model", strength=5, cost="high"),
+                    dict(name="second", family="gemini", model="high-model", strength=5, cost="high"),
+                ]))["id"]
+                now = time.time()
+                for a in hub._agents(pid):
+                    hub._set("agents", a["id"], joined_at=now, last_seen=now, asleep=0)
+                st = hub.state(pid)
+                self.assertEqual(st["project"]["suggested_lead"]["name"], "second")
+                self.assertEqual(st["project"]["suggested_lead"]["why"], "coding 59, intel 59")
             finally:
                 hub.db.close()
 
