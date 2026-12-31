@@ -570,10 +570,14 @@ def chosen_model(reply, given, env):
                     "options": {"baseURL": about["url"], "timeout": 3600000, "chunkTimeout": 3600000}}
     elif maker == "openrouter":
         # Swampnet passes these requests on and adds the key, so neither OpenCode nor the model ever has it. On another
-        # computer OpenCode has to be signed in itself.
+        # computer OpenCode has to be signed in itself. Its own provider name stops OpenCode from sending a saved
+        # OpenRouter sign-in instead of the agent's badge.
         if about.get("via"):
-            provider["options"] = {"baseURL": f"http://127.0.0.1:{config()['port']}/openrouter/v1", "apiKey": about["via"]}
-            env["OPENROUTER_API_KEY"] = about["via"]
+            maker = "swampnet-openrouter"
+            model = f"{maker}/{name}"
+            provider = {"npm": "@ai-sdk/openai-compatible", "name": "OpenRouter (Swampnet)", "models": {name: dict(limit, name=name)},
+                        "options": {"baseURL": f"http://127.0.0.1:{config()['port']}/openrouter/v1", "apiKey": about["via"],
+                                    "timeout": 3600000, "chunkTimeout": 3600000}}
     # A provider that OpenCode knows and is signed in to itself, such as Z.AI, needs nothing more than its name
     env.setdefault("OPENCODE_CONFIG_CONTENT", json.dumps({"small_model": model, **({"provider": {maker: provider}} if limit or provider.get("options") else {})}))
     return ["--model", model], env
@@ -592,6 +596,8 @@ def opencode_options(exe, given):
         more.append("--standalone")
     if b"--format" in known and not any(g.startswith("--format") for g in given):
         more += ["--format", "json"]
+    if b"--thinking" in known and "--thinking" not in given:
+        more.append("--thinking")
     return more
 
 
@@ -658,6 +664,32 @@ def claude_usage(event):
 MODELS = {}                              # {helper id, or None for the agent itself: the model that Claude Code said it used}
 
 
+def block(kind, text):
+    """Print a thinking or message section with markers so the log viewer can fold it."""
+    text = str(text or "").strip()
+    if text:
+        print(f"\n[{kind}]\n{text}\n[/{kind}]", flush=True)
+
+
+DETAIL_KEYS = ("path", "filePath", "file", "command", "cmd", "pattern", "query", "url", "description", "prompt")
+
+
+def tool_detail(tool, state):
+    """Short one-line description of a tool call, falling back to state.input when title just repeats the tool name."""
+    state = state if isinstance(state, dict) else {}
+    title = " ".join(str(state.get("title") or "").split())
+    if title and title.lower() != str(tool or "").lower():
+        return title[:160]
+    about = state.get("input")
+    if isinstance(about, dict):
+        for k in DETAIL_KEYS:
+            val = about.get(k)
+            if isinstance(val, str) and val.strip():
+                line = " ".join(val.split())
+                return line[:160] + ("..." if len(line) > 160 else "")
+    return title
+
+
 def show(line, badge):
     """Print what Claude Code says, and pass on how much usage it has left."""
     try:
@@ -673,9 +705,13 @@ def show(line, badge):
                 tell(badge, *(("helper", helper, model) if helper else ("ran", model)))
             for part in event["message"]["content"]:
                 if part.get("type") == "text":
-                    say(part["text"])
+                    block("message", part.get("text"))
+                    if (part.get("text") or "").strip():
+                        tell(badge, "output", part["text"][:4000])
+                elif part.get("type") == "thinking":
+                    block("thinking", part.get("thinking"))
                 elif part.get("type") == "tool_use":
-                    print(f"  [{part.get('name')}]", flush=True)
+                    print(f"  [{part.get('name')}] {tool_detail(part.get('name'), {'input': part.get('input')})}".rstrip(), flush=True)
                     if part.get("name") in ("Agent", "Task"):
                         about = part.get("input") or {}
                         tell(badge, "helper", part.get("id"), about.get("model") or "", about.get("effort") or "", about.get("description") or "")
@@ -712,9 +748,14 @@ class OpenCodeOutput:
             kind, part = event.get("type"), event.get("part") or {}
             MIDWAY.clear() if kind == "error" else MIDWAY.set()
             if kind == "text":
-                say(part["text"])
+                block("message", part.get("text"))
+                if (part.get("text") or "").strip():
+                    tell(self.badge, "output", part["text"][:4000])
+            elif kind == "reasoning":
+                block("thinking", part.get("text"))
             elif kind == "tool_use":
-                print(f"  [{part.get('tool')}] {(part.get('state') or {}).get('title') or ''}".rstrip(), flush=True)
+                detail = tool_detail(part.get("tool"), part.get("state"))
+                print(f"  [{part.get('tool')}] {detail}".rstrip(), flush=True)
                 about = (part.get("state") or {}).get("input") or {}
                 if part.get("tool") in ("subagent", "task") and isinstance(about, dict):
                     tell(self.badge, "helper", part.get("callID") or part.get("id"), about.get("model") or "", "", about.get("description") or "")

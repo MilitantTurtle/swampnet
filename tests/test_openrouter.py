@@ -174,7 +174,7 @@ class OpenRouter(unittest.TestCase):
         self.hub.human_call("update_agent", dict(id=a["id"], family="deepseek", model=a["model"], effort="low", wake="watcher"))
         self.hub.human_call("update_agent", dict(id=a["id"], family="deepseek", model=a["model"], wake="watcher"))       # says nothing about it
         a, seen = self.agent("deepseek-v9-flash"), os.path.join(self.tmp.name, "seen")
-        code = ("import json, os, sys, subprocess\nif '--help' in sys.argv: sys.exit(print('  --standalone  private'))\njson.dump([sys.argv[1:], os.environ['OPENROUTER_API_KEY'], json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])],"
+        code = ("import json, os, sys, subprocess\nif '--help' in sys.argv: sys.exit(print('  --standalone  private'))\njson.dump([sys.argv[1:], os.environ.get('OPENROUTER_API_KEY', ''), json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])],"
                 "open(os.environ['SEEN'] + '.part', 'w'))\nos.replace(os.environ['SEEN'] + '.part', os.environ['SEEN'])\n"
                 "subprocess.run([a for a in sys.argv if 'The command is: ' in a][0].split('The command is: ')[1].split())\n")
         stand_ins.stand_in(self.bin, "opencode", code)
@@ -191,9 +191,10 @@ class OpenRouter(unittest.TestCase):
             args, key, config = json.load(f)
         self.assertIn("--standalone", args)
         self.assertEqual(args[args.index("--title") + 1], f"Swampnet {a['name']}")
-        self.assertEqual(args[-2:], ["--model", "openrouter/deepseek/deepseek-v9-flash"])
+        self.assertEqual(args[-2:], ["--model", "swampnet-openrouter/deepseek/deepseek-v9-flash"])
+        self.assertEqual(key, "")
         self.assertNotIn("sk-or-good", json.dumps([args, key, config]))       # Swampnet passes requests on, so only it has the key
-        way = config["provider"]["openrouter"]["options"]
+        way = config["provider"]["swampnet-openrouter"]["options"]
 
         def ask(model, token=way["apiKey"], **more):
             req = urllib.request.Request(way["baseURL"] + "/chat/completions", json.dumps(dict(more, model=model)).encode(),
@@ -207,10 +208,14 @@ class OpenRouter(unittest.TestCase):
         self.assertEqual(ask(mine), (200, "data: hello\n\ndata: [DONE]\n\n"))
         self.assertEqual(FakeOpenRouter.asked, ("Bearer sk-or-good", {"model": mine}))
         self.assertEqual(ask(mine, busy=True)[0], 429)
-        self.assertEqual(ask("a/expensive")[0], 403)
-        self.assertEqual(ask(mine, token="someone-else")[0], 403)
-        self.assertEqual(config["provider"]["openrouter"]["models"]["deepseek/deepseek-v9-flash"]["limit"]["context"], 200000)
-        self.assertEqual(config["provider"]["openrouter"]["models"]["deepseek/deepseek-v9-flash"]["options"], {"reasoning": {"effort": "low"}})
+        code, body = ask("a/expensive")
+        self.assertEqual(code, 403)
+        self.assertIn("not a/expensive", body)
+        code, body = ask(mine, token="someone-else")
+        self.assertEqual(code, 403)
+        self.assertIn("token", body)
+        self.assertEqual(config["provider"]["swampnet-openrouter"]["models"]["deepseek/deepseek-v9-flash"]["limit"]["context"], 200000)
+        self.assertEqual(config["provider"]["swampnet-openrouter"]["models"]["deepseek/deepseek-v9-flash"]["options"], {"reasoning": {"effort": "low"}})
         self.assertEqual(config["small_model"], args[-1])
 
 

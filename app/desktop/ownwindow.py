@@ -577,6 +577,19 @@ def browser_to_front():
     return sys.platform == "win32" and _to_front(lambda pid: program_of(pid) in ("msedge.exe", "chrome.exe"))
 
 
+def close_browser():
+    """Close Swampnet's Edge or Chrome app window(s) when quitting. (A tab's window has a longer title.)"""
+    if sys.platform != "win32":
+        return False
+    from ctypes import wintypes as wt
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    found = _windows(lambda pid: program_of(pid) in ("msedge.exe", "chrome.exe"))
+    for hwnd in found:
+        u.PostMessageW(hwnd, 0x0010, 0, 0)       # WM_CLOSE
+    return bool(found)
+
+
 TITLE_BAR = {True: ("#f9fcfb", "#10231e"), False: ("#12201d", "#e3eeea")}      # --panel and --ink in style.css, light and dark
 
 

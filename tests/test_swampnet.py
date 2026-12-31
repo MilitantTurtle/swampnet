@@ -512,6 +512,34 @@ class Flow(Project):
         self.assertIn("paused", self.run_as("qwen", "next"))
         self.assertEqual(self.task(1)["status"], "todo")
 
+    def test_pause_one_and_agent_pause_and_reply_hint(self):
+        other = self.hub.human_call("create_project", dict(name="Other", folder=self.tmp.name, agents=[]))["id"]
+        self.hub.human_call("pause", dict(project=self.pid, paused=True, one=True))
+        self.assertTrue(self.hub.state(self.pid)["project"]["paused"])
+        self.assertFalse(self.hub.state(other)["project"]["paused"])
+        self.hub.human_call("pause", dict(project=self.pid, paused=False))
+        self.build(self.T1)
+        self.hub.human_call("say", dict(project=self.pid, to="qwen", body="Please pause and reply"))
+        told = self.run_as("qwen", "next")
+        self.assertIn("say Sam", told)
+        self.assertIn("pause \"why\"", told)
+        paused = self.run_as("qwen", "pause", "waiting for user")
+        self.assertIn("paused", paused)
+        self.assertTrue(self.hub.state(self.pid)["project"]["paused"])
+        self.assertFalse(self.hub.state(other)["project"]["paused"])
+
+    def test_output_and_note_stay_human_only(self):
+        self.build(self.T1)
+        self.run_as("qwen", "next")
+        self.run_as("qwen", "note", "1", "halfway done")
+        self.run_as("qwen", "output", "just thinking out loud for the user")
+        msgs = self.hub.state(self.pid)["messages"]
+        self.assertTrue(any(m["kind"] == "event" and "halfway done" in m["body"] for m in msgs))
+        self.assertTrue(any(m["kind"] == "output" and m["body"] == "just thinking out loud for the user" for m in msgs))
+        with self.hub.lock:
+            unread = self.hub._unread(self.hub._agent(self.id("claude")))
+        self.assertEqual(unread, [])
+
     def test_unsure_goes_to_someone_stronger(self):
         self.build(dict(self.T1, owner="claude"))
         self.run_as("claude", "next")

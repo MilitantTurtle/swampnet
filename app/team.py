@@ -9,7 +9,7 @@ from .files import Oops
 
 TEAM = 0                         # agents.project_id of a member
 ELSEWHERE = "another computer"   # agents.machine until it is set up there
-SETUP = ("family", "model", "strength", "cost", "account_id", "wake", "context", "effort", "card", "profile", "runs_on", "skills")
+SETUP = ("family", "model", "strength", "cost", "account_id", "wake", "wake_mode", "context", "effort", "card", "profile", "runs_on", "skills")
 CONNECTED = 40                   # another computer asks for its projects every 10 seconds
 
 
@@ -25,7 +25,7 @@ class Team:
 
     def _copy(self, a, pid, wake):
         new = self._add_agent(pid, a["name"], a["family"], a["strength"], a["cost"], wake, a["model"], a["account_id"], a["context"])
-        self._set("agents", new["id"], effort=a["effort"], skills=a["skills"], card=a["card"], profile=a["profile"], runs_on=a["runs_on"], machine=ELSEWHERE if a["machine"] else None)
+        self._set("agents", new["id"], wake_mode=a.get("wake_mode") or "", effort=a["effort"], skills=a["skills"], card=a["card"], profile=a["profile"], runs_on=a["runs_on"], machine=ELSEWHERE if a["machine"] else None)
         return self._agent(new["id"])
 
     def _member(self, mid):
@@ -58,8 +58,19 @@ class Team:
             raise Oops("That agent isn't on another computer.")
         self._set("agents", a["id"], want_folder=str(d["folder"]).strip())
 
+    def _resolve_wake(self, p, m, mode):
+        """Effective wake ('watcher' or 'self') for an agent given its wake_mode."""
+        if mode in ("watcher", "self"):
+            return mode
+        if p and p["auto"] or m.get("machine") or m.get("runs_on") or "/" in (m.get("model") or ""):
+            return "watcher"
+        return "self"
+
     def _wake_in(self, p, m):
-        """In a project without automatic mode, only what can't be pasted into an app of its own needs a watcher."""
+        """Resolve how a team member starts inside project `p`."""
+        mode = m.get("wake_mode") or ""
+        if mode == "follow":
+            return self._resolve_wake(p, m, "follow")
         return m["wake"] if p["auto"] or m["machine"] or m["runs_on"] or "/" in (m["model"] or "") else self._family(m)["wake"]
 
     def _update_member(self, m, new):
@@ -67,8 +78,10 @@ class Team:
         changed = {k: v for k, v in new.items() if k in SETUP and v != m[k]}
         for a in self._all("SELECT * FROM agents WHERE member_id=?", m["id"]) if changed else ():
             cols = dict(changed)
-            if "wake" in cols:
-                cols["wake"] = self._wake_in(self._project(a["project_id"]), dict(m, **new))
+            if "wake" in cols or "wake_mode" in cols:
+                merged = dict(m, **new)
+                cols["wake"] = self._wake_in(self._project(a["project_id"]), merged)
+                cols["wake_mode"] = merged.get("wake_mode") or ""
             self._set("agents", a["id"], **cols)
 
     def _team_call(self, m, cmd, args):

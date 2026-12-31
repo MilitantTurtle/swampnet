@@ -19,18 +19,20 @@
       <div id="split" role="separator" aria-orientation="horizontal" aria-label="Height of the agents list" aria-valuemin="10" aria-valuemax="90" tabindex="0" title="Drag to resize. Double-click to reset."></div>
       <div id="agents"></div>
     </aside>
+    <div id="side-split" role="separator" aria-orientation="vertical" aria-label="Width of the projects and agents panel" aria-valuemin="220" aria-valuemax="520" tabindex="0" title="Drag to resize. Double-click to reset."></div>
     <section id="view-project">
       <section id="talk" aria-label="Conversation">
-        <div class="head"><h2>Conversation</h2><label class="check"><input type="checkbox" id="quiet"> Messages only</label></div>
-        <div id="feed" tabindex="0" aria-label="Messages"></div>
+        <div class="head"><div class="row"><h2>Conversation</h2><span id="talk-pause"></span></div><label class="check"><input type="checkbox" id="quiet"> Messages only</label></div>
         <div id="intro"></div>
-        <div id="mode"></div>
+        <div id="feed" tabindex="0" aria-label="Messages"></div>
+        <div id="here-bar" class="small muted"></div>
         <form id="composer">
           <label class="sr" for="say-to">To</label><select id="say-to"></select>
           <label class="sr" for="say">Message</label><textarea id="say" rows="1"></textarea>
           <button class="primary" id="say-go">Send</button>
         </form>
       </section>
+      <div id="work-split" role="separator" aria-orientation="vertical" aria-label="Width of conversation and tasks" aria-valuemin="25" aria-valuemax="75" tabindex="0" title="Drag to resize. Double-click to reset."></div>
       <section id="work" aria-label="Plan and tasks"></section>
     </section>
     <section id="view-usage" hidden></section>

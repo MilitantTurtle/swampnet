@@ -216,8 +216,12 @@ class OpenRouter:
         """Send an agent's request on with the key. Returns what OpenRouter answers, to be read bit by bit.
         An agent can only use its own model, and only while there is money for it."""
         a = self.app.hub.openrouter_agent(badge)
-        if not a or OPENROUTER + str(json.loads(body).get("model")) != a["model"]:
-            raise Oops("This agent may only use its own model.")
+        if not a:
+            raise Oops("Swampnet didn't recognize this agent's token.")
+        asked = str(json.loads(body).get("model"))
+        if OPENROUTER + asked != a["model"]:
+            want = a["model"].removeprefix(OPENROUTER)
+            raise Oops(f"This agent may only use {want}, not {asked}.")
         key = self.settings["key"]
         if not key:
             raise Oops("There is no OpenRouter key in Swampnet.")

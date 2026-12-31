@@ -70,7 +70,7 @@ CREATE INDEX IF NOT EXISTS msg_project ON messages(project_id, id);
 # Added since the first version, so older databases get them too.
 COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents", "machine", "TEXT"), ("agents", "out", "INTEGER DEFAULT 0"),
            ("agents", "context", "INTEGER DEFAULT 0"), ("agents", "profile", "TEXT"), ("agents", "card", "TEXT"),
-           ("agents", "runs_on", "TEXT DEFAULT ''"), ("projects", "auto", "INTEGER DEFAULT 0"), ("projects", "share", "TEXT DEFAULT ''"), ("projects", "archived", "INTEGER DEFAULT 0"), ("projects", "ask_other", "INTEGER DEFAULT 1"),
+           ("agents", "runs_on", "TEXT DEFAULT ''"), ("agents", "wake_mode", "TEXT DEFAULT ''"), ("projects", "auto", "INTEGER DEFAULT 0"), ("projects", "share", "TEXT DEFAULT ''"), ("projects", "archived", "INTEGER DEFAULT 0"), ("projects", "ask_other", "INTEGER DEFAULT 1"),
            # refusals: who declined the task and why. asked_id: the agent that is giving a second opinion about it.
            ("tasks", "refusals", "TEXT DEFAULT '[]'"), ("tasks", "asked_id", "INTEGER"), ("projects", "commands", "INTEGER DEFAULT 1"), ("agents", "member_id", "INTEGER"), ("agents", "want_folder", "TEXT DEFAULT ''"), ("agents", "effort", "TEXT DEFAULT ''"), ("agents", "asked", "INTEGER DEFAULT 0"), ("agents", "ctx_used", "INTEGER"), ("agents", "ctx_full", "INTEGER"),
            # ran_at: when its watcher last started its app. heard_at: when that app last printed something, if the watcher can tell.
@@ -140,7 +140,7 @@ REVIEWER_GRACE = 120      # seconds the best reviewer has to turn up before anot
 QUIET = 5 * 60            # seconds an agent's app may be silent before the page points it out
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
-FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended"}      # not sent by the agent itself
+FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 SEEN_RECENTLY = 20 * 60   # silence after which an agent counts as away...
@@ -461,8 +461,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             if others:
                 new = self._best_lead(others)
                 self._set("projects", p["id"], lead_id=new["id"], lead_by_you=0)
-                self._post(p["id"], "Swampnet", f"{new['name']} now leads the plan, because {lead['name']} "
-                           + ("reached its limit." if self._is_out(lead) else "isn't answering."), kind="event")
+                why = "was set aside." if lead["aside"] else "reached its limit." if self._is_out(lead) else "isn't answering."
+                self._post(p["id"], "Swampnet", f"{new['name']} now leads the plan, because {lead['name']} {why}", kind="event")
                 p.update(self._project(p["id"]))
         if p["phase"] == "proposing":
             self._advance_proposals(p)
@@ -511,7 +511,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                     elif cmd in ("note", "grow"):   # the moments a busy agent looks up
                         mail = [m for m in self._unread(a) if self._wakes([m])]
                         if mail:
-                            out["text"] += "\n\n" + _mail(mail)
+                            out["text"] += "\n\n" + self._mail_text(a, mail)
                             self._set("agents", a["id"], read_upto=mail[-1]["id"])
                     self.db.commit()
                 except BaseException:
@@ -636,10 +636,19 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                     self.left[aid] = time.time()
                     self._bump()
 
+    def _mail_text(self, a, messages):
+        text = _mail(messages)
+        if any(m["sender"] == self.human for m in messages):
+            text += (f"\n(To reply so {self.human} sees it in Swampnet chat, run: "
+                     + self._cmd(a, f'say {self.human} "your reply"')
+                     + f". Text you print normally only goes to your log. If {self.human} asks you to pause, save a note first and run: "
+                     + self._cmd(a, 'pause "why"') + ")")
+        return text
+
     def _deliver(self, a, unread, todo):
         parts = []
         if unread:
-            parts.append(_mail(unread))
+            parts.append(self._mail_text(a, unread))
         if todo:
             parts.append(todo)
         else:
@@ -1047,6 +1056,13 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                               "Press Try again on its card when it may go on.")
         return ""
 
+    def _do_output(self, a, p, args):
+        """A text message printed by an agent's app, shown in the UI conversation for the human only."""
+        text = str(args[0] if args else "").strip()
+        if text:
+            self._post(p["id"], a["name"], text[:4000], self.human, kind="output")
+        return ""
+
     # ---- deciding what an agent does next ------------------------------
 
     def _directive(self, a, p):
@@ -1408,7 +1424,15 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 + self._cmd(a, 'suggest "what you want to do and why"')
                 + f"\n{SETTING_TIP} If you do, put --setting before the text, so {self.human} can find it later."
                 + "\nTo see how a teammate is getting on:\n" + self._cmd(a, "ask NAME")
-                + "\nTo see everything:\n" + self._cmd(a, "status"))
+                + "\nTo see everything:\n" + self._cmd(a, "status")
+                + "\nTo pause this project when " + self.human + " asks:\n" + self._cmd(a, 'pause "why"'))
+
+    def _do_pause(self, a, p, args):
+        why = " ".join(args).strip()[:300]
+        self._set("projects", p["id"], paused=1)
+        self._clock_off(project=p["id"])
+        self._post(p["id"], a["name"], f"{a['name']} paused the project" + (f": {why}" if why else "."), kind="event")
+        return self._idle(a, "The project is paused.")["text"]
 
     def _do_say(self, a, p, args):
         names = {g["name"].lower(): g["name"] for g in self._agents(p["id"])}
@@ -1787,7 +1811,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
 
     def _do_note(self, a, p, args):
         t = self._mine(a, p, args, ("doing", "changes"))
-        self._set("tasks", t["id"], progress=self._text(args[1:], "what is done and what is left", 2000), progress_at=time.time())
+        note = self._text(args[1:], "what is done and what is left", 2000)
+        self._set("tasks", t["id"], progress=note, progress_at=time.time())
+        self._post(p["id"], a["name"], f"Note on task {t['num']}: {note}", self.human, kind="event")
         return "Note saved. Carry on with the task."
 
     def _do_ask(self, a, p, args):
@@ -1952,10 +1978,17 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             cols["share"] = " ".join(x for x in sync.SHARE if x in d["share"])
         if "auto" in d and bool(d["auto"]) != bool(p["auto"]):
             cols["auto"] = int(bool(d["auto"]))
+            np = dict(p, auto=d["auto"])
             for a in self._agents(p["id"]):
                 if not a["machine"]:
-                    m = self._agent(a["member_id"]) or dict(a, wake="watcher")      # someone set to pasting on the team stays that way
-                    self._set("agents", a["id"], wake=self._wake_in(dict(p, auto=d["auto"]), dict(a, wake=m["wake"])))
+                    mode = a["wake_mode"] or (self._agent(a["member_id"]) or {}).get("wake_mode") or ""
+                    if mode == "follow":
+                        self._set("agents", a["id"], wake=self._resolve_wake(np, a, "follow"))
+                    elif mode in ("watcher", "self"):
+                        self._set("agents", a["id"], wake=mode)
+                    else:
+                        m = self._agent(a["member_id"]) or dict(a, wake="watcher")      # someone set to pasting on the team stays that way
+                        self._set("agents", a["id"], wake=self._wake_in(np, dict(a, wake=m["wake"])))
             here = [a for a in self._agents(p["id"]) if not a["machine"]]
             if d["auto"] and all(a["wake"] == "self" for a in here):         # then it is meant for all of them
                 for a in here:
@@ -2002,8 +2035,17 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         aid = None
         if account:
             aid = self._account_called(account)["id"]
-        wake = d.get("wake") if d.get("wake") in ("self", "watcher") else base["wake"]
-        out = dict(family=family, strength=strength, cost=cost, wake=wake, model=str(d.get("model") or "").strip(), account_id=aid)
+        wake_raw = d.get("wake")
+        if wake_raw == "follow":
+            wake_mode = "follow"
+            wake = base["wake"]
+        elif wake_raw in ("self", "watcher"):
+            wake_mode = wake_raw
+            wake = wake_raw
+        else:
+            wake_mode = ""
+            wake = base["wake"]
+        out = dict(family=family, strength=strength, cost=cost, wake=wake, wake_mode=wake_mode, model=str(d.get("model") or "").strip(), account_id=aid)
         if "effort" in d:
             out["effort"] = str(d["effort"] or "")[:20]
         if "skills" in d:
@@ -2024,9 +2066,14 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         name = str(d.get("name", "")).strip().lower().replace(" ", "-")
         if not name.replace("-", "").isalnum() or not name.isascii() or name in ("all", "swampnet", self.human.lower()):
             raise Oops("Agent names use letters, numbers and dashes, like claude or qwen-2.")
-        if d["project"] != TEAM:
-            self._project(d["project"])
-        a = self._add_agent(d["project"], name, **self._agent_fields(d))
+        p = self._project(d["project"]) if d["project"] != TEAM else None
+        fields = self._agent_fields(d)
+        mode = fields.pop("wake_mode")
+        if p and mode == "follow":
+            fields["wake"] = self._resolve_wake(p, fields, "follow")
+        a = self._add_agent(d["project"], name, **fields)
+        if mode:
+            self._set("agents", a["id"], wake_mode=mode)
         if d.get("elsewhere"):
             self._set("agents", a["id"], machine=ELSEWHERE)
         return {"id": a["id"], "name": name}
@@ -2034,10 +2081,14 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
     def gui_update_agent(self, d):
         a = self.agent_row(d["id"])
         new = self._agent_fields(d, a["family"])
+        if not d.get("wake"):
+            new["wake_mode"] = a["wake_mode"]
         if a["project_id"] == TEAM:
             self._update_member(a, new)
             if "elsewhere" in d and bool(d["elsewhere"]) != bool(a["machine"]):
                 new["machine"] = ELSEWHERE if d["elsewhere"] else None
+        elif new["wake_mode"] == "follow":
+            new["wake"] = self._resolve_wake(self._project(a["project_id"]), dict(a, **new), "follow")
         if new["model"] != a["model"]:
             new.update(now_model="", now_model_by="")
         self._set("agents", d["id"], **new)
@@ -2046,9 +2097,11 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self._nobody_automatic()
 
     def gui_set_wake(self, d):
-        if d["wake"] not in ("self", "watcher"):
+        if d["wake"] not in ("follow", "self", "watcher"):
             raise Oops("Pick how it starts.")
-        self._set("agents", self.agent_row(d["id"])["id"], wake=d["wake"])
+        a = self.agent_row(d["id"])
+        wake = self._resolve_wake(self._project(a["project_id"]), a, d["wake"]) if a["project_id"] != TEAM else (a["wake"] if d["wake"] == "follow" else d["wake"])
+        self._set("agents", a["id"], wake=wake, wake_mode=d["wake"])
         self._nobody_automatic()
 
     def _nobody_automatic(self):
@@ -2121,7 +2174,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         planners = self._planners(p)
         lead = next((a for a in planners if a["id"] == p["lead_id"]), None) or self._best_lead(planners)
         rnd = p["round"] + (1 if p["phase"] == "finished" else 0)
-        self._set("projects", p["id"], phase="proposing", brief=brief, lead_id=lead["id"], round=rnd, rev=0)
+        self._set("projects", p["id"], phase="proposing", brief=brief, lead_id=lead["id"], round=rnd, rev=0,
+                  paused=0 if p["phase"] == "finished" else p["paused"])
         self._post(p["id"], self.human, brief, kind="brief")
         if len(planners) == 1:             # it needs no suggestion from itself
             self._set("projects", p["id"], phase="drafting")
@@ -2150,13 +2204,15 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self._set("projects", p["id"], phase="drafting")
 
     def gui_pause(self, d):
-        """Stop, in every project, or resume this one. Watchers also end the runs they started."""
+        """Stop all projects, pause just this one (when `one` is true), or resume this one."""
         if not d["paused"]:
             self._set("projects", self._project(d["project"])["id"], archived=0)
-        for p in self._all("SELECT id FROM projects WHERE paused=0") if d["paused"] else [self._project(d["project"])]:
+        targets = [self._project(d["project"])] if not d["paused"] or d.get("one") else self._all("SELECT id FROM projects WHERE paused=0")
+        msg = "Resumed the project." if not d["paused"] else "Paused this project." if d.get("one") else "Stopped all work."
+        for p in targets:
             self._set("projects", p["id"], paused=int(bool(d["paused"])))
             self._clock_off(project=p["id"])
-            self._post(p["id"], self.human, "Stopped all work." if d["paused"] else "Resumed the project.", kind="event")
+            self._post(p["id"], self.human, msg, kind="event")
 
     def gui_add_task(self, d):
         p = self._project(d["project"])

@@ -148,11 +148,13 @@ class Desktop:
     def quit(self):
         """The window goes first: when Windows closes the log window, it ends the program right after this."""
         self.window.close()
+        ownwindow.close_browser()
         self.on_quit()
 
     def close(self):
         """Swampnet is stopping: its window and icon go too."""
         self.window.close()
+        ownwindow.close_browser()
         if self.tray:
             self.tray.stop()
 

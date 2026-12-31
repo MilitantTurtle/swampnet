@@ -195,6 +195,23 @@ class Context(unittest.TestCase):
     def test_a_model_that_swampnet_did_not_choose(self):
         self.assertEqual(swamp.OpenCodeOutput("x", {}).full, 0)
 
+    def test_shows_tool_details_thinking_and_messages(self):
+        import io
+        from contextlib import redirect_stdout
+        out, buf = swamp.OpenCodeOutput("x", {}), io.StringIO()
+        sent = []
+        with mock.patch.object(swamp, "tell", lambda *a: sent.append(a)), redirect_stdout(buf):
+            out.show(json.dumps({"type": "reasoning", "part": {"text": "Checking file"}}))
+            out.show(json.dumps({"type": "tool_use", "part": {"tool": "read", "state": {"title": "read", "input": {"path": "src/a.py"}}}}))
+            out.show(json.dumps({"type": "tool_use", "part": {"tool": "shell", "state": {"title": "List files", "input": {"command": "ls"}}}}))
+            out.show(json.dumps({"type": "text", "part": {"text": "Done reading."}}))
+        printed = buf.getvalue()
+        self.assertIn("[thinking]\nChecking file\n[/thinking]", printed)
+        self.assertIn("  [read] src/a.py", printed)
+        self.assertIn("  [shell] List files", printed)
+        self.assertIn("[message]\nDone reading.\n[/message]", printed)
+        self.assertEqual(sent, [("x", "output", "Done reading.")])
+
 
 class OnTheCard(base.Project):
     def test_context_is_shown_until_the_next_start(self):

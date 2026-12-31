@@ -98,6 +98,18 @@ class SetUpOnce(unittest.TestCase):
         new = self.agents(self.project(name="Third", auto=True, members=[team["dory"]["id"]]))["dory"]
         self.assertEqual(core.model_of(new), core.model_of(self.agents(pids[0])["dory"]))    # the same record
 
+    def test_follow_setting_tracks_each_project(self):
+        one = self.do("add_agent", project=0, name="claude", family="claude", wake="follow")["id"]
+        two = self.do("add_agent", project=0, name="gemini", family="gemini", wake="self")["id"]
+        pid = self.project(auto=True, members=[one, two])
+        other = self.project(name="Q", auto=False, members=[one, two])
+        self.assertEqual((self.agents(pid)["claude"]["wake"], self.agents(pid)["gemini"]["wake"]), ("watcher", "self"))
+        self.assertEqual((self.agents(other)["claude"]["wake"], self.agents(other)["gemini"]["wake"]), ("self", "self"))
+        self.do("update_project", project=pid, auto=False)
+        self.assertEqual((self.agents(pid)["claude"]["wake"], self.agents(pid)["gemini"]["wake"]), ("self", "self"))
+        self.do("update_project", project=pid, auto=True)
+        self.assertEqual((self.agents(pid)["claude"]["wake"], self.agents(pid)["gemini"]["wake"]), ("watcher", "self"))
+
     def test_every_file_counts_in_a_big_project(self):
         for i in range(210):
             os.makedirs(os.path.join(self.tmp.name, "big", str(i), "node_modules"))
