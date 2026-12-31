@@ -1306,32 +1306,61 @@ $("feed").dataset.key = "";
 setInterval(() => { if (S && !document.hidden) draw(); }, 30000);
 
 /* Parse [thinking]...[/thinking] and [message]...[/message] blocks into collapsible sections. */
+function renderLogItem(key, kind, tag, body) {
+  const clean = body.trim();
+  const first = (clean.split(/\r?\n/)[0] || "").replace(/\s+/g, " ");
+  const isOpen = logOpen.has(key) ? " open" : "";
+  return `<details class="log-fold log-item log-${kind}" data-log-key="${key}"${isOpen}><summary><span class="log-tag">${esc(tag)}</span><span class="log-preview">${esc(first)}</span></summary><div class="log-body">${esc(clean)}</div></details>`;
+}
+function renderLogPlain(plain, seq) {
+  const out = [], rest = [];
+  const flush = () => { if (rest.length) { out.push(`<div class="log-plain">${esc(rest.join("\n"))}</div>`); rest.length = 0; } };
+  for (const raw of plain.split(/\r?\n/)) {
+    const line = raw.replace(/\r$/, "");
+    if (!line.trim()) { flush(); continue; }
+    const tool = /^  \[([a-zA-Z0-9_.-]+)\](?:\s+(.*))?$/.exec(line);
+    if (tool) {
+      flush();
+      const detail = tool[2] || "";
+      out.push(detail ? renderLogItem(`i-${seq.i++}`, "tool", tool[1], detail) : `<div class="log-item log-tool log-one"><span class="log-tag">${esc(tool[1])}</span></div>`);
+    } else if (/^Error:/.test(line)) {
+      flush();
+      out.push(renderLogItem(`i-${seq.i++}`, "error", "Error", line.replace(/^Error:\s*/, "")));
+    } else if (/^(\[\d\d:\d\d\] |Watching for work\.|Stopped from Swampnet\.|Started \d+ times|That did not work\.|Swampnet is not running\.|It is set aside now\.)/.test(line)) {
+      flush();
+      out.push(renderLogItem(`i-${seq.i++}`, "swamp", "Swampnet", line));
+    } else {
+      rest.push(line);
+    }
+  }
+  flush();
+  return out.join("");
+}
 function renderLog(text) {
   if (!text) return '<div class="log-line muted">Nothing yet.</div>';
-  const parts = [];
+  const parts = [], seq = { i: 0, b: 0 };
   const re = /\[(thinking|message)\]\r?\n([\s\S]*?)\r?\n\[\/\1\]/g;
-  let at = 0, idx = 0, m;
+  let at = 0, m;
   while ((m = re.exec(text))) {
     if (m.index > at) {
       const plain = text.slice(at, m.index).replace(/^\r?\n+|\r?\n+$/g, "");
-      if (plain) parts.push(`<div class="log-plain">${esc(plain)}</div>`);
+      if (plain) parts.push(renderLogPlain(plain, seq));
     }
     const kind = m[1], body = m[2].trim(), first = body.split(/\r?\n/)[0] || "";
     const preview = first.length > 90 ? first.slice(0, 90) + "..." : first;
-    const isOpen = logOpen.has(idx) ? " open" : "";
-    parts.push(`<details class="log-fold log-${kind}" data-log-idx="${idx}"${isOpen}><summary><strong>${kind === "thinking" ? "Thinking" : "Message"}</strong><span class="log-preview">${esc(preview)}</span></summary><div class="log-body">${esc(body)}</div></details>`);
-    idx++;
+    const key = `b-${seq.b++}`, isOpen = logOpen.has(key) ? " open" : "";
+    parts.push(`<details class="log-fold log-${kind}" data-log-key="${key}"${isOpen}><summary><strong>${kind === "thinking" ? "Thinking" : "Message"}</strong><span class="log-preview">${esc(preview)}</span></summary><div class="log-body">${esc(body)}</div></details>`);
     at = re.lastIndex;
   }
   const rest = text.slice(at).replace(/^\r?\n+|\r?\n+$/g, "");
-  if (rest) parts.push(`<div class="log-plain">${esc(rest)}</div>`);
+  if (rest) parts.push(renderLogPlain(rest, seq));
   return parts.join("") || '<div class="log-line muted">Nothing yet.</div>';
 }
 $("dialog-body").addEventListener("toggle", (e) => {
   const el = e.target;
   if (!el.matches?.(".log-fold")) return;
-  const idx = Number(el.dataset.logIdx);
-  if (el.open) logOpen.add(idx); else logOpen.delete(idx);
+  const key = el.dataset.logKey;
+  if (el.open) logOpen.add(key); else logOpen.delete(key);
 }, true);
 
 /* An open log follows along, unless its reader scrolled up. */
