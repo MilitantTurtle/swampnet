@@ -159,16 +159,17 @@ class Checks:
         if not r or r["status"] != "open":
             return
         current, waited = self._agent(r["reviewer_id"]), time.time() - r["at"] > grace
-        if current and not self._is_out(current) and (self._awake(current) or not waited):
-            return
         tasks = self._pass_tasks(r)
         owners = [t["owner_id"] for t in tasks]
+        if (current and owners.count(current["id"]) < len(owners)
+                and not self._is_out(current) and (self._awake(current) or not waited)):
+            return
         authors = [a for a in map(self._agent, owners) if a]
         families = [a["family"] for a in authors]
         need = max([self._review_need(t) for t in tasks], default=3)
         # Someone who wrote none of it is best; whoever wrote all of it can't check it.
-        able = [a for a in self._agents(p["id"], joined=True) if owners.count(a["id"]) < len(owners)]
-        able = [a for a in able if a["strength"] >= need and not self._is_out(a)] or able     # it covers a lot, so not a weak model
+        able = [a for a in self._agents(p["id"], joined=True) if owners.count(a["id"]) < len(owners) and not self._is_out(a)]
+        able = [a for a in able if a["strength"] >= need] or able     # it covers a lot, so not a weak model
         ranked = self._rank(able, need, max(set(families), key=families.count) if families else None, work=False)
         ranked.sort(key=lambda x: owners.count(x[1]["id"]))
         awake = [x for x in ranked if self._awake(x[1])]
@@ -188,7 +189,9 @@ class Checks:
                        for path, (a, b) in sorted(spans.items()) if a != b)
 
     def _pass_text(self, a, p, r):
-        tasks = self._pass_tasks(r)
+        every = self._pass_tasks(r)
+        tasks = [t for t in every if t["owner_id"] != a["id"]]
+        own = [str(t["num"]) for t in every if t["owner_id"] == a["id"]]
         rows = []
         for t in tasks:
             author = self._agent(t["owner_id"])
@@ -197,7 +200,9 @@ class Checks:
         diff = self._pass_diff(p, tasks) or "(no file changes)"
         if len(diff) > DIFF_LIMIT:
             diff = diff[:DIFF_LIMIT] + "\n... cut here. Open the files to see the rest."
-        return (f"REVIEW R{r['num']}: {len(tasks)} finished tasks, checked together\n{self._where(a, p)}\n\n" + "\n\n".join(rows) + f"\n\nALL THEIR CHANGES TOGETHER\n{diff}\n\n"
+        return (f"REVIEW R{r['num']}: {len(tasks)} finished tasks, checked together\n{self._where(a, p)}\n\n" + "\n\n".join(rows)
+                + (f"\n\nNOT IN THIS REVIEW: you did task {' and '.join(own)} yourself, so someone else checks that." if own else "")
+                + f"\n\nALL THEIR CHANGES TOGETHER\n{diff}\n\n"
                 "WHAT TO DO\nLook for real mistakes: wrong behaviour, missing parts, broken cases, tasks that don't fit together. "
                 "Ignore style. Do not edit the files yourself.\nFor each task that has mistakes, run this once with that task's number:\n"
                 + self._cmd(a, 'reject NUMBER "each mistake and where it is"')
@@ -235,14 +240,22 @@ class Checks:
                 + self._cmd(a, f'approve R{r["num"]} "what you checked"'))
 
     def _close_pass(self, p, r, who, family, notes, agent=None, record=True):
-        left = [t for t in self._pass_tasks(r) if not t["checked"]]
+        tasks = self._pass_tasks(r)
+        own = [t for t in tasks if agent and t["owner_id"] == agent["id"]]
+        if own and len(own) == len(tasks):
+            raise Oops(f"You did all of this work yourself, so someone else checks it. Run: {self._cmd(agent, 'next')}")
+        own = [t for t in own if not t["checked"]]
+        left = [t for t in tasks if not t["checked"] and t not in own]
+        for t in own:                              # nobody approves its own work, so this waits for the next review
+            self._set("tasks", t["id"], pass_id=None)
         for t in left:
             if record:
                 self._record(p, t, who, family, "approve", notes, agent)
             self._set("tasks", t["id"], checked=1)
         self._set("passes", r["id"], status="done", notes=notes, done_at=time.time())
-        done = f"approved {', '.join('task ' + str(t['num']) for t in left)}" if left else "found mistakes in every task"
+        done = f"approved {', '.join('task ' + str(t['num']) for t in left)}" if left else "found mistakes in every task" + (" it checked" if own else "")
         self._post(p["id"], who, f"{who} {'finished review' if record else 'skipped review'} {r['num']}" + (f" and {done}." if record else ".")
+                   + (f"\n{who} did task {' and '.join(str(t['num']) for t in own)} itself, so someone else checks that." if own else "")
                    + (f"\n{notes}" if notes else ""), kind="event")
         self._check_finished(p)
 
@@ -255,6 +268,8 @@ class Checks:
             g = self._agent(d.get("agent"))
             if not g or g["project_id"] != p["id"]:
                 raise Oops("Pick an agent from this project.")
+            if all(t["owner_id"] == g["id"] for t in self._pass_tasks(r)):
+                raise Oops("Pick a different agent from the one who did the work.")
             self._set("passes", r["id"], reviewer_id=g["id"], why="chosen by you", status="open", at=time.time())
         elif do in ("approve", "skip"):
             self._close_pass(p, r, self.human, "you", "", record=do == "approve")

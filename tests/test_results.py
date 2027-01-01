@@ -294,6 +294,100 @@ class Results(base.Project):
         self.do("qwen", 5, path="src/f2.py", text="v = 22  # yes\n")
         self.assertEqual(self.task(5)["status"], "review")
 
+    def sent_back(self):
+        """Claude's task, sent back by the agent that checks it. Returns that agent."""
+        self.build(job(1, difficulty="medium", owner="claude"))
+        self.do("claude", 1)
+        checker = self.names([self.task(1)["reviewer_id"]])[0]
+        self.run_as(checker, "next")
+        self.run_as(checker, "reject", "1", "broken")
+        return checker
+
+    def checked_by_another(self, checker):
+        """The checker took the task over and finishes it. Someone else has to check it now."""
+        self.assertEqual(self.names([self.task(1)["owner_id"]]), [checker])
+        self.do(checker, 1, text="v = 99\n")
+        t = self.task(1)
+        self.assertEqual(t["status"], "review")
+        self.assertNotIn(t["reviewer_id"], (None, t["owner_id"]))
+        self.assertIn("yourself", self.run_as(checker, "approve", "1", "fine", ok=False))
+        self.assertEqual(self.task(1)["status"], "review")
+        other = self.names([t["reviewer_id"]])[0]
+        self.run_as(other, "next")
+        self.run_as(other, "approve", "1", "read it")
+        self.assertEqual(self.task(1)["status"], "done")
+
+    def test_checker_who_is_given_the_task_does_not_check_it(self):
+        checker = self.sent_back()
+        self.hub.human_call("task", dict(id=self.task(1)["id"], do="owner", agent=self.id(checker)))
+        self.checked_by_another(checker)
+
+    def test_checker_who_is_passed_the_task_does_not_check_it(self):
+        checker = self.sent_back()
+        self.hub.human_call("task", dict(id=self.task(1)["id"], do="pass"))
+        self.checked_by_another(checker)
+
+    def test_checker_who_replaces_a_failed_agent_does_not_check_it(self):
+        checker = self.sent_back()
+        self.hub.human_call("set_aside", dict(id=self.id("claude")))
+        self.checked_by_another(checker)
+
+    def test_checker_who_takes_a_refused_task_does_not_check_it(self):
+        checker = self.sent_back()
+        self.run_as("claude", "next")
+        self.run_as("claude", "refuse", "1", "no thanks")
+        self.run_as(checker, "next")
+        self.run_as(checker, "take", "1", "it is fine")
+        self.checked_by_another(checker)
+
+    def test_own_work_waits_for_you_when_nobody_else_can_check_it(self):
+        checker = self.sent_back()
+        self.hub.human_call("task", dict(id=self.task(1)["id"], do="owner", agent=self.id(checker)))
+        for name in self.badges:
+            if name != checker:
+                self.hub.human_call("set_aside", dict(id=self.id(name)))
+        self.do(checker, 1, text="v = 99\n")
+        self.assertEqual((self.task(1)["status"], self.task(1)["reviewer_id"]), ("review", None))
+        self.hub.human_call("task", dict(id=self.task(1)["id"], do="approve"))
+        self.assertEqual(self.task(1)["status"], "done")
+
+    def test_nobody_approves_its_own_part_of_a_shared_review(self):
+        team = ("claude", "gemini", "qwen")
+        for name in team:
+            self.trust(name)
+        self.build(*(job(n, owner=name) for n, name in enumerate(team, 1)))
+        for n, name in enumerate(team, 1):
+            self.do(name, n)
+        r = self.state()["passes"][0]
+        first = self.names([r["reviewer_id"]])[0]
+        mine = team.index(first) + 1
+        text = self.run_as(first, "next")
+        self.assertIn(f"you did task {mine} yourself", text)
+        self.assertNotIn(f"TASK {mine}:", text)
+        self.assertNotIn(f"v = {mine}", text)
+        self.run_as(first, "approve", "R1", "read them")
+        r = self.state()["passes"][0]
+        self.assertEqual((r["num"], r["tasks"]), (2, [mine]))
+        for name in team:
+            if name != first:
+                self.hub.human_call("set_aside", dict(id=self.id(name)))
+        self.assertIsNone(self.state()["passes"][0]["reviewer_id"])       # nobody else is free, so it is yours
+        for name in team:
+            if name != first:
+                self.hub.human_call("bring_back", dict(id=self.id(name)))
+        r = self.state()["passes"][0]
+        second = self.names([r["reviewer_id"]])[0]
+        self.assertNotEqual(second, first)
+        with self.assertRaises(core.Oops):
+            self.hub.human_call("pass", dict(id=r["id"], do="reviewer", agent=self.id(first)))
+        self.run_as(second, "next")
+        self.run_as(second, "approve", "R2", "read it")
+        s = self.state()
+        self.assertEqual(s["project"]["phase"], "finished")
+        self.assertTrue(all(t["checked"] for t in s["tasks"]))
+        self.assertEqual(len(s["reviews"]), 3)
+        self.assertFalse([x for x in s["reviews"] if x["reviewer"] == x["author"]])
+
     def test_what_is_left_is_checked_at_the_end(self):
         self.trust("qwen")
         self.hub.human_call("update_project", dict(project=self.pid, review_every=0))

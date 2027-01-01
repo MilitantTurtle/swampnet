@@ -1522,10 +1522,11 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         for t in self._all("SELECT * FROM tasks WHERE project_id=? AND status='review'", p["id"]):
             current = by_id.get(t["reviewer_id"])
             waited = time.time() - (t["sent_at"] or 0) > REVIEWER_GRACE
-            if current and not self._is_out(current) and (self._awake(current) or not waited):
+            if (current and current["id"] != t["owner_id"]           # it may have taken the task over since it last checked it
+                    and not self._is_out(current) and (self._awake(current) or not waited)):
                 continue
             author = self._agent(t["owner_id"])
-            others = [a for a in agents if a["id"] != t["owner_id"]]
+            others = [a for a in agents if a["id"] != t["owner_id"] and not self._is_out(a)]
             ranked = self._rank(others, self._review_need(t), author["family"] if author else None, work=False)
             if not ranked:
                 if current:
@@ -1566,6 +1567,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         if not args:
             raise Oops("Add the task number.")
         t = self._task(p["id"], args[0])
+        if t["status"] == "review" and t["owner_id"] == a["id"]:
+            raise Oops(f"You did task {t['num']} yourself, so someone else checks it. Run: {self._cmd(a, 'next')}")
         if t["status"] != "review" or t["reviewer_id"] != a["id"]:
             raise Oops(f"Task {t['num']} is not waiting for your review. Run: {self._cmd(a, 'next')}")
         self._spend(a, REVIEW)
@@ -2155,7 +2158,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         t, notes = self._reviewing(a, p, args)
         self._record(p, t, a["name"], a["family"], "unsure", notes, a)
         stronger = [g for g in self._agents(p["id"], joined=True)
-                    if g["id"] not in (a["id"], t["owner_id"]) and g["strength"] > a["strength"]]
+                    if g["id"] not in (a["id"], t["owner_id"]) and g["strength"] > a["strength"] and not self._is_out(g)]
         author = self._agent(t["owner_id"])
         ranked = self._rank(stronger, a["strength"] + 1, author["family"] if author else None, work=False)
         if ranked:
