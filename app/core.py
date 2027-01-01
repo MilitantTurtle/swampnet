@@ -218,6 +218,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self.waiting, self.polling = {}, {}        # agents in any waiting call; those in the free poller
         self.left, self.answered_at = {}, {}       # when an agent last ended such a call; when a project last got an answer about its plan
         self.began, self.goal_at = time.time(), {}  # when Swampnet started; when each project got its goal
+        self.handed_at = {}                        # task_id -> when it last got another owner, or went back to its own
         self.hung_warned = {}                      # (agent_id, task_id) -> last_active already warned about
         self.stopped_at = {}                       # agent_id -> time next() returned STOP to a watcher
         self.no_vision = set()                     # agent ids that hit an image-input error at runtime
@@ -272,6 +273,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         return dict(r) if r else None
 
     def _set(self, table, id_, **cols):
+        if table == "tasks" and ("owner_id" in cols or cols.get("status") == "changes"):
+            self.handed_at[id_] = time.time()
         self.db.execute(f"UPDATE {table} SET {','.join(c + '=?' for c in cols)} WHERE id=?",
                         (*cols.values(), id_))
 
@@ -414,7 +417,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         """`work`: it is for doing a task, so how its earlier tasks went counts. `job`: about that task; see _job."""
         needs = (job or {}).get("needs")
         if needs:                          # with nobody free who can do it, someone else makes a simple version
-            agents = [a for a in agents if skills.able(a, needs) and not self._is_out(a)] or agents
+            agents = [a for a in agents if self._able(a, needs) and not self._is_out(a)] or agents
         records, speeds = self._records() if work else {}, self._speeds() if job else {}
         for a in agents:
             seen = records.get(model_of(a).lower())
@@ -871,6 +874,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 marks.append(a[col])
         if t and t["started_at"]:
             marks.append(t["started_at"])
+        if t and t["id"] in self.handed_at:        # it may have been quiet before, because this wasn't its work yet
+            marks.append(self.handed_at[t["id"]])
         msg = self._one("SELECT MAX(at) t FROM messages WHERE project_id=? AND sender=? AND kind IN ('output','chat','ask','event')", p["id"], a["name"])
         if msg and msg["t"]:
             marks.append(msg["t"])
@@ -2564,6 +2569,11 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 "It gives you back your task, your notes and your messages.\n"
                 "7. While working on a long task, check in every 4-5 steps using the note command shown in your task so you see urgent messages from the user right away.")
 
+    def _messages(self, pid):
+        """The newest ones for the page. Log lines and events are counted apart, so that they can't push out what people said."""
+        noise = "SELECT * FROM (SELECT * FROM messages WHERE project_id=? AND kind {} ('output','event') ORDER BY id DESC LIMIT 300)"
+        return self._all(f"{noise.format('NOT IN')} UNION ALL {noise.format('IN')} ORDER BY id", pid, pid)
+
     def state(self, pid=None, since=0, wait=0):
         """Everything the GUI shows. Blocks until something changed after `since`."""
         end = time.time() + wait
@@ -2623,7 +2633,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             p["suggested_lead"] = {"id": sug["id"], "name": sug["name"], "why": self.ratings.summary_for(sug["model"] or sug["now_model"] or "") if self.ratings else ""} if sug else None
             p["guides"] = [dict(name=n, rules=found) for n, found, own in self._guides(p) if found and not (own and p["rules"])]
             out.update(project=p, agents=agents, tasks=tasks, planning=planning,
-                       messages=self._all("SELECT * FROM (SELECT * FROM messages WHERE project_id=? ORDER BY id DESC LIMIT 400) ORDER BY id", pid),
+                       messages=self._messages(pid),
                        questions=[dict(q, votes=list(json.loads(q["votes"]).values())) for q in
                                   self._all("SELECT * FROM questions WHERE project_id=? AND status<>'settled' ORDER BY num", pid)],
                        decisions=self._all("SELECT * FROM questions WHERE project_id=? AND status='settled' ORDER BY num DESC", pid),

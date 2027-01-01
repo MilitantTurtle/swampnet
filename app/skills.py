@@ -83,11 +83,14 @@ def about(path, data):
 class Skills:
     def _can_do(self, a):
         extra = self.vision_for(a) if hasattr(self, "vision_for") else None
-        return can_do(a, extra)
+        out = can_do(a, extra)
+        if a["id"] in getattr(self, "no_vision", ()):        # its model turned a picture down
+            out = [x for x in out if x.lower() != "read images"]
+        return out
 
     def _able(self, a, needs):
-        extra = self.vision_for(a) if hasattr(self, "vision_for") else None
-        return able(a, needs, extra)
+        has = {x.lower() for x in self._can_do(a)}
+        return all(n.lower() in has for n in needs)
 
     def _known(self, p):
         """{ability: [names]} for everyone in the project who isn't set aside."""

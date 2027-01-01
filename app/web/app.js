@@ -658,7 +658,7 @@ const SHARE = [["private", "Files with passwords and keys", "Such as .env and .p
 function leftOut() {
   const out = S.project.left_out, list = (xs) => xs.map((x) => `<code>${esc(x)}</code>`).join(", ");
   if (!out || !out.files.length && !out.folders.length) return "";
-  return `<details><summary>What isn't copied there</summary><p>To copy these too, open Settings and look under Other computers.</p>${out.files.length ? `<p>Files that may hold passwords or keys, links, and files that couldn't be read: ${list(out.files)}${out.more ? ` and ${out.more} more` : ""}</p>` : ""}
+  return `<details><summary>What isn't copied there</summary><p>To copy these too, open this project's settings and look under Other computers.</p>${out.files.length ? `<p>Files that may hold passwords or keys, links, and files that couldn't be read: ${list(out.files)}${out.more ? ` and ${out.more} more` : ""}</p>` : ""}
     ${out.folders.length ? `<p>Folders that tools make again by themselves: ${list(out.folders)}</p>` : ""}</details>`;
 }
 const setupBox = (k, l, note = "", have = false) => `<label class="check"><input type="checkbox" name="agent" value="${esc(k)}" ${draftAttr(`d-a-${esc(k)}`)}${have ? " checked disabled" : ""}> <span>${esc(l)} <span class="small muted">${have ? "on your team" : note}</span></span></label>`;
@@ -1155,7 +1155,7 @@ const DIALOGS = {
       ${fold("s-basics", "Name and lead", field("Name", `<input name="name" ${draftAttr("d-name")} value="${esc(p.name)}">`) +
         field("Lead", `<select name="lead_id" ${draftAttr("d-lead")}>${options([["", `Let Swampnet choose${p.suggested_lead ? ` (suggests ${p.suggested_lead.name}${p.suggested_lead.why ? `: ${p.suggested_lead.why}` : ""})` : ""}`], ...S.agents.map((a) => [a.id, a.name])], p.lead_by_you === 0 ? "" : p.lead_id)}</select>`, "The lead turns the suggestions into one plan. Suggestions use strength, usage limits, and cached benchmark scores.") + planning())}
       ${fold("s-start", "How the agents start", `<label class="check"><input type="checkbox" name="auto" ${draftAttr("d-auto")}${p.auto ? " checked" : ""}> Automatic mode: Swampnet starts the agents by itself when there's work, with nothing to paste</label>
-        <p class="small muted">The same switch is next to the message box.</p>
+        <p class="small muted">The same switch is above the agents.</p>
         <label class="check"><input type="checkbox" name="commands" ${draftAttr("d-commands")}${p.commands ? " checked" : ""}> Let agents run ordinary commands without asking</label>
         <p class="small muted">Uses Claude Code's and Antigravity's own auto mode: they run what they judge safe, such as tests, and still refuse risky steps. Off, or where that mode isn't available, they may only edit files. It counts when Swampnet or a watcher starts them. OpenCode has no such check: it runs any command unless your OpenCode settings forbid it.</p>
         <label class="check"><input type="checkbox" name="ask_usage" ${draftAttr("d-askusage")}${p.ask_usage ? " checked" : ""}> Ask each agent how much usage it has left when it joins</label><p class="small muted">Antigravity isn't asked, because it can't see its usage. Type its numbers in on the Usage page.</p>`)}

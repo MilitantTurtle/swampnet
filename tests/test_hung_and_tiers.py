@@ -46,6 +46,29 @@ class HungWatchdogTests(unittest.TestCase):
         self.assertIsNone(w["hung_since"])
         self.assertFalse(any("no log activity" in m["body"] for m in st["messages"]))
 
+    def test_a_task_that_changes_hands_starts_a_new_hour(self):
+        now = time.time()
+        for a in (self.worker, self.backup):
+            self.hub._set("agents", a["id"], ran_at=now - 10 * 3600, heard_at=now - 2 * 3600, last_seen=now)
+        self.hub.human_call("task", dict(id=self.tid, do="pass"))
+        st = self.hub.state(self.pid)
+        self.assertEqual(st["tasks"][0]["owner_id"], self.backup["id"])
+        self.assertIsNone(next(a for a in st["agents"] if a["name"] == "backup")["hung_since"])
+        self.assertFalse(any("no log activity" in m["body"] for m in st["messages"]))
+        self.hub.handed_at[self.tid] = now - 3700                  # an hour later it does count
+        self.assertIsNotNone(next(a for a in self.hub.state(self.pid)["agents"] if a["name"] == "backup")["hung_since"])
+
+    def test_log_lines_do_not_push_out_what_people_said(self):
+        with self.hub.lock:
+            self.hub._post(self.pid, "User", "Use the blue one")
+            for i in range(700):
+                self.hub._post(self.pid, "worker", f"line {i}", "User", kind="output")
+            self.hub._post(self.pid, "User", "And the big one")
+        got = self.hub.state(self.pid)["messages"]
+        self.assertEqual([m["body"] for m in got if m["kind"] == "chat"], ["Use the blue one", "And the big one"])
+        self.assertEqual(sum(m["kind"] == "output" for m in got), 300)
+        self.assertEqual([m["id"] for m in got], sorted(m["id"] for m in got))
+
     def test_heartbeat_cannot_hide_one_hour_silence_and_output_clears_it(self):
         now = time.time()
         self.hub._set("agents", self.worker["id"], ran_at=now - 10 * 3600, heard_at=now - 61 * 60, last_seen=now)

@@ -149,6 +149,21 @@ class Skills(base.Project):
         self.build(dict(title="T1", details="x", files=["src/a.py"], difficulty="easy", owner="claude"))
         self.hub.human_call("add_task", dict(dict(project=self.pid, title="Loose", details="do it", files=[], difficulty="", owner_id=None), **d))
 
+    def test_image_tasks_go_to_a_model_that_is_known_to_see(self):
+        class Ratings:
+            has_vision = staticmethod(lambda name: "seer" in name)
+            rank_score = staticmethod(lambda name: 0)
+            summary_for = staticmethod(lambda name: "")
+        self.hub.ratings = Ratings()
+        for name, model in (("claude", "openrouter/x/blind"), ("gemini", "openrouter/x/seer")):
+            self.hub._set("agents", self.agent(name)["id"], model=model, strength=3, skills="", cost="free" if name == "claude" else "high")
+        rank = lambda: [x[1]["name"] for x in self.hub._rank([self.hub._agent(self.agent(n)["id"]) for n in ("claude", "gemini")], 3,  # noqa: E731
+                                                             job={"prefer": "balanced", "awaited": 0, "needs": ["read images"]})]
+        self.assertEqual(rank(), ["gemini"])
+        self.hub.no_vision.add(self.agent("gemini")["id"])          # it turned a picture down, whatever the list says
+        self.assertEqual(self.hub._can_do(self.hub._agent(self.agent("gemini")["id"])), [])
+        self.assertEqual(sorted(rank()), ["claude", "gemini"])      # nobody can, so someone makes a simple version
+
     def test_a_task_without_files_or_difficulty(self):
         self.add(owner_id=self.agent("gemini")["id"])
         text = self.run_as("gemini", "next")
