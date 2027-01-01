@@ -9,7 +9,8 @@ import struct
 
 from .files import Oops
 
-USUAL = {"claude": "search the web, read images", "gemini": "make images, search the web, read images"}      # Claude Code and Antigravity
+USUAL = {"claude": "search the web, read images", "gemini": "make images, search the web, read images",
+         "gpt": "search the web, read images"}      # Claude Code, Antigravity and Codex
 PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 

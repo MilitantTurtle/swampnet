@@ -128,7 +128,7 @@ FAMILIES = {   # defaults offered when an agent is added; everything can be chan
 ALIASES = {"antigravity": "gemini", "google": "gemini", "opus": "claude", "sonnet": "claude",
            "haiku": "claude", "codex": "gpt", "openai": "gpt", "quen": "qwen",
            "gemma": "gemini", "z-ai": "glm"}
-WATCHER_APPS = {"claude": "claude", "gemini": "antigravity"}    # what a watcher starts; OpenCode for the rest
+WATCHER_APPS = {"claude": "claude", "gemini": "antigravity", "gpt": "codex"}    # what a watcher starts; OpenCode for the rest
 OPENROUTER = "openrouter/"  # how the model of an agent from there starts; see openrouter.py
 LAUNCHPAD = "launchpad/current"  # what OpenCode calls the model that Local Model Launchpad has loaded
 LOCAL = "local/"          # the same for one from a server such as Ollama; see localmodels.py
@@ -181,7 +181,7 @@ def is_local(agent):
 
 
 def watcher_app(agent):
-    if from_openrouter(agent) or agent["runs_on"]:
+    if "/" in (agent["model"] or "") or agent["runs_on"]:      # one that OpenCode knows by its provider
         return "opencode"
     return WATCHER_APPS.get(agent["family"], "opencode")
 
@@ -856,7 +856,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                     look = not p["paused"] and self._look_again(a)
                     left = deadline - time.time()
                     if what or look or left <= 0:
-                        return dict(self._ok(what), look=look, model=a["model"] if self._watch_app(a) in ("antigravity", "claude") else "", effort=a["effort"],
+                        return dict(self._ok(what), look=look, model=a["model"] if self._watch_app(a) in ("antigravity", "claude", "codex") else "", effort=a["effort"],
                                     usage=self._reads_usage(a), any=bool(p["commands"] and self.options().get("any_command")), folder=p["folder"], title=self._run_title(a, p), resume=self._unfinished_talk(a, p, what) if what else "")
                     self.changed.wait(min(left, 2))
                     if gone and gone():      # its window was closed, or it was stopped
@@ -1212,7 +1212,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             return json.dumps({"model": a["model"], "context": a["context"]})      # one that OpenCode knows, such as Z.AI's plan
         if args[1:] and is_local(a) and self.loaded and self._model_ready(a):
             return json.dumps({"model": LAUNCHPAD, "context": self.loaded["context"], "port": self.loaded["port"]})
-        if args[1:] and args[0] in ("claude", "agy"):
+        if args[1:] and args[0] in ("claude", "agy", "codex"):
             return "auto" if p["commands"] else ""
         if not args[1:] and not self._model_ready(a):
             return f"{a['name']}'s model isn't loaded, so this waits until you start it: press Start on its card in Swampnet."

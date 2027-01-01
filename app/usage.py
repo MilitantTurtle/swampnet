@@ -97,7 +97,7 @@ class Usage:
         """The question an agent gets before its first job, or None. Never where the number is read or can't exist."""
         if not p["ask_usage"] or a["asked"] or a["cost"] == "free" or "/" in (a["model"] or ""):
             return None
-        if a["family"] == "claude" and a["wake"] == "watcher" or a["family"] in BLIND:
+        if a["wake"] == "watcher" and self._watch_app(a) in ("claude", "codex") or a["family"] in BLIND:
             return None
         self._set("agents", a["id"], asked=1)
         acc = self._account(a)

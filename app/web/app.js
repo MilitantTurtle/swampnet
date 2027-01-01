@@ -47,7 +47,7 @@ let settingsTab = "team", addStep = "pick", addApp = "claude", ocModelsCache = {
 let winMaxed = false;            // tracked for Swampnet's own frameless window
 let side = localStorage.side ? localStorage.side === "1" : innerWidth > 1080;      // is the left column open
 let mateBack = "team";           // where the page of someone on the team goes back to
-let appModels = {};              // what Claude Code and Antigravity offer to tick; see appmodels.py
+let appModels = {};              // what Claude Code, Antigravity and Codex offer to tick; see appmodels.py
 let offers = null;               // the models OpenRouter offers
 let ratings = null;              // public ratings & provider pricing (no key needed)
 let deleting = null;            // the project that may be deleted, as the server described it
@@ -207,7 +207,7 @@ function draw() {
   if (!p) {
     $("view-empty").className = "page";
     put($("view-empty"), `<div class="empty"><img src="icon.svg" width="72" height="72" alt=""><h1>Put your agents on one team</h1>
-      <p class="muted">Set up Claude, Antigravity, your own local models and others once, then pick who works on each project. They talk here, agree who does what, then build it and check each other's work.</p>
+      <p class="muted">Set up Claude, Antigravity, Codex, your own local models and others once, then pick who works on each project. They talk here, agree who does what, then build it and check each other's work.</p>
       <button class="primary" data-act="new-project">New project</button></div>`);
   } else {
     part("agents", drawAgents); part("feed", drawFeed); part("work", drawWork);
@@ -687,6 +687,7 @@ const field = (label, control, hint = "") => `<label class="field"><span>${label
 
 const onTeam = {
   claude: () => S.team.some((m) => m.family === "claude"), antigravity: () => S.team.some((m) => m.family === "gemini"),
+  codex: () => S.team.some((m) => m.family === "gpt" && !m.runs_on && !(m.model || "").includes("/")),
   card: (c) => S.team.some((m) => m.card === c.card || (m.runs_on === "launchpad" && !m.card && `${c.name} ${c.card} ${c.family}`.toLowerCase().includes(m.family))),
 };
 const THERE = "If a copy of this project is there already, type its folder and only what differs is sent. Files there that differ are moved to .swampnet in that folder, and files the project doesn't have are left alone.";
@@ -695,6 +696,7 @@ const thereField = (m) => field(`Folder on ${esc(m.connected ? m.machine : "the 
 const LESS_ASKING = {
   claude: "In Claude Code, press Shift+Tab until it says auto mode, or pick Auto in the mode menu.",
   gemini: "In Antigravity, choose the Auto preset under its permission settings. In its command line, press Shift+Tab until it says auto. On Windows that needs Windows 11 24H2 or newer.",
+  gpt: "In Codex, type /permissions and choose Approve for me.",
 };
 const SHARE = [["private", "Files with passwords and keys", "Such as .env and .pem. The agent there can read them, and so can the company behind its model. Between computers they are only encrypted by your private network, such as ZeroTier."],
   ["links", "Links and shortcut folders", "What they lead to is copied, also from outside the project folder. Changes made there don't come back."],
@@ -710,7 +712,7 @@ function leftOut() {
 const setupBox = (k, l, note = "", have = false) => `<label class="check"><input type="checkbox" name="agent" value="${esc(k)}" ${draftAttr(`d-a-${esc(k)}`)}${have ? " checked disabled" : ""}> <span>${esc(l)} <span class="small muted">${have ? "on your team" : note}</span></span></label>`;
 function setupChoices() {
   const pad = local?.launchpad.models || [], apps = local?.apps, missing = (app) => apps && !apps[app] ? "its command isn't installed here yet, and the desktop app doesn't include it" : "";
-  return [setupBox("claude", "Claude Code", missing("claude"), onTeam.claude()), setupBox("antigravity", "Antigravity", missing("agy"), onTeam.antigravity()),
+  return [setupBox("claude", "Claude Code", missing("claude"), onTeam.claude()), setupBox("antigravity", "Antigravity", missing("agy"), onTeam.antigravity()), setupBox("codex", "Codex", missing("codex"), onTeam.codex()),
     ...pad.map((m) => setupBox(`pad:${m.card}`, m.name, m.context && m.context < 65536 ? `on this computer, remembers only ${Math.round(m.context / 1024)}K` : "on this computer", onTeam.card(m))),
     ...(S.openrouter ? [setupBox("local", pad.length ? "Another local model" : "A model on this computer", local?.servers.length ? `from ${esc(local.servers.map((x) => x.name).join(" or "))}` : "from Ollama, LM Studio or similar"),
     setupBox("openrouter", "Models from OpenRouter", "free and cheap ones, such as DeepSeek"), setupBox("api", "Add an API (BYOK)", "free tiers & subscriptions via OpenCode")] : [])].join("");
@@ -776,7 +778,7 @@ const followsField = (a) => (drafts["d-family"] ?? a.family) !== "gemini" || (dr
 function agentFields(a, auto = true) {
   const f = a || { family: "claude", ...S.families.claude };
   return `<div class="two">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options([...Object.entries(NAMES).filter(([k]) => k !== "you"), ...(NAMES[f.family] ? [] : [[f.family, famName(f.family)]])], f.family)}</select>`)}
-      ${isOffer(f) && offers?.length ? field("Model", modelSelect(f)) : field("Model", `<input name="model" ${draftAttr("d-model")} value="${esc(f.model)}" placeholder="${f.family === "gemini" ? "Gemini Neon, Gemini Helium..." : "Opus, Sonnet, Haiku..."}">`)}</div>
+      ${isOffer(f) && offers?.length ? field("Model", modelSelect(f)) : field("Model", `<input name="model" ${draftAttr("d-model")} value="${esc(f.model)}" placeholder="${f.family === "gemini" ? "Gemini Neon, Gemini Helium..." : f.family === "gpt" ? "GPT-6.2-Sol, GPT-6-Luna..." : "Opus, Sonnet, Haiku..."}">`)}</div>
     ${isOffer(f) ? `${offers?.length ? `<p class="small muted">With another model, ${esc(f.name)} keeps its name.</p>` : ""}${effortField(f)}` : a ? effortField(f) : ""}
     <div class="three">${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, f.strength)}</select>`)}
       ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), f.cost)}</select>`)}
@@ -1115,10 +1117,10 @@ const isOffer = (a) => (a?.model || "").startsWith("openrouter/");
 const offerOf = (model) => (offers || []).find((m) => `openrouter/${m.id}` === model);
 const withOffer = (d) => offerOf(d.model) ? { ...d, context: offerOf(d.model).context } : d;
 const EFFORTS = { none: "Not at all", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Very high", max: "The most it can" };
-const inOwnApp = (a) => ["claude", "gemini"].includes(drafts["d-family"] ?? a.family) && !a.runs_on && !(drafts["d-model"] ?? a.model ?? "").includes("/");
+const inOwnApp = (a) => ["claude", "gemini", "gpt"].includes(drafts["d-family"] ?? a.family) && !a.runs_on && !(drafts["d-model"] ?? a.model ?? "").includes("/");
 /* ---- a model's score at one thinking level ---- */
 const THINKING = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const APP_MODEL = /claude|gemini|opus|sonnet|haiku|fable|neon|helium|hydrogen|carbon|argon/;
+const APP_MODEL = /claude|gemini|opus|sonnet|haiku|fable|neon|helium|hydrogen|carbon|argon|\b(astra|sol|terra|luna)\b/;
 /* The name under which a model is scored. "Opus" and "gemini-neon-latest" mean the newest one of that kind. */
 function scoredName(model) {
   const raw = String(model || "").toLowerCase().replace(/^(openrouter|local)\//, "").replace(/^~/, "").split(":")[0].replace(/\(.*/, "").trim();
@@ -1235,6 +1237,7 @@ const rulesField = (p, id = "d-rules") => `${p.guides.map((g) => `<details><summ
 const APP_PRESETS = {
   claude: { label: "Claude Code", base: "claude", family: "claude", strength: 5, cost: "high", account: "Claude", wake: "follow", modelHint: "Opus 5.5" },
   gemini: { label: "Antigravity", base: "antigravity", family: "gemini", strength: 4, cost: "medium", account: "Google", wake: "follow", modelHint: "Gemini Neon" },
+  gpt: { label: "Codex", base: "codex", family: "gpt", strength: 4, cost: "medium", account: "OpenAI", wake: "follow", modelHint: "GPT-6.2-Sol" },
   other: { label: "Other (paste only)", base: "agent", family: "other", strength: 3, cost: "medium", account: "", wake: "self", modelHint: "Model name" },
 };
 const nextFreeName = (base, taken = []) => {
@@ -1257,10 +1260,10 @@ const applyAppPreset = (k) => {
   for (const k of Object.keys(drafts)) if (k.startsWith("d-am")) delete drafts[k];
   if (addApp !== "other") loadAppModels(addApp);
 };
-/* The models of Claude Code or Antigravity. Each one that is ticked becomes an agent of its own. */
+/* The models of Claude Code, Antigravity or Codex. Each one that is ticked becomes an agent of its own. */
 async function loadAppModels(k) {
   if (!S.openrouter) { appModels[k] = { models: [], problem: "Open Swampnet on its own computer to see the models here. You can also type a name." }; return; }
-  const r = await send("app_models", { app: k === "gemini" ? "antigravity" : k });
+  const r = await send("app_models", { app: { gemini: "antigravity", gpt: "codex" }[k] || k });
   appModels[k] = r || { models: [], problem: "The models couldn't be read." };
   if (r?.signed_in && addApp === k && drafts["d-account"] === APP_PRESETS[k].account) drafts["d-account"] = r.signed_in;
   if (open?.kind === "add-agent") drawDialog();
@@ -1272,10 +1275,10 @@ const picked = (m) => {
   return { ...m, effort, strength: drafts[`d-ams-${m.key}`] ?? suggestedStrength(m.model, effort, true) ?? m.strength, cost: drafts[`d-amc-${m.key}`] ?? m.cost };
 };
 /* A model that was typed, because it isn't in the list. */
-const typedRow = (k) => (drafts["d-model"] || "").trim() ? { model: drafts["d-model"].trim(), key: "typed", typed: true, name: drafts["d-model"].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^(gemini|claude)-(?=.)|^-|-$/g, "") || APP_PRESETS[k].base, strength: APP_PRESETS[k].strength, cost: APP_PRESETS[k].cost, levels: ["low", "medium", "high", "xhigh", ...(k === "claude" ? ["max"] : [])], effort: "" } : null;
+const typedRow = (k) => (drafts["d-model"] || "").trim() ? { model: drafts["d-model"].trim(), key: "typed", typed: true, name: drafts["d-model"].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^(gemini|claude|gpt)-(?=.)|^-|-$/g, "") || APP_PRESETS[k].base, strength: APP_PRESETS[k].strength, cost: APP_PRESETS[k].cost, levels: ["low", "medium", "high", "xhigh", ...(k === "gemini" ? [] : ["max"])], effort: "" } : null;
 const tickedRows = (k) => [...appRows(k).filter((m) => drafts[`d-am-${m.key}`]), typedRow(k)].filter(Boolean).map(picked);
 const rowChoices = (k, m, now = picked(m)) => `<div class="three">${field("Strength", `<select ${draftAttr(`d-ams-${m.key}`)}>${options(STRENGTHS, now.strength)}</select>`)}${field("Cost to run", `<select ${draftAttr(`d-amc-${m.key}`)}>${options(Object.entries(COST_NAMES).filter(([c]) => c !== "free"), now.cost)}</select>`)}
-      ${m.levels.length ? field("How hard it thinks", `<select ${draftAttr(`d-ame-${m.key}`)}>${options([...(k === "claude" || m.typed ? [["", "As it does by itself"]] : []), ...m.levels.map((e) => [e, EFFORTS[e] || e])], now.effort)}</select>`) : ""}</div>
+      ${m.levels.length ? field("How hard it thinks", `<select ${draftAttr(`d-ame-${m.key}`)}>${options([...(k !== "gemini" || m.typed ? [["", "As it does by itself"]] : []), ...m.levels.map((e) => [e, EFFORTS[e] || e])], now.effort)}</select>`) : ""}</div>
       ${levelNote(m.model, now.effort, now.strength, `data-drop="d-ams-${m.key}"`, true)}`;
 function appModelRow(k, m) {
   const on = !!drafts[`d-am-${m.key}`], now = picked(m), fam = APP_PRESETS[k].family, known = appModels[k]?.accounts || [];
@@ -1298,7 +1301,7 @@ const DIALOGS = {
     <fieldset class="field" style="border:0;padding:0;margin:0"><span>Who</span><div class="stack" style="gap:6px">${S.agents.map((a) => `<label class="check"><input type="checkbox" name="who-${a.id}" ${box(a)}> ${esc(a.name)}${a.hold === "now" ? ' <span class="small muted">paused</span>' : a.job ? ` <span class="small muted">${esc(a.job)}</span>` : ""}</label>`).join("")}</div></fieldset>
     ${field("When", `<select name="when" ${draftAttr("d-when")}>${options([["now", "Now"], ["task", "After the work each is on"], ...doing("then")], when)}</select>`)}
     ${then ? "" : field("Until", `<select name="until" ${draftAttr("d-until")}>${options([["", "I press Resume"], ...doing("until")], till)}</select>`)}
-    <p class="small muted">They keep their tasks. Agents in Claude Code, OpenCode or a recent Antigravity go on in the same conversation. Others start again from their saved notes.</p>
+    <p class="small muted">They keep their tasks. Agents in Claude Code, Codex, OpenCode or a recent Antigravity go on in the same conversation. Others start again from their saved notes.</p>
     ${closeRow('<button class="primary" autofocus>Pause</button>')}</form>`;
   },
   "new-project": () => `<form data-form="new-project" class="stack"><h2>New project</h2>
@@ -1322,7 +1325,7 @@ const DIALOGS = {
       ${fold("s-start", "How the agents start", `<label class="check"><input type="checkbox" name="auto" ${draftAttr("d-auto")}${p.auto ? " checked" : ""}> Automatic mode: Swampnet starts the agents by itself when there's work, with nothing to paste</label>
         <p class="small muted">The same switch is above the agents.</p>
         <label class="check"><input type="checkbox" name="commands" ${draftAttr("d-commands")}${p.commands ? " checked" : ""}> Let agents run ordinary commands without asking</label>
-        <p class="small muted">Uses Claude Code's and Antigravity's own auto mode: they run what they judge safe, such as tests, and still refuse risky steps. Off, they may only edit files. It counts when Swampnet or a watcher starts them. OpenCode has no such check: it runs any command unless your OpenCode settings forbid it.</p>
+        <p class="small muted">Uses Claude Code's and Antigravity's own auto mode: they run what they judge safe, such as tests, and still refuse risky steps. Off, they may only edit files. It counts when Swampnet or a watcher starts them. Codex runs commands in a sandbox that can only change the project. With this on, a second model may also let single commands out of it, which uses more of your limit. OpenCode has no such check: it runs any command unless your OpenCode settings forbid it.</p>
         ${option("any_command", "Where they have no auto mode, let them run any command", "For every project, and changed at once. Without it they can only edit files there, and no builds or tests. Antigravity has no auto mode on Windows 10. <strong>Nothing checks these commands first and there is no sandbox</strong>, so a wrong one can change or delete files outside the project, which Swampnet can't undo. Keep a backup. What you forbid in the app's own settings stays forbidden.")}
         <label class="check"><input type="checkbox" name="ask_usage" ${draftAttr("d-askusage")}${p.ask_usage ? " checked" : ""}> Ask each agent how much usage it has left when it joins</label><p class="small muted">Antigravity isn't asked, because it can't see its usage. See the Usage page for that.</p>`)}
       ${fold("s-fails", "When an agent fails or goes quiet", `<label class="check"><input type="checkbox" name="retry" ${draftAttr("d-retry")}${p.retry ? " checked" : ""}> Try a failed agent again by itself</label>
@@ -1400,7 +1403,7 @@ const DIALOGS = {
       return `<div class="stack"><h2>Add a model or app</h2>
         <p class="muted">Choose where this agent runs.</p>
         <div class="wiz-grid">
-          <button type="button" class="wiz-card" data-act="add-app-step"><strong>An app on this computer</strong><span class="small muted">Claude Code, Antigravity, or paste into any app</span></button>
+          <button type="button" class="wiz-card" data-act="add-app-step"><strong>An app on this computer</strong><span class="small muted">Claude Code, Antigravity, Codex, or paste into any app</span></button>
           <button type="button" class="wiz-card" data-act="openrouter"><strong>OpenRouter</strong><span class="small muted">Free and cheap models with daily spend limits</span></button>
           <button type="button" class="wiz-card" data-act="api"><strong>An API / free tier (BYOK)</strong><span class="small muted">Z.AI, Google AI Studio, Groq, NVIDIA NIM &amp; more via OpenCode</span></button>
           <button type="button" class="wiz-card" data-act="local"><strong>A local model</strong><span class="small muted">Local Model Launchpad, Strata, Ollama, or LM Studio</span></button>
@@ -1435,7 +1438,7 @@ const DIALOGS = {
       <div class="two">${field("Name", `<input name="name" ${draftAttr("d-name")} value="${esc(nameVal)}" required autofocus>`)}
         ${field("Model (optional)", `<input name="model" ${draftAttr("d-model")} value="${esc(drafts["d-model"] || "")}" placeholder="${esc(p.modelHint)}">`)}</div>
       <div class="two">${starts}${acc}</div>
-      <p class="small muted">Paste the start message into any app with a terminal. Auto-start supports Claude Code, Antigravity, and OpenCode (plus custom CLIs via <code>watch --run</code>).</p>
+      <p class="small muted">Paste the start message into any app with a terminal. Auto-start supports Claude Code, Antigravity, Codex and OpenCode (plus custom CLIs via <code>watch --run</code>).</p>
       ${more(`<div class="three">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options(Object.entries(NAMES).filter(([k]) => k !== "you"), fam)}</select>`)}
           ${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, drafts["d-strength"] ?? p.strength)}</select>`)}
           ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), drafts["d-cost"] ?? p.cost)}</select>`)}</div>
@@ -1812,7 +1815,7 @@ const DIALOGS = {
     const step2Card = `<div class="prov-card">
       <div class="row" style="gap:8px;flex-wrap:nowrap"><span class="step-num">2</span><span>Run this in ${S.windows ? "Command Prompt" : "a terminal"} and paste your <strong>${esc(prov.label)}</strong> key</span></div>
       <div class="cmd-box"><code title="${esc(cmd)}">${esc(shortCmd)}</code><button type="button" data-act="copy-api">Copy</button></div>
-      <p class="small muted">Copies the full OpenCode command. OpenCode keeps the key — Swampnet never sees it (only needed for APIs or local models, not Claude Code or Antigravity).</p></div>`;
+      <p class="small muted">Copies the full OpenCode command. OpenCode keeps the key — Swampnet never sees it (only needed for APIs or local models, not Claude Code, Antigravity or Codex).</p></div>`;
     return `<div class="stack"><h2>Add an API</h2>${tabs}
       ${field("Provider", provSelect)}
       ${infoCard}
@@ -1948,7 +1951,7 @@ const ACTS = {
   "add-back": () => { addStep = S.openrouter ? "pick" : "app"; show("add-agent"); },
   "add-preset": (id) => { applyAppPreset(id); drawDialog(); },
   "add-look": () => { delete appModels[addApp]; drawDialog(); loadAppModels(addApp); },
-  ...Object.fromEntries(["claude", "gemini"].map((k) => [`models-${k}`, () => { addStep = "app"; show("add-agent"); applyAppPreset(k); drafts["d-wake"] = "watcher"; drawDialog(); }])),
+  ...Object.fromEntries(["claude", "gemini", "gpt"].map((k) => [`models-${k}`, () => { addStep = "app"; show("add-agent"); applyAppPreset(k); drafts["d-wake"] = "watcher"; drawDialog(); }])),
   "pick-one": async (id) => { const m = mate(+id); if (await send("pick", { project: current, members: [m.id], folders: { [id]: drafts[`d-there-${id}`] || "" } })) toast(`${m.name} is on this project.`); },
   "remove-mate": (id, b) => twice(b, "Press again to remove", async () => { if (await send("remove_agent", { id: +id })) show("team"); }),
   settings: () => { settingsTab = "team"; show("settings"); }, "add-agent": () => { next = ["team"]; addStep = S.openrouter ? "pick" : "app"; show("add-agent"); applyAppPreset("claude"); drawDialog(); }, "add-task": () => show("add-task"),
@@ -2219,7 +2222,7 @@ const FORMS = {
   setup: async (_, f) => {
     const picked = new FormData(f).getAll("agent");
     for (const k of picked) if (k.startsWith("pad:")) await send("local_add", { project: 0, card: k.slice(4) });
-    next = [...["claude", "antigravity"].filter((k) => picked.includes(k) && !onTeam[k]()).map((k) => `models-${k === "claude" ? k : "gemini"}`), ...["local", "openrouter", "api"].filter((k) => picked.includes(k)), "team", ...next];
+    next = [...["claude", "antigravity", "codex"].filter((k) => picked.includes(k) && !onTeam[k]()).map((k) => `models-${{ antigravity: "gemini", codex: "gpt" }[k] || k}`), ...["local", "openrouter", "api"].filter((k) => picked.includes(k)), "team", ...next];
     ACTS.next();
   },
   mate: async (d, f) => { if (d.preset && d.preset !== mate(+f.dataset.id).profile && !await send("local_preset", { id: +f.dataset.id, profile: d.preset })) return; if (await send("update_agent", { ...withOffer(d), id: +f.dataset.id })) { d.elsewhere && !mate(+f.dataset.id).connected ? (await heard(() => mate(+f.dataset.id).machine), show("mate", +f.dataset.id)) : ACTS[mateBack](); } },

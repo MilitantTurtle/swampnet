@@ -4,7 +4,7 @@
     python swamp.py <badge> say all "message"
     python swamp.py <badge> wait             sleep until there is work, then exit
     python swamp.py <badge> watch opencode   start the agent whenever there is work
-                                             (or: claude, antigravity, goose)
+                                             (or: claude, antigravity, codex, goose)
     python swamp.py connect URL KEY BADGE    set up an agent on another computer
     python swamp.py <badge> help
 
@@ -39,6 +39,8 @@ TRIES = 3            # starts in a row on the same work before the watcher gives
 RUNNING = []                 # the app a watcher has started
 OFFLINE = "Swampnet is not running. Tell the user to open Swampnet, then end your turn."
 
+IN_SANDBOX = ("--sandbox", "workspace-write", "-c", "approval_policy=never")      # Codex's, without asking anyone
+
 # Each is the app's own command line, signed in by its owner and otherwise left alone.
 # Only edits in the project and the Swampnet command are approved in advance.
 HARNESSES = {
@@ -47,14 +49,19 @@ HARNESSES = {
     "claude": ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits", "--allowedTools", "{tools}",
                "--output-format", "stream-json", "--verbose"],
     "antigravity": ["agy", "-p", "{prompt}", "--mode", "accept-edits", "--settings", "{settings}"],
+    # Codex can't be given one allowed command, so it runs them all in its own sandbox: only the project can be changed. That shuts off
+    # the network unless told otherwise, and the Swampnet command needs it.
+    "codex": ["codex", "exec", "--json", "--skip-git-repo-check", "-c", "sandbox_workspace_write.network_access=true",
+              *IN_SANDBOX, "{prompt}"],
 }
 
-# How each app is told to go on with an earlier conversation. All three keep what was said when they are ended in the middle.
-CARRY_ON = {"opencode": "--session", "claude": "--resume", "antigravity": "--conversation"}
+# How each app is told to go on with an earlier conversation. They all keep what was said when they are ended in the middle.
+CARRY_ON = {"opencode": "--session", "claude": "--resume", "antigravity": "--conversation", "codex": "resume"}
 
 # Where their installers put them, since they aren't always on the PATH of an app opened from a menu.
 INSTALLED = {"opencode": ["Programs/OpenCode/opencode-cli.exe", "~/.opencode/bin/opencode"], "goose": ["Programs/Goose/resources/bin/goose.exe"],
-             "agy": ["agy/bin/agy.exe", "~/.local/bin/agy"], "claude": ["~/.local/bin/claude.exe", "~/.local/bin/claude"]}
+             "agy": ["agy/bin/agy.exe", "~/.local/bin/agy"], "claude": ["~/.local/bin/claude.exe", "~/.local/bin/claude"],
+             "codex": ["Programs/OpenAI/Codex/bin/codex.exe", "~/.local/bin/codex"]}
 
 
 NO_AUTO = threading.Event()      # the app has said that its auto mode doesn't work here
@@ -531,6 +538,8 @@ def has_auto(exe, name):
     """Can this app judge by itself which commands are safe? If it turns out later that it can't, NO_AUTO is set."""
     if name == "agy":                        # it does that in a sandbox, which older Windows doesn't have
         return os.name != "nt" or sys.getwindowsversion().build >= 26100
+    if name == "codex":
+        return "--approve-for-me" in quick(exe, "exec", "--help")[1]
     try:
         about = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -551,6 +560,9 @@ def in_auto(argv, name, badge):
     """The same command, but in the app's own auto mode: it runs ordinary commands and still refuses risky ones."""
     if name == "agy":
         return ["auto" if a == "accept-edits" else a for a in argv]
+    if name == "codex":                      # still in its sandbox, but a second model may let a command out of it
+        at = argv.index(IN_SANDBOX[0])
+        return argv[:at] + ["--approve-for-me"] + argv[at + len(IN_SANDBOX):]
     mine = f"Bash({command()} {badge}:*)"       # auto mode may drop rules with a wildcard, so the main command also goes in as it is
     return ["auto" if a == "acceptEdits" else f"{mine},Bash({command()} {badge} next)" if a == mine else a for a in argv]
 
@@ -771,6 +783,106 @@ def claude_options(known, given, model, effort, env):
         else:
             print("This Claude Code can't be told how hard to think. Update it to use that.", flush=True)
     return more, env
+
+
+def ask_codex(exe, *methods, wait=30):
+    """{method: its answer} from Codex's own app server, which only looks these things up. What it refuses or doesn't know is left out."""
+    asks = [{"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "swampnet", "title": "Swampnet", "version": "1"}}}, {"method": "initialized"},
+            *({"id": n, "method": m, "params": {}} for n, m in enumerate(methods, 1))]
+    out, left = {}, set(range(1, len(methods) + 1))
+    try:
+        proc = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                                start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        return out
+    late = threading.Timer(wait, end, [proc])
+    late.start()
+    try:
+        proc.stdin.write("".join(json.dumps(a) + "\n" for a in asks))
+        proc.stdin.flush()
+        for line in proc.stdout:
+            try:
+                said = json.loads(line)
+            except ValueError:
+                continue
+            n = said.get("id") if isinstance(said, dict) and "method" not in said else None
+            if n in left:
+                left.discard(n)
+                if isinstance(said.get("result"), dict):
+                    out[methods[n - 1]] = said["result"]
+            if not left:
+                break
+    except (OSError, ValueError):
+        pass
+    finally:
+        late.cancel()
+        try:
+            proc.stdin.close()               # it ends itself then
+        except OSError:
+            pass
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            end(proc)
+        proc.stdout.close()
+    return out
+
+
+def codex_limits(answer):
+    """{"five_hour": [percent left, reset time or None], ...} from what Codex says about the limits of its plan."""
+    out = {}
+    limits = (answer.get("rateLimitsByLimitId") or {}).get("codex") or answer.get("rateLimits") or {}
+    for w in (limits.get("primary"), limits.get("secondary")):
+        if isinstance(w, dict) and isinstance(w.get("usedPercent"), (int, float)):
+            mins, at = w.get("windowDurationMins"), w.get("resetsAt")
+            out[{300: "five_hour", 10080: "seven_day"}.get(mins, f"{mins}_minutes")] = [
+                100 - min(100, max(0, w["usedPercent"])), at if isinstance(at, (int, float)) else None]
+    return out
+
+
+def codex_usage(badge, exe):
+    """Tell Swampnet what is left of the plan that Codex is signed in with. This uses no model."""
+    limits = codex_limits(ask_codex(exe, "account/rateLimits/read").get("account/rateLimits/read") or {})
+    if limits:
+        tell(badge, "usage", json.dumps(limits))
+
+
+def codex_models(answer):
+    """[(its own name, the name it shows, levels, about, is there a newer one to use instead)] from what Codex says about its models."""
+    return [(m["model"], m.get("displayName") or m["model"], [x["reasoningEffort"] for x in m.get("supportedReasoningEfforts") or ()],
+             m.get("description") or "", bool(m.get("upgrade"))) for m in answer.get("data") or () if m.get("model") and not m.get("hidden")]
+
+
+def codex_model(name, models):
+    """What Codex calls this model: "GPT-6.2 Sol" is gpt-6.2-sol, and "Sol" the first Sol on its list. One that isn't on the
+    list is passed on as it is, so that Codex says so itself and never takes another."""
+    slug = re.sub(r"\s+", "-", name.strip().lower())
+    words = set(re.findall(r"[a-z0-9.]+", slug))
+    return next((m[0] for m in models if m[0] == slug), None) or next((m[0] for m in models if words <= set(re.findall(r"[a-z0-9.]+", m[0]))), slug)
+
+
+def codex_settings(exe, windows=os.name == "nt"):
+    """Settings for the runs started here that not every Codex takes: one helper at a time, which older versions call something else.
+    Codex's stronger sandbox on Windows runs commands as another user, who can't open a Python that was installed for its owner only."""
+    more = ["-c", "windows.sandbox=unelevated"] if windows else []
+    for name in ("max_concurrent_threads_per_session", "max_threads"):
+        one = ["-c", f"agents.{name}=1"]
+        if "Error loading config" not in quick(exe, *one, "login", "status")[1]:
+            return more + one
+    return more
+
+
+def codex_options(known, given, model, effort, models):
+    """Extra options that start Codex with this agent's own model and thinking level. Its settings aren't changed."""
+    more = []
+    if model and not {"--model", "-m"} & set(given):
+        more += ["--model", codex_model(model, models)]
+        levels = next((m[2] for m in models if m[0] == more[1]), None)
+        if levels and effort in LEVELS and effort not in levels:       # the next lower one that it has
+            effort = next((x for x in LEVELS[LEVELS.index(effort)::-1] if x in levels), "")
+    if effort in LEVELS and "--effort" not in given:
+        more += ["--effort", effort] if re.search(r"--effort\b", known) else ["-c", f"model_reasoning_effort={effort}"]
+    return more
 
 
 def opencode_options(exe, given):
@@ -1070,6 +1182,103 @@ class AntigravityOutput:
             say(line)
 
 
+def codex_blocked(text):
+    """Was this error of Codex its model's safety check? `codex exec` passes on only the words, not OpenAI's code for it.
+    Then {category, explanation}, like `blocked` above."""
+    if not re.search(r"\bflagged (?:for|as)\b|for safety reasons|usage polic|content policy violation|reason: content_filter", text or "", re.I):
+        return None
+    m = re.search(r"cyber|biolog", text, re.I)
+    return {"category": {"cyber": "cyber", "biolog": "bio"}[m[0].lower()] if m else None, "explanation": "" if "content_filter" in text else text}
+
+
+class CodexOutput:
+    """Prints what `codex exec --json` reports. What isn't JSON comes from before a conversation has begun, such as that nobody is signed in."""
+
+    def __init__(self, badge):
+        self.badge, self.retries = badge, 0
+
+    @staticmethod
+    def words(event):
+        text = event.get("message") or (event.get("error") or {}).get("message") or ""
+        try:
+            inner = json.loads(text)
+            return inner.get("detail") or (inner.get("error") or {}).get("message") or text
+        except (ValueError, TypeError, AttributeError):
+            return text
+
+    def failed(self, text):
+        """(the error in plain words, its HTTP status or "")."""
+        text = self.words({"message": text})
+        m = re.search(r"unexpected status (\d{3})[^:]*: ?(.*?)(?:, url: \S+)?(?:, request id.*)?$", text, re.S)
+        status = int(m[1]) if m else 401 if re.search(r"not logged in|log ?in again|sign in again", text, re.I) else 404 if re.search(r"model .*(does not exist|not supported|not found)", text, re.I) else ""
+        if "not supported when using Codex with a ChatGPT account" in text:      # on its list all the same
+            return "This ChatGPT account can't use this model in Codex. An old Codex may list only old models, so update it, then pick another one. " + text, 404
+        said = why_failed({"message": (m and m[2]) or text, "status": status})[0] if status else text
+        return said, status
+
+    def show(self, line):
+        try:
+            event = json.loads(line)
+            kind, item = event["type"], event.get("item") or {}
+            MIDWAY.clear() if kind in ("turn.completed", "turn.failed") else MIDWAY.set()
+            GOING.set()                      # a conversation that is gone is refused before the first event
+            if kind == "thread.started":
+                talk(self.badge, event.get("thread_id"))
+            elif kind in ("turn.failed", "error") and codex_blocked(self.words(event)):
+                stop_blocked(codex_blocked(self.words(event)))      # also when it's about to try again by itself
+            elif kind == "turn.failed":
+                said, status = self.failed((event.get("error") or {}).get("message") or "Codex stopped with an error.")
+                print("Error:", said, flush=True)
+                if not ENDING.is_set() and tell(self.badge, "failed", said, status):
+                    FAILED.set()
+            elif kind == "error":
+                again = re.match(r"Reconnecting\.* \d+/\d+ \((.*)\)$", event.get("message") or "", re.S)
+                if again:                    # it is still trying; the last error comes with turn.failed
+                    self.retries += 1
+                    print("Trying again:", again[1], flush=True)
+                    if self.retries == 3:
+                        tell(self.badge, "trouble", again[1])
+            elif kind == "item.started" and item.get("type") == "command_execution":
+                print(f"  [shell] {tool_detail('shell', {'input': {'command': self.command(item.get('command'))}})}", flush=True)
+            elif kind == "item.completed":
+                self.retries = 0
+                self.item(item)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            if line.strip() and not line.startswith("Reading additional input"):
+                say(line)
+
+    @staticmethod
+    def command(text):
+        """The command itself, without the shell that Codex starts it in."""
+        m = re.match(r"""(?:\S*/(?:ba|z|da)?sh -l?c|.*?(?:powershell|pwsh)(?:\.exe)?["']? (?:-NoProfile )?-Command) (.*)$""", str(text or ""), re.S | re.I)
+        said = m[1] if m else str(text or "")
+        return said[1:-1] if len(said) > 1 and said[0] == said[-1] and said[0] in "'\"" else said
+
+    def item(self, item):
+        kind = item.get("type")
+        if kind == "agent_message":
+            text = item.get("text") or ""
+            block("message", text)
+            if text.strip():
+                SAID[0] = " ".join(text.split())[-240:]
+                tell(self.badge, "output", text[:4000])
+        elif kind == "reasoning":
+            block("thinking", item.get("text"))
+        elif kind == "command_execution" and item.get("status") == "declined":
+            print("  [shell] Codex didn't allow that one.", flush=True)
+        elif kind == "file_change":
+            for c in item.get("changes") or ():
+                print(f"  [{c.get('kind') or 'edit'}] {c.get('path')}", flush=True)
+        elif kind == "web_search":
+            print(f"  [web_search] {item.get('query') or ''}".rstrip(), flush=True)
+        elif kind == "mcp_tool_call":
+            print(f"  [{item.get('server')}.{item.get('tool')}]", flush=True)
+        elif kind == "collab_tool_call" and item.get("tool") == "spawn_agent":
+            tell(self.badge, "helper", item.get("id"), "", "", " ".join((item.get("prompt") or "").split())[:200])
+        elif kind == "error":
+            print(item.get("message") or "", flush=True)
+
+
 def end(proc):
     """End the app and everything it started."""
     if os.name == "nt":
@@ -1114,15 +1323,20 @@ def run(badge, argv, folder, env, finished=None):
         reads = functools.partial(show, badge=badge)
     elif "--format" in argv and "json" in argv:
         reads = OpenCodeOutput(badge, env).show
+    codex = "--json" in argv and "exec" in argv
+    if codex:
+        reads = CodexOutput(badge).show
     auto, says, plain = "auto" in argv, {}, "--settings" in argv
     reads = reads or (say if plain else None)      # an older Antigravity: plain text
     if auto and plain:
         says = dict(stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+    if codex:                                # that nobody is signed in is only said there
+        says = dict(stderr=subprocess.STDOUT)
     proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, env=env, start_new_session=os.name != "nt",
                             **dict(dict(stdout=subprocess.PIPE, encoding="utf-8", errors="replace") if reads else {}, **says))
     RUNNING.append(proc)
     try:
-        if says:
+        if auto and plain:
             threading.Thread(target=pass_on, args=(proc.stderr,), daemon=True).start()
         stopped = follow(badge, proc, reads, auto, finished)
         if BLOCKED:
@@ -1140,6 +1354,8 @@ def run(badge, argv, folder, env, finished=None):
             print("\nIts app was closed while it worked. It stays stopped until you press Try again in Swampnet.", flush=True)
             FAILED.set()
         elif plain and not stopped and proc.returncode and SAID[0] and tell(badge, "failed", SAID[0]):
+            FAILED.set()
+        elif codex and not stopped and proc.returncode and SAID[0] and not FAILED.is_set() and tell(badge, "failed", *CodexOutput(badge).failed(SAID[0])):
             FAILED.set()
         return stopped
     finally:
@@ -1238,11 +1454,14 @@ def watch(badge, args):
              "It prints any messages for you and the job you have now, which may be another one. Do that job yourself, then run the same command again "
              f"to get the next job, and keep going until it prints STOP. The command is: {command()} {badge} next")
     argv = [exe] + [a.replace("{prompt}", prompt).replace("{tools}", f"Bash({command()} {badge}:*)").replace("{settings}", settings) for a in template[1:]]
-    can_auto = args[0] in ("claude", "antigravity") and has_auto(exe, template[0])
+    if args[0] == "codex":                   # on another computer the command keeps notes about the copy in its own folder
+        argv[2:2] = codex_settings(exe) + (["--add-dir", HOME] if place else [])
+    can_auto = args[0] in ("claude", "antigravity", "codex") and has_auto(exe, template[0])
     if args[0] == "opencode":
         argv += opencode_options(exe, args)
     reports, lists = False, False            # whether it can say who is signed in, and which models it has
-    known = quick(exe, "--help")[1] if args[0] in ("claude", "antigravity") else ""
+    known = quick(exe, "--help")[1] if args[0] in ("claude", "antigravity") else quick(exe, "exec", "--help")[1] if args[0] == "codex" else ""
+    offered = None                           # the models that Codex names
     if args[0] == "claude":
         argv += claude_keeps_model(known, args)
     if args[0] == "antigravity":
@@ -1288,6 +1507,12 @@ def watch(badge, args):
             runs = None                      # the model that Antigravity is started with
             if args[0] == "claude":
                 more, its_env = claude_options(known, args, reply.get("model"), reply.get("effort"), env)
+            elif args[0] == "codex":
+                if offered is None and reply.get("model"):
+                    offered = codex_models(ask_codex(exe, "model/list").get("model/list") or {}) or None
+                more = codex_options(known, args, reply.get("model"), reply.get("effort"), offered or [])
+                if "--model" in more:
+                    tell(badge, "ran", more[more.index("--model") + 1], more[more.index("--effort") + 1] if "--effort" in more else "")
             elif lists and model_words(reply.get("model") or ""):
                 listed = listed_models(exe, READ.get("now") or "")
                 runs = antigravity_model(listed, reply["model"], reply.get("effort")) if listed else None
@@ -1312,7 +1537,10 @@ def watch(badge, args):
             SAID[0] = TALK[0] = ""
             if reply.get("resume") and args[0] in CARRY_ON:
                 titled = [again if x == prompt else x for x in titled]
-                more = [*more, CARRY_ON[args[0]], reply["resume"]]
+                if args[0] == "codex":       # a command of its own, in front of the prompt
+                    titled[titled.index(again):titled.index(again)] = [CARRY_ON["codex"], reply["resume"]]
+                else:
+                    more = [*more, CARRY_ON[args[0]], reply["resume"]]
                 RESUMED.set()
                 print("It goes on with the conversation it was in.", flush=True)
             try:
@@ -1327,7 +1555,7 @@ def watch(badge, args):
                 return 1
             if runs:
                 tell(badge, "ran", runs[1], runs[2])
-            finished = (lambda: signed_in(badge, exe, True)) if reports and reply.get("usage") else None
+            finished = (lambda: signed_in(badge, exe, True)) if reports and reply.get("usage") else (lambda: codex_usage(badge, exe)) if args[0] == "codex" else None
             if run(badge, titled + more, place.folder if place else reply["folder"], its_env, finished):
                 if not (auto and NO_AUTO.is_set()):
                     print("\nStopped from Swampnet. Waiting until it may work again.", flush=True)
@@ -1339,6 +1567,8 @@ def watch(badge, args):
                 tell(badge, "talk")
             if reports:
                 signed_in(badge, exe, reply.get("usage"))      # what this run used
+            elif args[0] == "codex":
+                codex_usage(badge, exe)
             if FAILED.is_set():
                 last = None                  # Swampnet knows, and says when to try again
         except OSError as e:

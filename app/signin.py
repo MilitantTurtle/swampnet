@@ -61,7 +61,10 @@ class SignIn:
         return not acc or acc["up_to"] is None or need <= acc["up_to"]
 
     def _reads_usage(self, a):
-        """Google's rules about this aren't clear, so it's off until the owner turns it on. See the README."""
+        """Should its watcher read the usage around its work? Google's rules about this aren't clear, so there it's off until the
+        owner turns it on; see the README. Codex documents it for other programs."""
+        if self._watch_app(a) == "codex":
+            return True
         return self._in_antigravity(a) and bool(self.options().get("antigravity_usage"))
 
     def _login(self, a):

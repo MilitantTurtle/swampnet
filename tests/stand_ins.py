@@ -2,7 +2,7 @@
 import os
 import sys
 
-APPS = ("claude", "agy", "opencode", "goose")
+APPS = ("claude", "agy", "codex", "opencode", "goose")
 
 
 def only(folder, home, **more):

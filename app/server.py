@@ -274,7 +274,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                     if data["action"] == "opencode_models":
                         return self._send(200, app.local.opencode_models(str(data.get("prefix") or "")))
                     if data["action"] == "app_models":
-                        return self._send(200, appmodels.claude() if data["app"] == "claude" else appmodels.antigravity(hub))
+                        return self._send(200, appmodels.claude() if data["app"] == "claude" else appmodels.codex() if data["app"] == "codex" else appmodels.antigravity(hub))
                     if data["action"] == "model_ratings":
                         aa_key = unlock(app.settings.get("aa_api_key") or "")
                         return self._send(200, dict(app.ratings.get(bool(data.get("refresh")), aa_key=aa_key), aa_on=bool(aa_key), app_strengths=[x[:2] for x in appmodels.SUGGEST]))

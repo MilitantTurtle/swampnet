@@ -92,7 +92,7 @@ class LocalModels:
         for m in pads["models"]:
             m["strength"] = 1 if m.get("tight") else strength_of(m["name"])
         return dict(launchpad=pads, servers=found, typed=self.addresses,
-                    apps={app: find(app) for app in ("claude", "agy", "opencode")})
+                    apps={app: find(app) for app in ("claude", "agy", "codex", "opencode")})
 
     def add_server(self, address):
         url = clean_address(address)

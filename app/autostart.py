@@ -14,16 +14,18 @@ import threading
 import time
 
 from .core import Oops, is_local, watcher_app
-from .swamp import HARNESSES, find, has_commands, log_name, quick
+from .swamp import HARNESSES, ask_codex, find, has_commands, log_name, quick
 
 EVERY = 2
-NAMES = {"claude": "Claude Code", "agy": "Antigravity's command line, agy,", "opencode": "OpenCode", "goose": "Goose"}
+NAMES = {"claude": "Claude Code", "agy": "Antigravity's command line, agy,", "codex": "Codex", "opencode": "OpenCode", "goose": "Goose"}
 # The makers' own install commands: (Windows PowerShell, Mac and Linux, where they say so).
 INSTALL = {
     "claude": ("irm https://claude.ai/install.ps1 | iex", "curl -fsSL https://claude.ai/install.sh | bash",
                "https://code.claude.com/docs/en/setup"),
     "agy": ("irm https://antigravity.google/cli/install.ps1 | iex", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
             "https://www.antigravity.google/docs/cli/install"),
+    "codex": ("irm https://chatgpt.com/codex/install.ps1 | iex", "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+              "https://developers.openai.com/codex/cli"),
 }
 
 # The apps' own commands: (the command for it, which part of it says who is signed in, what that says when nobody is, signing in).
@@ -31,6 +33,7 @@ INSTALL = {
 SIGN_IN = {
     "claude": ("auth", "status", r'"loggedIn":\s*false', ["auth", "login"]),
     "agy": ("login", "--status", r"\bnot signed in\b", ["login"]),
+    "codex": ("login", "status", r"(?m)^Not logged in", ["login"]),
 }
 OFTEN, RARELY = 15, 60               # seconds between looks whether the owner has signed in, and that much after ten minutes
 
@@ -44,7 +47,11 @@ def signed_out(program):
     if not has_commands(quick(exe, "--help", wait=20)[1], command) or not has_commands(quick(exe, command, "--help", wait=20)[1], status):
         return False
     code, said = quick(exe, command, status, wait=20)
-    return bool(code and re.search(says, said))
+    out = bool(code and re.search(says, said.strip()))
+    if out and program == "codex":           # with another provider in its settings, or a key in the environment, it needs no sign-in
+        about = ask_codex(exe, "account/read").get("account/read") or {}
+        return bool(about.get("requiresOpenaiAuth", True) and not about.get("account") and not os.environ.get("CODEX_API_KEY"))
+    return out
 
 
 def how_to_sign_in(program, windows=os.name == "nt"):
