@@ -44,6 +44,7 @@ class Desktop:
         self.choice, self.choose = choice, choose
         self.window = ownwindow.OwnWindow(home)
         self.tray = None
+        self.windows = True                # False when it was started without a window
         self.shown = 0                     # when the page in the own window last asked for news
         self.heard = 0                     # when a page in an Edge or Chrome window last did
         self.newest = 0                    # the Edge or Chrome window opened last, by when its page started
@@ -147,23 +148,27 @@ class Desktop:
         self.tray = kind.Tray(ICON, actions, self.quit, lambda: self.busy() and self.busy() + "\n\nQuit anyway?")
         return self.tray.start()
 
-    def restart(self, *_):
-        """Close the window and restart Swampnet in place after releasing the port."""
+    def _close_browser(self):
+        if self.windows:                   # without one of its own, the window it finds is another Swampnet's
+            ownwindow.close_browser()
+
+    def restart(self, *_, **how):
+        """Close the window and restart Swampnet in place after releasing the port. An update says how."""
         self.window.close()
-        ownwindow.close_browser()
+        self._close_browser()
         if self.on_restart:
-            self.on_restart()
+            self.on_restart(**how)
 
     def quit(self):
         """The window goes first: when Windows closes the log window, it ends the program right after this."""
         self.window.close()
-        ownwindow.close_browser()
+        self._close_browser()
         self.on_quit()
 
     def close(self):
         """Swampnet is stopping: its window and icon go too."""
         self.window.close()
-        ownwindow.close_browser()
+        self._close_browser()
         if self.tray:
             self.tray.stop()
 

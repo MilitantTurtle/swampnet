@@ -21,7 +21,7 @@ import urllib.request
 
 from . import appmodels
 from . import data as data_folder
-from . import files, places, projects, remote
+from . import files, places, projects, remote, swap
 from .autostart import AutoStart
 from .core import Hub, Oops, is_local, watcher_app
 from .custom_api import CustomAPIs
@@ -30,6 +30,7 @@ from .launchpad import Launchpad
 from .localmodels import LocalModels
 from .openrouter import OpenRouter, lock, unlock
 from .ratings import ModelRatings, fetch_aa_free
+from .updates import Updates
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
@@ -147,7 +148,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                 if not door:
                     app.desktop.seen(q.get("window"), int(q.get("started") or 0))
                 state = hub.state(int(q.get("project") or 0) or None, int(q.get("since") or 0), 20)
-                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), custom_apis=None if door else app.custom.list(), model=app.launchpad.summary(), auto=app.auto.status(), options=app.options(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
+                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), custom_apis=None if door else app.custom.list(), model=app.launchpad.summary(), auto=app.auto.status(), options=app.options(), update=None if door else app.updates.status(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
             if url.path == "/api/closing" and not door:
                 return self._send(200 if self._keyed() else 403, app.desktop.closing() if self._keyed() else {"error": "Refused."})
             name = "index.html" if url.path == "/" else url.path.lstrip("/")
@@ -219,7 +220,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(403, {"error": "Reload this page."})
                     if data["action"] in ("pick_folder", "remote_choices", "set_remote", "get_window", "open_window", "use_browser", "quit",
                                           "openrouter_key", "openrouter_daily", "openrouter_models", "openrouter_add",
-                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "app_models", "model_ratings", "aa_key", "open_url", "custom_save", "custom_remove", "custom_add", "watch_out", "set_option") and door:
+                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "app_models", "model_ratings", "aa_key", "open_url", "custom_save", "custom_remove", "custom_add", "watch_out", "set_option", "update_check", "update_start", "update_go", "update_cancel", "update_seen") and door:
                         raise Oops("Do this on the computer that runs Swampnet.")
                     if data["action"] in ("model_choices", "model_save", "model_start", "model_stop"):
                         return self._send(200, app.model(data["action"], data) or {})
@@ -233,6 +234,8 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         app.save(**{data["name"]: bool(data["on"])})
                         hub.touch()
                         return self._send(200, {})
+                    if data["action"].startswith("update_") and data["action"][7:] in ("check", "start", "go", "cancel", "seen"):
+                        return self._send(200, getattr(app.updates, data["action"][7:])() or {})
                     if data["action"] == "agent_log":
                         return self._send(200, {"log": app.auto.log(int(data["id"]))})
                     if data["action"] == "try_again":
@@ -362,7 +365,8 @@ class Server(http.server.ThreadingHTTPServer):
 # Choices of the owner that count in every project. All are off until the owner turns them on.
 # any_command: Claude Code and Antigravity may run any command where their auto mode isn't available
 # antigravity_usage: read Antigravity's usage before and after each task
-OPTIONS = ("any_command", "antigravity_usage")
+# look_for_updates: ask GitHub once a day whether there is a newer version
+OPTIONS = ("any_command", "antigravity_usage", "look_for_updates")
 
 
 class App:
@@ -380,7 +384,7 @@ class App:
         self.client = [sys.executable, os.path.join(self.commands, "swamp.py")]
         self.launchpad, self.openrouter, self.custom = Launchpad(self), OpenRouter(self), CustomAPIs(self)
         self.local, self.auto = LocalModels(self), AutoStart(self, self.commands)
-        self.ratings = ModelRatings(HOME)
+        self.ratings, self.updates = ModelRatings(HOME), Updates(self)
         if os.path.exists(self.path):
             with open(self.path, encoding="utf-8") as f:
                 self.settings = json.load(f)
@@ -585,7 +589,7 @@ def main():
     before = app.settings.get("called") or app.settings.get("name") or getpass.getuser().split(".")[0].split(" ")[0].title()
     if opts.name:
         app.save(name=opts.name)
-    files.OURS[:] = {os.path.realpath(x) for x in (HOME, app.commands, data_folder.OLD)}
+    files.OURS[:] = {os.path.realpath(x) for x in (HOME, app.commands, data_folder.OLD, data_folder.DEFAULT)}
     os.makedirs(app.commands, exist_ok=True)
     client = app.client[1]
     shutil.copyfile(os.path.join(HERE, "swamp.py"), client)
@@ -613,11 +617,15 @@ def main():
     threading.Thread(target=app.auto.keep_going, daemon=True).start()
     threading.Thread(target=app.openrouter.follow, daemon=True).start()
     threading.Thread(target=app.launchpad.keep_looking, daemon=True).start()
-    restarting = [False]
-    def request_restart():
-        restarting[0] = True
+    afterwards = []
+    def request_restart(how=lambda: swap.start_server(os.path.dirname(HERE), sys.argv[1:])):
+        afterwards[:] = [how]
         quit_later(server)
     app.desktop.hub, app.desktop.on_quit, app.desktop.on_restart = hub, lambda: quit_later(server), request_restart
+    app.desktop.windows = not opts.no_window
+    app.updates.restart = lambda: app.desktop.restart(how=app.updates.hand_over)
+    threading.Thread(target=app.updates.keep_looking, daemon=True).start()
+    threading.Thread(target=app.updates.after_start, daemon=True).start()
     print(f"Swampnet is running at {url}\nKeep it running while your agents work. Press Ctrl+C to stop.", flush=True)
     if not opts.no_window:
         threading.Thread(target=app.desktop.open, daemon=True).start()
@@ -630,17 +638,8 @@ def main():
         app.auto.close()
         app.desktop.close()
         server.server_close()
-        if restarting[0]:
-            cmd = [sys.executable, "-m", "app.server", *sys.argv[1:]]
-            kw = {"cwd": os.path.dirname(HERE), "close_fds": True}
-            if os.name == "nt":
-                if os.path.basename(sys.executable).lower() == "pythonw.exe":
-                    kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-                else:
-                    kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NEW_CONSOLE
-            else:
-                kw["start_new_session"] = True
-            subprocess.Popen(cmd, **kw)
+        for how in afterwards:
+            how()
 
 
 if __name__ == "__main__":

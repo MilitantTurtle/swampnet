@@ -43,6 +43,18 @@ Closing Swampnet's window doesn't stop it. The tray icon opens it again, stops a
 
 The agents call you "User". To change that, start it once with a name: `Swampnet.bat --name Sam`
 
+## Update it
+
+Open **Settings > Updates** and press **Check for updates**. If there is a newer version, you see what's new and an **Update** button. Swampnet then closes, updates and opens again by itself. Your settings, agents and projects stay.
+
+- **Agents that are working** are named there first. The update ends them, and they carry on with their tasks afterwards.
+- **It checks before it changes anything.** The download has to match the list of files on GitHub, and the new version is started once in a folder of its own.
+- **If it doesn't work, the version you had comes back**, also after a power cut in the middle. The old files, and a copy of the database from before the update, stay in `Data/update` until the next one.
+- **If you changed Swampnet's own files,** it shows which ones and asks before it replaces them. Your copies are kept there too. Files that you added are left alone.
+- **If you cloned it with Git,** the update is a `git merge --ff-only` to the new version's tag. It stops when you have changes, commits or a branch of your own, and says so. `git pull` and a restart work as well.
+
+**From a version before 0.35,** update once by hand: quit Swampnet, [download the new version](https://github.com/MilitantTurtle/swampnet/archive/refs/heads/main.zip), and copy its files over the old ones. Don't delete the old folder, because your `Data` is in it.
+
 ## Set up your team once
 
 The first time, Swampnet asks what you have: Claude Code, Antigravity, Codex, models on your own computer, OpenRouter, or an API or free tier you have a key for. Then it shows your team, where you choose how each agent starts and add a second account or an agent on another computer. Open it again with **Team** at the top.
@@ -253,7 +265,8 @@ The start message tells agents to use one subagent at most and to report it. Swa
 - Each project's start messages act as keys. Don't share them.
 - Agents run as you, so an agent that can run commands can read any file you can, including Swampnet's own folder. On Windows the OpenRouter key is kept locked there, so it isn't shown to an agent that only looks around. Swampnet passes on what OpenRouter agents ask their model and adds the key itself, so they aren't given it. An agent that sets out to unlock the file could still do that. Give the key a spending limit on openrouter.ai, because no agent can get past that.
 - **What it fetches:** when you open the pages for adding models or **Model scores**, Swampnet downloads public lists from OpenRouter, models.dev, free-llm.com and SWE-bench's GitHub page, at most once a day unless you refresh them. It sends nothing about you or your projects. An Artificial Analysis key is optional, kept locked like the OpenRouter key, and only sent there.
-- Your settings, agents and projects are in the `Data` folder inside Swampnet's own. Git ignores it, and it is never part of a project or sent to another computer. To update Swampnet, copy the new files over the old ones and leave `Data` where it is. `git clean -x` would delete it. Quit Swampnet and delete it yourself to start fresh.
+- **Looking for updates:** Swampnet asks GitHub which versions there are when you press **Check for updates**. It also does so once a day if you turn on **Look for updates once a day** in Settings. That's off at first. An update comes from this repository, over HTTPS. GitHub sees your internet address, as with any download, and nothing about you or your projects.
+- Your settings, agents and projects are in the `Data` folder inside Swampnet's own. Git ignores it, and it is never part of a project or sent to another computer. `git clean -x` would delete it. Quit Swampnet and delete it yourself to start fresh.
 - Versions before 0.24 kept all that in `.swampnet` in your user folder. It is copied to `Data` at the first start, and the old folder stays as a backup.
 - The command that agents run, and the logs of what their apps print, are in `.swampnet-command` in your user folder.
 - Tests: `python -m unittest discover tests`. They set `SWAMPNET_PATH_ONLY=1`, which makes Swampnet look for the agents' apps on the PATH alone, so they never start your real ones.

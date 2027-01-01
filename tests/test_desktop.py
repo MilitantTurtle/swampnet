@@ -223,6 +223,17 @@ class Rest(unittest.TestCase):
             d.seen("app", 1)
             self.assertTrue(d.app_open())
 
+    def test_without_a_window_it_leaves_those_of_another_swampnet_alone(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        with mock.patch.object(ownwindow, "close_browser") as closes:
+            for windows, times in ((False, 0), (True, 2)):
+                d = desktop.Desktop(home, "http://localhost:1/")
+                d.windows = windows
+                d.restart()
+                d.close()
+                self.assertEqual(closes.call_count, times)
+
     def test_title_bar_colors_are_the_pages(self):
         with open(os.path.join(ROOT, "app", "web", "style.css"), encoding="utf-8") as f:
             css = f.read()
@@ -234,7 +245,7 @@ class Rest(unittest.TestCase):
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, True)
         port = 4991
-        url = f"http://localhost:{port}/"
+        url = f"http://127.0.0.1:{port}/"    # on Windows `localhost` can take 2 seconds longer
         server = subprocess.Popen([sys.executable, "-m", "app.server", "--port", str(port), "--no-window"], cwd=ROOT,
                                   env=dict(os.environ, SWAMPNET_HOME=home), stdout=subprocess.DEVNULL)
         self.addCleanup(server.kill)

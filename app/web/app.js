@@ -267,6 +267,11 @@ function drawAlert() {
   if (document.body.dataset.offline) rows.push("<div>Swampnet has stopped. Start it again and this page will reconnect.</div>");
   if (!S.updated) delete sessionStorage.hideUpdated;
   if (S.updated && !sessionStorage.hideUpdated) rows.push(`<div>Swampnet was updated, but the old version is still running. ${RESTART(S)} <button class="plain" data-act="dismiss-updated">Dismiss</button></div>`);
+  const u = S.update, done = u?.result;
+  if (done) rows.push(`<div>${done.ok ? `Swampnet was updated to version ${esc(done.to)}.` : esc(done.text)} <button class="plain" data-act="update-seen">Dismiss</button></div>`);
+  if (u?.step === "ask") rows.push('<div>The update is waiting for your answer. <button data-act="updates">Open</button></div>');
+  else if (u?.step === "restarting") rows.push(`<div>${UPDATE_STEPS.restarting}</div>`);
+  else if (u?.new && localStorage.hideUpdate !== u.new.version) rows.push(`<div>Swampnet ${esc(u.new.version)} is out. <button data-act="updates">See what's new</button> <button class="plain" data-act="update-hide">Dismiss</button></div>`);
   if (p) {
     /* Reminders. Each can be dismissed, and comes back once it was over and happens again. */
     const live = [], remind = (key, html) => { live.push(key); if (!hidden().includes(key)) rows.push(`<div>${html} ${hideButton([key])}</div>`); };
@@ -689,6 +694,22 @@ function show(kind, id) {
   $("dialog").scrollTop = 0;
 }
 const close = () => $("dialog").close();
+/* What the Updates page and the dialog show. Nothing is downloaded before Update is pressed. */
+const UPDATE_STEPS = { checking: "Asking GitHub...", downloading: "Downloading and checking the new version...", testing: "Starting it once, away from your own data, to see if it works here...", restarting: "Swampnet closes now and opens again by itself. That takes about a minute." };
+function updateBox(u) {
+  const n = u.new, go = (act, label, main = true) => `<button type="button"${main ? ' class="primary"' : ""} data-act="${act}">${label}</button>`;
+  const problem = u.problem ? `<p class="late" role="alert">${esc(u.problem)}</p>` : "";
+  if (u.step && u.step !== "ask") return `<p role="status">${UPDATE_STEPS[u.step] || ""}</p>`;
+  if (!n) return `${problem}<p>You have version ${esc(u.version)}${u.checked && !u.problem ? `, the newest when Swampnet last asked, ${ago(u.checked)}` : ""}.</p><div class="row">${go("update-check", "Check for updates", false)}</div>`;
+  if (u.step === "ask") return `<p><strong>You or someone else changed ${u.yours.length > 1 ? `these ${u.yours.length} files` : "this file"} of Swampnet.</strong> The update replaces ${u.yours.length > 1 ? "them" : "it"}. Copies of yours stay in <code>Data/update/before-${esc(u.version)}/files</code>.</p>
+    <ul class="small update-files">${u.yours.map((f) => `<li><code>${esc(f)}</code></li>`).join("")}</ul><div class="row">${go("update-go", "Replace and update")}${go("update-cancel", "Don't update", false)}</div>`;
+  return `<p><strong>Version ${esc(n.version)} is out.</strong> You have ${esc(u.version)}.</p>
+    ${(n.notes || []).map((v) => `${n.notes.length > 1 ? `<h3>${esc(v.version)}</h3>` : ""}<ul>${v.lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`).join("") || '<p class="muted">It came without notes on what is new.</p>'}
+    ${problem}${u.busy.length ? `<p class="late">Still working: ${esc(names(u.busy))}. The update ends them, and they carry on with their tasks afterwards. To let them finish first, use Pause, After the work each is on.</p>` : ""}
+    <p class="small muted">Swampnet closes, updates and opens again. Your settings, agents and projects stay. If the new version doesn't start, the one you have comes back.</p>
+    <div class="row">${go("update-start", `Update to ${esc(n.version)}`)}${go("update-check", "Check again", false)}</div>`;
+}
+const LOOK = () => option("look_for_updates", "Look for updates once a day", "Swampnet asks GitHub for the newest version number and shows a line here when there is one. It sends nothing about you, and never updates by itself.");
 const closeRow = (main) => `<div class="row">${main}<button type="button" class="plain" data-act="close">Close</button></div>`;
 const field = (label, control, hint = "") => `<label class="field"><span>${label}</span>${control}${hint ? `<span class="small muted" style="font-weight:400">${hint}</span>` : ""}</label>`;
 
@@ -1356,14 +1377,15 @@ const DIALOGS = {
   },
 
   settings: () => {
-    const tabs = [["team", "Added models"], ["scores", "Model scores"], ["prefs", "Preferences"], ...(S.window ? [["window", "Window"]] : []), ...(S.remote ? [["devices", "Other devices"]] : [])];
+    const tabs = [["team", "Added models"], ["scores", "Model scores"], ["prefs", "Preferences"], ...(S.window ? [["window", "Window"]] : []), ...(S.remote ? [["devices", "Other devices"]] : []), ...(S.update ? [["updates", "Updates"]] : [])];
     const page = (k, html) => `<section${settingsTab === k ? "" : " hidden"}>${html}</section>`;
     return `<form data-form="settings" class="settings"><nav class="set-tabs" aria-label="Settings">${tabs.map(([k, l]) => `<button type="button" data-act="settings-tab" data-id="${k}" aria-pressed="${settingsTab === k}">${l}</button>`).join("")}</nav>
     <div class="set-pages">${page("team", `<h2>Added models</h2><p class="muted">For every project, grouped by where each model comes from. Changes here apply at once.</p>${teamList(true)}<div class="row"><button type="button" data-act="add-mate">Add a model or account</button><button type="button" class="plain" data-act="setup">Setup steps</button></div>`)}
     ${page("scores", aaKeyBox())}
     ${page("prefs", `<h2>Appearance</h2><div class="stack" style="gap:8px"><div class="small muted">Color theme (saved in this window, applies immediately).</div><div class="wiz-pills" role="group" aria-label="Color theme">${THEMES.map(([k, l, hex]) => `<button type="button" class="theme-pill" data-act="set-theme" data-id="${k}" aria-pressed="${(localStorage.theme || "swamp") === k}"><span class="theme-swatch" style="background:${hex}"></span>${l}</button>`).join("")}</div><div class="row" style="gap:10px;flex-wrap:wrap"><div class="wiz-pills" role="group" aria-label="Brightness">${[["system", "Follow system"], ["dark", "Dark"], ["light", "Light"]].map(([k, l]) => `<button type="button" data-act="set-mode" data-id="${k}" aria-pressed="${(localStorage.colorMode || "system") === k}">${l}</button>`).join("")}</div><div class="wiz-pills" role="group" aria-label="Accents">${[["calm", "Calm accents"], ["bright", "Bright accents"]].map(([k, l]) => `<button type="button" data-act="set-accents" data-id="${k}" aria-pressed="${(localStorage.accentMode || "calm") === k}">${l}</button>`).join("")}</div></div></div><h2>What you prefer</h2>${field("In every project", `<textarea name="preferences" ${draftAttr("d-prefs")} rows="10" placeholder="Simple over clever. Works offline. Ask me before adding a paid service.">${esc(S.preferences)}</textarea>`, "Agents read this before they suggest, plan or vote. Keep it short.")}`)}
     ${S.window ? page("window", `<h2>Window</h2>${windowRow(S.window)}`) : ""}
-    ${S.remote ? page("devices", `<h2>Other devices</h2><p>${S.remote.url ? `On, at <code>${esc(S.remote.url)}</code>` : S.remote.problem ? esc(S.remote.problem) : "Off"}</p><p class="muted">Open Swampnet on your phone, or let agents on another computer join.</p><div><button type="button" data-act="remote">${S.remote.url ? "Change..." : "Set it up..."}</button></div>`) : ""}</div>
+    ${S.remote ? page("devices", `<h2>Other devices</h2><p>${S.remote.url ? `On, at <code>${esc(S.remote.url)}</code>` : S.remote.problem ? esc(S.remote.problem) : "Off"}</p><p class="muted">Open Swampnet on your phone, or let agents on another computer join.</p><div><button type="button" data-act="remote">${S.remote.url ? "Change..." : "Set it up..."}</button></div>`) : ""}
+    ${S.update ? page("updates", `<h2>Updates</h2>${updateBox(S.update)}${LOOK()}`) : ""}</div>
     <div class="row set-foot">${["prefs"].includes(settingsTab) ? '<button class="primary">Save</button>' : ""}<button type="button" class="plain" data-act="close">Close</button></div></form>`; },
 
   remote: () => { const r = S.remote; return r && `<form data-form="remote" class="stack"><h2>Open from other devices</h2>
@@ -1389,6 +1411,7 @@ const DIALOGS = {
     <p>You do this once. After that you only tick who works on each project. What do you have?</p>
     <div class="stack" style="gap:6px">${setupChoices()}</div>
     <p class="small muted">Next you pick the models, and see how each agent starts. You can add a second account or another computer there too.</p>
+    ${S.update ? LOOK() : ""}
     <div class="row"><button class="primary">Next</button><button type="button" class="plain" data-act="close">Not now</button></div></form>`,
 
   team: () => `<div class="stack"><h2>Added models</h2><p class="muted">Pick from these for each project, grouped by source. Changes here apply to the projects they are on.</p>
@@ -2068,6 +2091,10 @@ const ACTS = {
     if (r) { toast(`${r.name} is on your team.`); drawDialog(); }
   },
   hide: (keys) => { localStorage.hidden = JSON.stringify([...hidden(), ...keys.split(" ")]); draw(); },
+  updates: () => { settingsTab = "updates"; show("settings"); },
+  "update-check": () => send("update_check"), "update-start": () => send("update_start"), "update-go": () => send("update_go"),
+  "update-cancel": () => send("update_cancel"), "update-seen": () => send("update_seen"),
+  "update-hide": () => { localStorage.hideUpdate = S.update.new.version; draw(); },
   "dismiss-updated": () => { sessionStorage.hideUpdated = "1"; draw(); },
   dismiss: (id) => { localStorage[`hide-${id}`] = S.auto.problems[id]; draw(); },
   undismiss: (id) => { delete localStorage[`hide-${id}`]; draw(); },
