@@ -54,6 +54,29 @@ class Estimates(base.Project):
         self.work(10)
         self.assertEqual(self.acc()["left_pct"], 70)
 
+    def test_numbers_that_are_read_teach_what_work_takes(self):
+        def read(left):
+            with self.hub.lock:
+                self.hub._record_usage(self.acc(), left, "plan")
+        read(70)
+        self.work(1)
+        read(68)                                                    # too little work to tell, so it is kept for the next time
+        self.assertEqual((self.acc()["left_pct"], self.acc()["rate"]), (68, None))
+        self.work(3)
+        read(58)
+        self.assertEqual((self.acc()["left_pct"], self.acc()["rate"], self.acc()["spent"]), (58, 3, 0))
+        read(100)                                                   # its week started again
+        self.assertEqual((self.acc()["rate"], self.acc()["spent"]), (3, 0))
+
+    def test_what_was_learned_keeps_big_work_away(self):
+        acc = lambda **d: dict(dict(left_pct=50, resets_at=None, policy="normal"), **d)  # noqa: E731
+        self.assertEqual(routing.wary(acc(rate=3), 4), "")
+        self.assertIn("may take about 65%", routing.wary(acc(rate=10), 5))
+        self.assertEqual(routing.wary(acc(rate=10), 2), "")
+        self.assertIn("5-hour", routing.wary(acc(short_left=30), 4))
+        self.assertEqual(routing.wary(acc(short_left=30, short_rate=2), 4), "")
+        self.assertIn("5-hour", routing.wary(acc(short_left=30, short_rate=8), 4))
+
     def test_a_reset_teaches_nothing(self):
         self.type(left_pct=80)
         self.work(5)

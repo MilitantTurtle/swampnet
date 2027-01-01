@@ -155,6 +155,8 @@ class Usage:
         for k in ("stop_at", "soft_at", "short_stop"):
             if k in d:
                 cols[k] = percent(d[k])
+        if "up_to" in d:                     # the hardest work it may be used for; see signin.py
+            cols["up_to"] = min(6, max(1, int(d["up_to"]))) if d["up_to"] else None
         if "short_left" in d:
             self._record_short(acc, percent(d["short_left"]), "you", acc["short_resets"])
         if "short_resets" in d:

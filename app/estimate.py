@@ -3,7 +3,8 @@
 The last number that somebody read or typed (`accounts.read_pct`) goes down a little with each piece of work (`accounts.spent`,
 in units of size, see speed.py). How much one unit takes (`accounts.rate`) is learned from two numbers and the work between
 them. Until then it is a guess, and a guess never stops an agent: it only makes others go first. The 5-hour limit has its own
-three. What the owner does in the app outside Swampnet can't be seen, so an old number also counts for less; see routing.trust.
+three. Where the app gives its own numbers, work only teaches what a unit takes, and routing.wary uses that. What the owner
+does in the app outside Swampnet can't be seen, so an old number also counts for less; see routing.trust.
 """
 import re
 import time
@@ -41,6 +42,8 @@ class Estimate:
         """The columns that go with a number from outside: a fresh start for the estimate, and what was learned."""
         old = self._one("SELECT * FROM accounts WHERE id=?", acc["id"])
         before = old[kind + "read"] if old[kind + "read"] is not None else old[kind + "left" if kind else "left_pct"]
+        if source in COUNTED and before is not None and left is not None and left <= before and old[kind + "spent"] < LEAST:
+            return {kind + "read": before, kind + "spent": old[kind + "spent"]}       # too little work to learn from yet, so it adds up
         rate = old[kind + "rate"] if source == "reset" else learn(before, left, old[kind + "spent"], old[kind + "rate"])
         return {kind + "read": left, kind + "spent": 0, kind + "rate": rate}
 
@@ -49,8 +52,13 @@ class Estimate:
         acc = self._account(a)
         if not acc or a["cost"] == "free":
             return
+        if self._reads_usage(a):
+            self.read_usage.add(a["id"])
         for kind, column, source, stop, usual in (("", "left_pct", acc["source"], acc["stop_at"], 5), ("short_", "short_left", acc["short_source"], acc["short_stop"], 10)):
-            if acc[column] is None or source in COUNTED:
+            if acc[column] is None:
+                continue
+            if source in COUNTED:
+                self._set("accounts", acc["id"], **{kind + "spent": round(acc[kind + "spent"] + units, 2)})
                 continue
             read = acc[column] if acc[kind + "read"] is None else acc[kind + "read"]
             spent, rate = acc[kind + "spent"] + units, acc[kind + "rate"]

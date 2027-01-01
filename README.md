@@ -45,7 +45,7 @@ If you paste, each app will ask whether it may run the Swampnet command. Allow i
 - **Priority** next to the tasks decides who gets them: **Balanced**, **Fast** or **Best value**, and you can change it at any time. Fast puts quick agents first and spreads the work. Best value puts cheap agents whose work turns out well first, such as for an overnight run. Whatever you choose, an agent has to be strong enough and within its usage limits. Slow agents get small tasks and ones that nothing waits for.
 - **Can also do** on an agent's Edit page lists special things such as making images. The planners see it, and a task that needs one goes to an agent that can. If it doesn't work at that moment, the agent makes a simple version and says so. Swampnet knows for many models whether they can read images. One that can't is told which teammate to ask.
 - **Who really did it.** Each task keeps its model, its effort level and its helpers. What an app reports counts as known. Otherwise the agent says it, and you can correct that. The scoreboard goes by the model that did the work.
-- **Usage that an app can't report**, such as Antigravity's, is estimated: your last number goes down with each task. Every number you type teaches Swampnet how much a task takes. If the app says it reached a limit, the agent waits until the reset.
+- **Usage that an app can't report**, such as Antigravity's when you paste into it yourself, is estimated: your last number goes down with each task. Every number you type teaches Swampnet how much a task takes. If the app says it reached a limit, the agent waits until the reset.
 - **When you add a task** you can leave out its files and difficulty. Its agent looks at the project first and says what it needs. Only those files are then kept from the others.
 - **Speed is measured, not typed in.** Swampnet times each agent's real tasks and allows for their size. Time when the project is stopped or the agent's app has failed doesn't count. The **Usage** page shows it, and agents are compared after 2 tasks each. For agents you paste into yourself, time spent waiting for you to allow something does count.
 - **A failing agent doesn't hold up the others.** The page and the conversation show the real reason after the first failure, with buttons to try again, go on without it, change its model or remove it from the project. Swampnet also tries again by itself after 1, 3, 15 and 60 minutes. After three failures in a row the agent is set aside: nobody waits for it, and its tasks go to others who are strong enough. Removing it from a project keeps it on your team, with its scores.
@@ -82,12 +82,13 @@ If you end an agent's app yourself, for example in Task Manager, Swampnet sets t
 - Or press **Switch ... to pasting** on that warning: Swampnet stops starting that one agent in this project and shows its start message to copy. **Dismiss** hides a warning until the problem changes. The agent's card still says that it isn't running.
 - Reminders at the top, such as start messages to paste, have **Dismiss** too. What waits for your decision doesn't. When every agent is set to pasting, the project shows **I paste**. Press **Automatic** to have Swampnet start them all again.
 - **What they may do without asking:** Claude Code and Antigravity run in their own auto mode ([Claude Code's](https://code.claude.com/docs/en/permission-modes), [Antigravity's](https://antigravity.google/docs/cli/modes)). They edit files and run commands that they judge safe, such as your tests, and refuse risky ones, since nobody is there to ask. It isn't a guarantee. To let them only edit files and run the Swampnet command, untick **Let agents run ordinary commands without asking** under **How the agents start** in the project's settings. The same happens by itself where auto mode isn't available. Antigravity's needs Windows 11 24H2 or newer.
+- **Where they have no auto mode, let them run any command** is in the same place, and off at first. It counts for every project. With it, Claude Code and Antigravity can build and test there too. **Nothing checks those commands first and there is no sandbox**, so a wrong one can change or delete files outside the project, which Swampnet can't undo. Keep a backup. It only counts for runs that Swampnet or a watcher starts, and not in a project where you unticked the choice above.
 - **OpenCode has no such check.** It [allows every command](https://opencode.ai/docs/permissions/) unless your own OpenCode settings forbid it, also for small local models.
 - **OpenCode 2 can also be pasted into.** It goes on by itself when Swampnet's wait command finishes.
 - **One agent can differ from the project.** Its **Edit** page sets it to follow the project, always start by itself, or always be pasted.
 - Your settings for these apps are not changed, and what they forbid stays forbidden.
 - **Agents you paste into** follow the app you have open. Its **Edit** page says how to make it ask less.
-- **Antigravity and Google's rules:** [Google's FAQ](https://antigravity.google/docs/faq) allows running the unmodified command line from another tool. [Replies on Google's forum](https://discuss.ai.google.dev/t/policy-clarification-using-agy-p-usage-output-format-json-for-a-personal-local-dashboard-google-ai-pro/203369) in November 2026 said that isn't supported on personal plans. We couldn't confirm that their author works for Google. The FAQ says breaking the rules can get Antigravity access suspended, so check it before you turn this on.
+- **Antigravity and Google's rules:** [Google's FAQ](https://antigravity.google/docs/faq) allows running the unmodified command line from another tool, which is how Swampnet starts it. The FAQ says breaking the rules can get Antigravity access suspended, so check it first. Reading usage is less clear, so that is a separate choice; see [Usage](#antigravitys-usage).
 
 ## Models on your own computer
 
@@ -154,20 +155,38 @@ Projects of many gigabytes work. The first copy takes as long as your network ne
 
 ## Usage numbers
 
-Type these in on the **Usage** page. For Claude Code started by a watcher, Swampnet reads them itself while it runs, and for OpenRouter always. The other apps don't report theirs, so keep those numbers up to date. For Antigravity, `agy usage` in a terminal shows them.
+Type these in on the **Usage** page. For Claude Code started by a watcher, Swampnet reads them itself while it runs, for Antigravity started by a watcher before and after each run, and for OpenRouter always. The other apps don't report theirs, so keep those numbers up to date. If you paste into Antigravity yourself, `agy usage` in a terminal shows them.
 
 Each number stays as the last known one, with where it came from and how old it is.
 
 - **Resets** can repeat: pick **Every Monday** (or any day), **Every day** or **Every month**, and a time. When it comes, the account goes back to 100%.
 - **It has reset** sets it to 100% now, for when a provider resets your usage early. The usual day stays the same.
-- **Weekly and 5-hour limits** are kept apart, each with its own percentage and reset time. Claude Code started by a watcher reports both. For other apps, type both in, and leave the 5-hour one empty if the plan has none. When the 5-hour limit resets, the weekly number stays as it was.
-- **Ask each agent how much usage it has left when it joins** is in the project's settings, and off at first. Agents often can't see this. They are told not to guess, and if one can't tell, the last known number stays. Antigravity is never asked, because it can't see its usage. The Usage page reminds you when its number is missing or more than a day old. Nobody is asked where Swampnet reads the number itself, for free models, or when the number is less than an hour old.
+- **Weekly and 5-hour limits** are kept apart, each with its own percentage and reset time. Claude Code started by a watcher reports both, and so does Antigravity if you [turn that on](#antigravitys-usage). For other apps, type both in, and leave the 5-hour one empty if the plan has none. When the 5-hour limit resets, the weekly number stays as it was.
+- **Ask each agent how much usage it has left when it joins** is in the project's settings, and off at first. Agents often can't see this. They are told not to guess, and if one can't tell, the last known number stays. Antigravity's agent is never asked, because it can't see its usage. The Usage page reminds you when its number is missing or more than a day old. Nobody is asked where Swampnet reads the number itself, for free models, or when the number is less than an hour old.
+
+### Antigravity's usage
+
+Tick **Read it before and after each task** on the **Usage** page, and Swampnet runs Google's own command `agy usage --json` at those moments, for agents that a watcher starts. It uses no model. When the next task starts within a minute, one check counts for both. It is never run on a timer. From these numbers Swampnet learns about how much a task takes, and gives a big one to someone else if too little is left. Without it, type the numbers in.
+
+It is off at first, because Google's rules about it aren't clear:
+
+- A [reply on Google's forum](https://discuss.ai.google.dev/t/policy-clarification-using-agy-p-usage-output-format-json-for-a-personal-local-dashboard-google-ai-pro/203369) in November 2026 said that reading usage from another app isn't supported on personal plans. We couldn't confirm that its author works for Google.
+- In December 2026 Google's developers [added the command](https://github.com/google-antigravity/antigravity-cli/issues/543) after people asked for one that scripts can read. They didn't say whether other apps may use it.
+
+### Antigravity with more than one account
+
+Antigravity has one sign-in at a time, and Swampnet never changes it. Give each agent its own account name, such as "Google" and "Google 2". For agents that a watcher starts, and versions of `agy` that have `login --status` and `usage`:
+
+- **Swampnet sees which account is signed in** before and after each run, and counts the work and usage for that one. It learns which address belongs to which account name the first time an agent runs. The **Usage** page shows it. If it learned the wrong one, press **Forget** there.
+- **Only agents with that account get work.** The others wait until you switch in Antigravity. Their waiting tasks go to other agents that are strong enough. While an agent waits, Swampnet looks every 10 minutes whether you have switched. **I switched, check now** does it at once.
+- **Claude and GPT models have their own line**, because Antigravity gives them limits of their own, and small ones. To use one, type its name as the agent's model, such as "Claude Opus 5.5". It gets easy tasks at most, however much is left, and doesn't plan unless nobody else can. Change that with **Hardest work** on the Usage page. A task that you give it yourself always goes through.
+- **The model you typed is the one that is started**, if Antigravity has it. Without one, Antigravity uses its usual model.
 
 ### When usage runs low
 
 - **Save below** (weekly, 20% unless you change it): the agent only gets work that nobody else is strong enough for. If its usage resets within a day this is ignored, so what is left gets used.
 - **Stop at** (weekly, 5%): it finishes the task it is on and gets nothing new until the reset, however soon that is.
-- **Pause at** (5-hour, 10%): the same, but only for a few hours, and it carries on by itself. Before that, a medium task isn't started with less than 25% of the 5 hours left, or a hard one with less than 40%, if someone else can do it. Those two numbers are a guess.
+- **Pause at** (5-hour, 10%): the same, but only for a few hours, and it carries on by itself. Before that, a medium task isn't started with less than 25% of the 5 hours left, or a hard one with less than 40%, if someone else can do it. Those two numbers are a guess, until Swampnet has learned what your tasks take.
 
 Tasks and reviews that wait for a stopped or paused agent go to others who are strong enough. If nobody is, or you chose the agent yourself, the task waits, and the top of the page says until when.
 

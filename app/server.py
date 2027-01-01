@@ -146,7 +146,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                 if not door:
                     app.desktop.seen(q.get("window"), int(q.get("started") or 0))
                 state = hub.state(int(q.get("project") or 0) or None, int(q.get("since") or 0), 20)
-                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), custom_apis=None if door else app.custom.list(), model=app.launchpad.summary(), auto=app.auto.status(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
+                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), custom_apis=None if door else app.custom.list(), model=app.launchpad.summary(), auto=app.auto.status(), options=app.options(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
             if url.path == "/api/closing" and not door:
                 return self._send(200 if self._keyed() else 403, app.desktop.closing() if self._keyed() else {"error": "Refused."})
             name = "index.html" if url.path == "/" else url.path.lstrip("/")
@@ -218,12 +218,18 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(403, {"error": "Reload this page."})
                     if data["action"] in ("pick_folder", "remote_choices", "set_remote", "get_window", "open_window", "use_browser", "quit",
                                           "openrouter_key", "openrouter_daily", "openrouter_models", "openrouter_add",
-                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key", "open_url", "custom_save", "custom_remove", "custom_add", "watch_out") and door:
+                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key", "open_url", "custom_save", "custom_remove", "custom_add", "watch_out", "set_option") and door:
                         raise Oops("Do this on the computer that runs Swampnet.")
                     if data["action"] in ("model_choices", "model_save", "model_start", "model_stop"):
                         return self._send(200, app.model(data["action"], data) or {})
                     if data["action"] == "setup_done":
                         app.save(setup_done=True)
+                        hub.touch()
+                        return self._send(200, {})
+                    if data["action"] == "set_option":
+                        if data["name"] not in OPTIONS:
+                            raise Oops("Unknown setting.")
+                        app.save(**{data["name"]: bool(data["on"])})
                         hub.touch()
                         return self._send(200, {})
                     if data["action"] == "agent_log":
@@ -350,6 +356,12 @@ class Server(http.server.ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
+# Choices of the owner that count in every project. All are off until the owner turns them on.
+# any_command: Claude Code and Antigravity may run any command where their auto mode isn't available
+# antigravity_usage: read Antigravity's usage before and after each task
+OPTIONS = ("any_command", "antigravity_usage")
+
+
 class App:
     """Settings, and the optional second listener for other devices."""
 
@@ -379,6 +391,9 @@ class App:
             json.dump(self.settings, f, indent=1)
         if os.name != "nt":
             os.chmod(self.path, 0o600)       # it can hold a key; older versions made it readable to others
+
+    def options(self):
+        return {name: bool(self.settings.get(name)) for name in OPTIONS}
 
     def model(self, action, d):
         """The dialog that starts a local model. Pressing Start is the owner's go-ahead to use the graphics card."""
@@ -581,7 +596,7 @@ def main():
         app.save(called=human)
     hub.openrouter_key = lambda: app.openrouter.settings["key"]
     hub.custom_apis = lambda slug: next((x for x in app.custom.list() if x["slug"] == slug), None)
-    hub.ratings = app.ratings
+    hub.ratings, hub.options = app.ratings, app.options
     hub.launchpad_models = lambda: app.launchpad.settings.get("models") or []
     hub.start_model, hub.agents_may_start = app.launchpad.start, app.launchpad.settings["agents"]
     try:

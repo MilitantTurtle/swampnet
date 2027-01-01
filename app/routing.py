@@ -14,6 +14,7 @@ SAVE_BELOW = 20           # percent left below which it is saved for work that o
 SPEND_WITHIN = 24 * 3600  # that soon, in seconds
 PAUSE_AT = 10             # percent left of a 5-hour limit at which it gets no new work until that starts again
 ROOM = {1: 10, 2: 15, 3: 25, 4: 40, 5: 45, 6: 50}      # percent of a 5-hour limit that work of each strength may take; a guess
+TAKES = {1: 0.5, 2: 1, 3: 2.5, 4: 5, 5: 6.5, 6: 8}      # units of work of each strength, for a rate that was learned; see estimate.py
 FRESH, OLD = 86400, 5 * 86400        # a typed number counts in full for a day, and says nothing after five
 SOON = 1800               # seconds: a 5-hour limit that starts again before that leaves room enough
 FAMILY_BONUS = 40
@@ -65,7 +66,12 @@ def wary(account, need, now=None):
             and not (resets and resets - now <= SPEND_WITHIN)):      # what is about to start again may as well be used
         return f"has {left:.0f}% usage left, so it is saved for work that others can't do"
     short, back = account.get("short_left"), account.get("short_resets")
-    if short is not None and short < ROOM.get(need, 0) and not (back and back - now < SOON):
+    rate, short_rate, units = account.get("rate"), account.get("short_rate"), TAKES.get(need, 0)
+    if left is not None and rate and left - rate * units < 0 and not (resets and resets - now < SOON):
+        return f"has {left:.0f}% usage left, and this may take about {rate * units:.0f}%"
+    stop = account.get("short_stop")
+    room = min(90, (PAUSE_AT if stop is None else stop) + short_rate * units) if short_rate else ROOM.get(need, 0)
+    if short is not None and short < room and not (back and back - now < SOON):
         return f"has {short:.0f}% of its 5-hour limit left, which may be too little for this"
     return ""
 

@@ -29,6 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 
 HOME = os.path.dirname(os.path.abspath(__file__))
 WAIT_HOURS = 12
@@ -85,6 +86,8 @@ def find(name):
         have = os.environ.get("PATH", "").split(os.pathsep)
         os.environ["PATH"] = os.pathsep.join(have + [p for p in dict.fromkeys(new_places()) if p and p not in have])
     places = [os.path.join(os.environ.get("LOCALAPPDATA", ""), os.path.expanduser(p)) for p in INSTALLED.get(name, [])]
+    if os.environ.get("HOME"):               # Claude Code's installer goes by this, which on Windows can be another folder
+        places += [os.path.join(os.environ["HOME"], p[2:]) for p in INSTALLED.get(name, []) if p.startswith("~/")]
     return shutil.which(name) or next((p for p in places if os.path.isfile(p)), None)
 
 
@@ -121,9 +124,10 @@ def patiently(fn):
     return out["value"]
 
 
-def poll(badge, give_up_at=None):
+def poll(badge, give_up_at=None, look=None):
     """Sleep until there is something for this agent. No model is involved, so
-    waiting is free. Returns the reply, or None when time ran out."""
+    waiting is free. Returns the reply, or None when time ran out. `look` is called when
+    Swampnet wants to know which account the app is signed in with now."""
     offline_since = None
     while give_up_at is None or time.time() < give_up_at:
         try:
@@ -135,6 +139,8 @@ def poll(badge, give_up_at=None):
             time.sleep(5)                    # Swampnet may just be restarting
             continue
         offline_since = None
+        if look and reply.get("look"):
+            look()
         if reply["text"] or not reply["ok"]:
             return reply
     return None
@@ -502,9 +508,9 @@ def connect(args, quiet=False):
     return 0
 
 
-def antigravity_settings(badge, windows=os.name == "nt"):
+def antigravity_settings(badge, windows=os.name == "nt", every=False):
     """Settings for the runs started here: the owner's own permission rules, plus
-    the Swampnet command. The owner's settings file is only read, never changed."""
+    the Swampnet command, or with `every` all commands. What the owner's rules deny or ask about stays that way. The owner's settings file is only read, never changed."""
     path = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "settings.json")
     try:
         with open(path, encoding="utf-8-sig") as f:
@@ -514,7 +520,7 @@ def antigravity_settings(badge, windows=os.name == "nt"):
     mine = f"{command()} {badge}"
     if windows:              # there, plain rules must match the whole command
         mine = "regex:" + " ".join(re.escape(word) for word in mine.split(" ")) + "( .*)?"
-    rules["allow"] = list(rules.get("allow") or []) + [f"command({mine})"]
+    rules["allow"] = list(rules.get("allow") or []) + [f"command({mine})"] + (["command(*)", "command(regex:.*)"] if every else [])
     out = os.path.join(HOME, badge + ".antigravity.json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump({"permissions": rules}, f, indent=1)
@@ -530,6 +536,15 @@ def has_auto(exe, name):
     except (OSError, subprocess.TimeoutExpired):
         return False
     return bool(re.search(rb'--permission-mode[^-]*"auto"', about))
+
+
+def with_any(argv, name, badge):
+    """The same command, where the app has no auto mode but its owner lets it run everything that its own rules don't forbid."""
+    if name == "agy":
+        antigravity_settings(badge, every=True)           # the same file, which is already on the command line
+        return argv
+    mine = f"Bash({command()} {badge}:*)"
+    return [f"{mine},Bash,PowerShell" if a == mine else a for a in argv]
 
 
 def in_auto(argv, name, badge):
@@ -593,14 +608,76 @@ def chosen_model(reply, given, env):
     return ["--model", model], env
 
 
-def antigravity_options(exe, given):
-    """Newer versions can report what they do, and with it the conversation they are in."""
+def quick(exe, *args):
+    """(exit code, what it printed) of a command that only looks something up, or (None, "")."""
     try:
-        about = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        r = subprocess.run([exe, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    known = about.stdout + about.stderr
-    return ["--output-format", "stream-json"] if b"output-format" in known and "--output-format" not in given else []
+        return None, ""
+    return r.returncode, (r.stdout + b"\n" + r.stderr).decode("utf-8", "replace")
+
+
+def antigravity_options(known, given):
+    """Newer versions can report what they do, and with it the conversation they are in. `known`: what its --help says."""
+    return ["--output-format", "stream-json"] if "output-format" in known and "--output-format" not in given else []
+
+
+def has_commands(known, *names):
+    """Does this version have these subcommands? An older one could take them for a prompt, so it's never just tried."""
+    return all(re.search(rf"^\s+{n}\s", known, re.M) for n in names)
+
+
+def antigravity_limits(text):
+    """{"main": ..., "other": ...} from `agy usage --json`: the limits of its Gemini models and of the others, each like
+    {"five_hour": [percent left, reset time or None], "seven_day": ...}."""
+    out = {}
+    try:
+        groups = json.loads(text[text.index("{"):text.rindex("}") + 1])["command"]["data"]["groups"]
+        for bucket in (b for g in groups for b in g["buckets"]):
+            window, left = {"5h": "five_hour", "weekly": "seven_day"}.get(bucket.get("window")), bucket.get("remaining_fraction")
+            if not window or not isinstance(left, (int, float)):
+                continue
+            try:
+                at = datetime.fromisoformat(bucket["reset_time"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, ValueError, AttributeError):
+                at = None
+            out.setdefault("main" if str(bucket.get("id")).startswith("gemini") else "other", {})[window] = [round(100 * min(1, max(0, left)), 1), at]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return out
+
+
+READ = {}                                # whose usage was read last, and when
+
+
+def signed_in(badge, exe, usage, again=True):
+    """Tell Swampnet which account Antigravity is signed in with, and how much that has left. Neither uses a model.
+    `again`: read the usage also when that was done just now. Returns False if this agent shouldn't start now."""
+    code, said = quick(exe, "login", "--status")
+    who = re.search(r"Signed in as (\S+@\S+)", said) if code == 0 else None
+    limits = {}
+    if who and usage and (again or READ.get("who") != who[1] or time.time() - READ["at"] > 60):
+        limits = antigravity_limits(quick(exe, "usage", "--json")[1])
+        READ.update(who=who[1], at=time.time())
+    try:
+        reply = call({"badge": badge, "cmd": "signed", "args": [who[1] if who else "", json.dumps(limits)]}, 20)
+    except (OSError, ValueError):
+        return True                          # Swampnet is away; it is asked again before the start
+    return not (reply["ok"] and reply["text"] == "wait")
+
+
+def antigravity_model(listed, model, effort):
+    """Its own name for this model, from what `agy models` prints, or "". Each effort has a name of its own there."""
+    plain = lambda x: re.sub(r"[^a-z0-9.]+", " ", x.lower()).strip()  # noqa: E731
+    want = plain(re.sub(r"\(.*", "", model))
+    found = {}
+    for line in listed.splitlines():
+        slug, _, name = line.strip().partition("\t")
+        label, _, level = name.partition("(")
+        if want and want in (plain(label), plain(slug)) or want and want in plain(label).split(" ", 1)[1:]:
+            found[plain(level)] = slug
+    asked = re.search(r"\((\w+)\)", model)
+    return next((found[x] for x in ((effort or "").lower(), asked[1].lower() if asked else "", "medium") if x in found), next(iter(found.values()), ""))
 
 
 def opencode_options(exe, given):
@@ -908,8 +985,9 @@ def ended_by_hand(code):
     return code in (-signal.SIGTERM, -signal.SIGKILL) if os.name != "nt" else code == 1 and MIDWAY.is_set()
 
 
-def run(badge, argv, folder, env):
-    """Run the app until it finishes. Returns True if the owner stopped the project meanwhile."""
+def run(badge, argv, folder, env, finished=None):
+    """Run the app until it finishes. Returns True if the owner stopped the project meanwhile.
+    `finished` is called when it has done a task and goes on."""
     reads = None                             # what turns the app's own report into plain lines
     if "stream-json" in argv and "--settings" in argv:
         reads = AntigravityOutput(badge).show
@@ -927,9 +1005,9 @@ def run(badge, argv, folder, env):
     try:
         if says:
             threading.Thread(target=pass_on, args=(proc.stderr,), daemon=True).start()
-        stopped = follow(badge, proc, reads, auto)
+        stopped = follow(badge, proc, reads, auto, finished)
         if auto and NO_AUTO.is_set():
-            print("Its auto mode isn't available here, so it may only edit files. Starting it again.", flush=True)
+            print("Its auto mode isn't available here. Starting it again without.", flush=True)
             return True
         if not stopped and lost():
             print("\nIts earlier conversation isn't there any more, so it starts a new one.", flush=True)
@@ -944,7 +1022,7 @@ def run(badge, argv, folder, env):
         RUNNING.remove(proc)
 
 
-def follow(badge, proc, reads, auto=False):
+def follow(badge, proc, reads, auto=False, finished=None):
     heard = [time.time()]                    # when the app last printed something, where that passes through here
 
     def read():
@@ -967,7 +1045,10 @@ def follow(badge, proc, reads, auto=False):
                 end(proc)
                 return True
             try:
-                if call({"badge": badge, "cmd": "running", "args": [int(time.time() - heard[0])] if reads else []}, 10)["text"] == "stop":
+                said = call({"badge": badge, "cmd": "running", "args": [int(time.time() - heard[0])] if reads else []}, 10)["text"]
+                if said == "usage" and finished:
+                    threading.Thread(target=finished, daemon=True).start()
+                if said == "stop":
                     ENDING.set()
                     end(proc)
                     return True
@@ -1036,18 +1117,26 @@ def watch(badge, args):
     can_auto = args[0] in ("claude", "antigravity") and has_auto(exe, template[0])
     if args[0] == "opencode":
         argv += opencode_options(exe, args)
+    reports, models = False, None            # whether it can say who is signed in; the models it has
     if args[0] == "antigravity":
-        argv += antigravity_options(exe, args)
+        known = quick(exe, "--help")[1]
+        argv += antigravity_options(known, args)
+        reports = has_commands(known, "login", "usage")
+        models = "" if has_commands(known, "models") and "--model" not in args else None
     print("Watching for work. Waiting costs nothing. Keep this running; press Ctrl+C to stop.", flush=True)
     if allowed["text"]:
         print(allowed["text"], flush=True)
     env = dict(os.environ, CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS="1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH="1")
     last, tries = None, 0
     while True:
-        reply = poll(badge)
+        reply = poll(badge, look=(lambda: signed_in(badge, exe, False)) if reports else None)
         if not reply["ok"]:
             print(reply["text"])
             return 1
+        if reports and not signed_in(badge, exe, reply.get("usage"), again=False):
+            print("\nIts account isn't the one that is signed in, or has too little usage left. Waiting until that changes.", flush=True)
+            last = None
+            continue
         tries = tries + 1 if reply["text"] == last else 1
         last = reply["text"]
         if tries > TRIES:
@@ -1066,6 +1155,19 @@ def watch(badge, args):
         print(f"\n[{time.strftime('%H:%M')}] {last}. Starting {template[0]}.", flush=True)
         try:
             more, its_env = chosen_model(allowed["text"], args, env) if template[0] == "opencode" else ([], env)
+            if models is not None and reply.get("model"):
+                models = models or quick(exe, "models")[1]
+                name = antigravity_model(models, reply["model"], reply.get("effort"))
+                if name:
+                    more = ["--model", name]
+                elif re.search(r"claude|opus|sonnet|haiku|gpt", reply["model"], re.I):      # its usual one would use up another limit
+                    why = f"Antigravity has no model called {reply['model']} on this account. Change it on the agent's Edit page."
+                    print(why, flush=True)
+                    tell(badge, "failed", why, 404)
+                    models, last = "", None
+                    continue
+                else:
+                    print(f"Antigravity has no model called {reply['model']} on this account, so it uses its usual one.", flush=True)
             titled = [reply.get("title") or x if x == "Swampnet" else x for x in argv]
             auto = can_auto and allowed["text"] == "auto" and not NO_AUTO.is_set()
             for flag in (FAILED, MIDWAY, GOING, RESUMED, ENDING):
@@ -1076,7 +1178,18 @@ def watch(badge, args):
                 more = [*more, CARRY_ON[args[0]], reply["resume"]]
                 RESUMED.set()
                 print("It goes on with the conversation it was in.", flush=True)
-            if run(badge, (in_auto(titled, template[0], badge) if auto else titled) + more, place.folder if place else reply["folder"], its_env):
+            try:
+                if settings:
+                    antigravity_settings(badge)
+                if auto:
+                    titled = in_auto(titled, template[0], badge)
+                elif reply.get("any") and args[0] in ("claude", "antigravity"):
+                    titled = with_any(titled, template[0], badge)
+            except (ValueError, AttributeError, TypeError):
+                print("Could not read Antigravity's own settings file (~/.gemini/antigravity-cli/settings.json), so it was not started.")
+                return 1
+            finished = (lambda: signed_in(badge, exe, True)) if reports and reply.get("usage") else None
+            if run(badge, titled + more, place.folder if place else reply["folder"], its_env, finished):
                 if not (auto and NO_AUTO.is_set()):
                     print("\nStopped from Swampnet. Waiting until it may work again.", flush=True)
                 last = None
@@ -1085,6 +1198,8 @@ def watch(badge, args):
                 last = None
             else:
                 tell(badge, "talk")
+            if reports:
+                signed_in(badge, exe, reply.get("usage"))      # what this run used
             if FAILED.is_set():
                 last = None                  # Swampnet knows, and says when to try again
         except OSError as e:

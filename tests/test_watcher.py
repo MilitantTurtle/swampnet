@@ -193,6 +193,36 @@ class Watcher(unittest.TestCase):
         self.assertEqual(args[args.index("--permission-mode") + 1], "acceptEdits")
         self.assertNotIn(",", args[args.index("--allowedTools") + 1])
 
+    def test_any_command_where_there_is_no_auto_mode(self):
+        self.hub.options = lambda: {"any_command": True}
+        own = os.path.join(self.home, ".gemini", "antigravity-cli", "settings.json")
+        os.makedirs(os.path.dirname(own))
+        with open(own, "w") as f:
+            json.dump({"permissions": {"deny": ["command(git push)"]}}, f)
+        for name in ("claude", "antigravity"):
+            self.wake(name, "watcher")
+            with mock.patch.dict(os.environ, NO_AUTO="1"):
+                w = self.watch(name)
+            self.say(name, "hello")
+            before = 0 if name == "claude" else 2
+            args = self.started(before + (2 if name == "claude" or swamp.has_auto("agy", "agy") else 1))["args"]
+            self.quiet(name)
+            w.kill()
+            w.communicate()
+            if name == "claude":
+                self.assertEqual(args[args.index("--permission-mode") + 1], "acceptEdits")
+                self.assertTrue(args[args.index("--allowedTools") + 1].endswith(":*),Bash,PowerShell"))
+                continue
+            self.assertNotIn("--dangerously-skip-permissions", args)
+            with open(next(a for a in args if a.endswith(".antigravity.json"))) as f:
+                rules = json.load(f)["permissions"]
+            self.assertEqual(rules["deny"], ["command(git push)"])
+            self.assertIn("command(*)", rules["allow"])
+        with open(own) as f:
+            self.assertEqual(json.load(f), {"permissions": {"deny": ["command(git push)"]}})      # the owner's file stays as it was
+        self.hub.human_call("update_project", dict(project=self.pid, commands=False))       # not in a project that forbids commands
+        self.assertFalse(self.hub.agent_call(self.agent("claude")["badge"], "peek", []).get("any"))
+
     def test_stop_ends_the_run_and_everything_it_started(self):
         self.wake("claude", "watcher")
         self.watch("claude")

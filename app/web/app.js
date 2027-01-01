@@ -145,6 +145,10 @@ const agentColor = (a) => {
 const who = (a) => a ? `<span class="fam" style="${agentColor(a)}">${esc(a.name)}</span>` : "nobody yet";
 const mate = (id) => S.team.find((m) => m.id === id);     // someone on the team, before a project picks them
 const account = (a) => S.accounts.find((x) => x.id === a.account_id);
+const option = (name, label, note) => `<label class="check"><input type="checkbox" data-option="${name}"${S.options?.[name] ? " checked" : ""}> ${label}</label><p class="small muted">${note}</p>`;
+const countsOn = (a) => S.accounts.find((x) => x.id === a.counts_on) || account(a);      // Claude and GPT in Antigravity have limits of their own
+const signedOut = "Waiting for you to switch Antigravity to its account";
+const checkLogin = (a) => `<button data-act="check-login" data-id="${a.id}">I switched, check now</button>`;
 const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 function ago(t) {
   const m = Math.floor((S.now - t) / 60);
@@ -290,7 +294,8 @@ function drawAlert() {
     live.push(...paste.map(([, k]) => k));
     const left = paste.filter(([, k]) => !hidden().includes(k));
     if (left.length) rows.push(`<div>Waiting for you to paste ${left.length === 1 ? "a start message" : "start messages"}: ${left.map(([a]) => `<button data-act="copy-start" data-id="${a.id}">Copy ${esc(a.name)}'s</button>`).join(" ")} ${hideButton(left.map(([, k]) => k))}</div>`);
-    for (const a of S.agents.filter((a) => a.out)) {
+    for (const a of S.agents.filter((a) => a.out === "login")) remind(`login-${a.id}`, `${esc(a.name)} waits, because Antigravity is signed in with another account than ${esc(account(a)?.name || "its own")}${account(a)?.login ? ` (${esc(account(a).login)})` : ""}. Switch in Antigravity if you want it to work. ${checkLogin(a)}`);
+    for (const a of S.agents.filter((a) => a.out && a.out !== "login")) {
       const tasks = S.tasks.filter((t) => t.owner_id === a.id && ["todo", "doing", "changes"].includes(t.status)).map((t) => t.num);
       const waits = tasks.length && a.state !== "working" ? ` ${tasks.length > 1 ? `Tasks ${tasks.join(", ")} wait` : `Task ${tasks[0]} waits`} for it. To give ${tasks.length > 1 ? "one" : "it"} to someone else, open the task.` : "";
       if (a.out === "short" ? waits : true) remind(`out-${a.id}-${a.out}-${tasks.join()}`, `${esc(a.name)} ${a.out === "short" ? `is paused until ${clockAt(a.back)}, because it's close to its 5-hour limit.` : "is at its usage limit."}${waits} <button data-act="tab" data-id="usage">Usage</button>`);
@@ -344,9 +349,9 @@ function contextLine(a) {
 
 function drawAgents() {
   const cards = S.agents.map((a) => {
-    const acc = account(a), t = S.tasks.find((t) => t.owner_id === a.id && ["doing", "testing", "changes"].includes(t.status));
+    const acc = countsOn(a), t = S.tasks.find((t) => t.owner_id === a.id && ["doing", "testing", "changes"].includes(t.status));
     const r = S.tasks.find((t) => t.reviewer_id === a.id && t.status === "review");
-    const state = a.hold === "now" && !a.aside ? "Paused" : a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? (a.state === "working" && !a.retry_at ? "Retrying..." : `Failed.${nextTry(a)}`) : a.out && a.state !== "working" ? (a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
+    const state = a.hold === "now" && !a.aside ? "Paused" : a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? (a.state === "working" && !a.retry_at ? "Retrying..." : `Failed.${nextTry(a)}`) : a.out && a.state !== "working" ? (a.out === "login" ? signedOut : a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
     const all = S.passes.find((x) => x.reviewer_id === a.id && x.status === "open");
     const doing = r ? `Reviewing task ${r.num}` : all ? `Reviewing tasks ${all.tasks.join(", ")}` : t ? `Task ${t.num}: ${esc(t.title)}` : "";
     return `<div class="agent" style="${agentColor(a)}">
@@ -464,7 +469,7 @@ function doing(a) {
   if (a.hold === "now") return { text: "paused" };
   if (a.aside) return { text: "set aside", stuck: true };
   if (a.trouble) return { text: `failed. ${a.trouble}${a.retry_at > S.now ? ` Next try at ${clockAt(a.retry_at)}.` : ""}`, stuck: true };
-  if (a.out) return { text: a.out === "short" ? `paused until ${clockAt(a.back)}` : "at its usage limit" };
+  if (a.out) return { text: a.out === "login" ? "waiting for you to switch Antigravity to its account" : a.out === "short" ? `paused until ${clockAt(a.back)}` : "at its usage limit" };
   if (a.parked) return { text: "its model isn't loaded" };
   if (a.state === "waiting") return { text: "about to start" };
   if (a.state !== "working") return { text: a.wake === "watcher" && !itself(a) && !a.machine ? "watcher not running" : "not running", stuck: true };
@@ -605,7 +610,7 @@ function usageSource(a) {
 /* Antigravity can't tell what is left, so the owner is reminded when a number is missing or a day old. */
 function typeIt(a, at) {
   const google = [...S.team, ...S.agents].some((m) => m.account_id === a.id && m.family === "gemini" && !(m.model || "").includes("/"));
-  return google && !live(a) && !(S.now - at < 86400) ? `<div class="small late">Antigravity can't report this. Please type in ${at ? "today's number" : "the number"} from its usage page.</div>` : "";
+  return google && !live(a) && !(S.now - at < 86400) ? `<div class="small late">${S.options?.antigravity_usage ? "Swampnet reads this when it starts Antigravity itself. Until then, please" : "Please"} type in ${at ? "today's number" : "the number"} from its usage page.</div>` : "";
 }
 function shortSource(a) {
   if (!a.short_at) return "Leave it empty if the plan has none.";
@@ -620,20 +625,22 @@ function drawUsage() {
     const name = esc(a.name), one = live(a), span = one ? "" : ' rowspan="2"', every = repeats(a);
     const box = (f, label, usual) => `<label class="row lim"><span>${label}</span><input type="number" min="0" max="100" id="${f}-${a.id}" data-account="${a.id}" data-field="${f}" value="${a[f] ?? ""}" placeholder="${usual}" aria-label="${label}, percent left on ${name}"> %</label>`;
     const cell = (f, low) => `<td><span class="row lim"><input type="number" min="0" max="100" step="any" id="${f}-${a.id}" data-account="${a.id}" data-field="${f}" value="${a[f] ?? ""}" aria-label="Percent left of ${name}'s ${f === "short_left" ? "5-hour" : "longer"} limit"> %</span></td><td>${low}</td>`;
-    return `<tr${one ? "" : ' class="more"'}><td${span}><strong>${name}</strong>${one ? "" : `<div><button class="after" data-act="has-reset" data-id="${a.id}" title="Sets its limits to 100%. The usual reset day stays the same.">It has reset</button></div>`}</td>
+    return `<tr${one ? "" : ' class="more"'}><td${span}><strong>${name}</strong>${one ? "" : `<div><button class="after" data-act="has-reset" data-id="${a.id}" title="Sets its limits to 100%. The usual reset day stays the same.">It has reset</button></div>`}${a.login ? `<div class="small muted">Signs in as ${esc(a.login)} <button class="link" data-act="forget-login" data-id="${a.id}" title="The next Antigravity run decides again which account this is">Forget</button></div>` : ""}</td>
       <td style="min-width:200px">${one ? (a.name === "OpenRouter" ? "Spending" : "Requests") : every === "day" ? "Daily" : every === "month" ? "Monthly" : "Weekly"}<div class="small muted">${usageSource(a)}</div>${typeIt(a, a.updated_at)}</td>${cell("left_pct", (one ? "" : box("soft_at", "Save below", 20)) + box("stop_at", "Stop at", 5))}
       <td>${one ? `<span class="small">${a.resets_at ? `It ${until(a.resets_at)}` : "No reset"}</span>` : resetCell(a, soon)}</td>
-      <td${span}><select id="policy-${a.id}" data-account="${a.id}" data-field="policy" aria-label="How to spend ${name}">${options([["save", "Save it"], ["normal", "Normal"], ["spend", "Spend it first"]], a.policy)}</select></td></tr>
+      <td${span}><select id="policy-${a.id}" data-account="${a.id}" data-field="policy" aria-label="How to spend ${name}">${options([["save", "Save it"], ["normal", "Normal"], ["spend", "Spend it first"]], a.policy)}</select>${a.part_of ? `<label class="small" style="display:block;margin-top:6px">Hardest work<select id="up_to-${a.id}" data-account="${a.id}" data-field="up_to">${options([["1", "Basic"], ["2", "Easy"], ["3", "Medium"], ["4", "Hard"], ["", "Any"]], String(a.up_to ?? ""))}</select></label>` : ""}</td></tr>
       ${one ? "" : `<tr><td>5-hour<div class="small muted">${shortSource(a)}</div></td>${cell("short_left", box("short_stop", "Pause at", 10))}
       <td><input type="time" id="short-${a.id}" data-short="${a.id}" value="${localTime(a.short_resets).slice(-5)}" aria-label="When ${name}'s 5-hour limit resets">${a.short_resets ? `<div class="small muted">It ${until(a.short_resets)}</div>` : ""}</td></tr>`}`;
   });
   const team = S.agents.map((a) => `<tr><td>${who(a)}<div class="small muted">${esc(modelName(a))}</div></td><td>${a.strength} of 6</td><td>${COST_NAMES[a.cost] || esc(a.cost)}</td><td>${pace(a.speed)}</td>
     <td>${esc(account(a)?.name || "None")}</td><td><button data-act="agent" data-id="${a.id}">Edit</button></td></tr>`);
-  put(el, `<div class="inner"><div class="stack"><div class="head"><h2>Usage left</h2><button data-act="add-agent">Add an account</button></div><p class="muted">An account is a name you give an agent, to count its usage. To add one, add an agent to your team and type a new account name.</p><p class="muted">Copy these numbers from each app's usage page. Claude Code fills in its own when a watcher starts it, and OpenRouter always does. Where a plan has both a weekly and a 5-hour limit, fill in both. Swampnet uses them to decide who gets each new task. An account with usage that resets within a day is used up first.</p>
-    <p class="muted">Where the app can't say what is left, such as Antigravity, Swampnet lowers your last number a little with each task and calls it an estimate. Each time you type a new number, it learns how much its tasks really take. It can't see what you use the app for yourself, so type a new number now and then. An old one counts for less. At its reset time, an account goes back to 100%. Choose a day under <strong>Resets</strong> to repeat it every week. The 5-hour limit does this by itself, five hours later at most. If a provider resets your usage early, press <strong>It has reset</strong>.</p>
+  put(el, `<div class="inner"><div class="stack"><div class="head"><h2>Usage left</h2><button data-act="add-agent">Add an account</button></div><p class="muted">An account is a name you give an agent, to count its usage. To add one, add an agent to your team and type a new account name.</p><p class="muted">Copy these numbers from each app's usage page. Claude Code fills in its own when a watcher starts it, Antigravity if you turn that on below, and OpenRouter always does. Where a plan has both a weekly and a 5-hour limit, fill in both. Swampnet uses them to decide who gets each new task. An account with usage that resets within a day is used up first.</p>
+    <p class="muted">Where the app can't say what is left, such as Antigravity unless Swampnet reads it, Swampnet lowers your last number a little with each task and calls it an estimate. Each time you type a new number, it learns how much its tasks really take. It can't see what you use the app for yourself, so type a new number now and then. An old one counts for less. At its reset time, an account goes back to 100%. Choose a day under <strong>Resets</strong> to repeat it every week. The 5-hour limit does this by itself, five hours later at most. If a provider resets your usage early, press <strong>It has reset</strong>.</p>
     <p class="muted"><strong>Save below</strong>: under this, the agent only gets work that nobody else is strong enough for, unless its usage resets within a day. <strong>Stop at</strong>: it finishes the task it is on and gets nothing new until the reset. <strong>Pause at</strong>: the same for the 5-hour limit, so it's back within hours. A bigger task also goes to someone else when it may not fit in what's left of the 5 hours. Others take over waiting tasks and reviews if they are strong enough.</p>
-    <p class="muted">All of this counts in every project. For apps that don't report their usage, it only works as well as the numbers you type.</p>
+    ${S.accounts.some((a) => a.part_of) ? `<p class="muted">Claude and GPT models in Antigravity have their own, small limits, so they have their own line. <strong>Hardest work</strong> keeps bigger tasks, reviews and planning away from them, however much is left.</p>` : ""}
+    <p class="muted">This counts in every project. For apps that don't report their usage, it only works as well as the numbers you type.</p>
     <div class="scroll">${rows.length ? `<table class="table"><thead><tr><th>Account</th><th>Limit</th><th>Left</th><th>When it runs low</th><th>Resets</th><th>How to spend it</th></tr></thead><tbody>${rows.join("")}</tbody></table>` : '<p>No accounts yet. Edit an agent and give it an account name.</p>'}</div></div>
+    <div class="stack"><h2>Antigravity's usage</h2><div>${option("antigravity_usage", "Read it before and after each task", `For agents that Swampnet starts. It runs Google's own command, <code>agy usage</code>, which uses no model. Google's FAQ allows starting agy from another tool, but a forum reply in November 2026 said that reading usage from another app isn't supported on personal plans. In December Google's developers added this command when someone asked for one that scripts can read, without saying more about other apps. Breaking Google's rules can get Antigravity access suspended, so decide for yourself. Off, you type the numbers in.`)}</div></div>
     ${openRouterUsage(S.openrouter)}
     <div class="stack"><h2>What each agent is good for</h2><p class="muted">Strength decides how hard a task it can take. Cost breaks ties, so easy work goes to cheaper agents. Speed is the time for a medium task, measured from real tasks and their size. Waiting, stopped projects and failures don't count. Agents are compared after 2 tasks each.</p><div class="scroll"><table class="table"><thead><tr><th>Agent</th><th>Strength</th><th>Cost</th><th>Speed</th><th>Account</th><th></th></tr></thead><tbody>${team.join("")}</tbody></table></div></div></div>`);
 }
@@ -749,7 +756,7 @@ const teamList = (flat = false) => {
     ${S.team.some((m) => m.family === "gemini" && m.wake === "watcher") ? `<p class="small muted">${AGY} To be on the safe side, choose "Always paste".</p>` : ""}`;
 };
 const HOW = [["follow", "Follow project setting"], ["watcher", "Always auto, Swampnet starts it"], ["self", "Always paste into its app"]];
-const AGY = "Antigravity starts through its command line, agy. Google's FAQ allows starting it from another tool, but forum replies in November 2026 said personal plans don't support that, and breaking Google's terms can get Antigravity access suspended.";
+const AGY = "Antigravity starts through its command line, agy. Google's FAQ allows starting it from another tool, but breaking Google's terms can get Antigravity access suspended, so read them first. On Windows 10 it can only edit files, unless you let it run any command under How the agents start in the project's settings.";
 
 // Does its watcher start it in OpenCode?
 const inOpenCode = (a) => a.watch?.includes(" watch opencode");
@@ -1204,8 +1211,9 @@ const DIALOGS = {
       ${fold("s-start", "How the agents start", `<label class="check"><input type="checkbox" name="auto" ${draftAttr("d-auto")}${p.auto ? " checked" : ""}> Automatic mode: Swampnet starts the agents by itself when there's work, with nothing to paste</label>
         <p class="small muted">The same switch is above the agents.</p>
         <label class="check"><input type="checkbox" name="commands" ${draftAttr("d-commands")}${p.commands ? " checked" : ""}> Let agents run ordinary commands without asking</label>
-        <p class="small muted">Uses Claude Code's and Antigravity's own auto mode: they run what they judge safe, such as tests, and still refuse risky steps. Off, or where that mode isn't available, they may only edit files. It counts when Swampnet or a watcher starts them. OpenCode has no such check: it runs any command unless your OpenCode settings forbid it.</p>
-        <label class="check"><input type="checkbox" name="ask_usage" ${draftAttr("d-askusage")}${p.ask_usage ? " checked" : ""}> Ask each agent how much usage it has left when it joins</label><p class="small muted">Antigravity isn't asked, because it can't see its usage. Type its numbers in on the Usage page.</p>`)}
+        <p class="small muted">Uses Claude Code's and Antigravity's own auto mode: they run what they judge safe, such as tests, and still refuse risky steps. Off, they may only edit files. It counts when Swampnet or a watcher starts them. OpenCode has no such check: it runs any command unless your OpenCode settings forbid it.</p>
+        ${option("any_command", "Where they have no auto mode, let them run any command", "For every project, and changed at once. Without it they can only edit files there, and no builds or tests. Antigravity has no auto mode on Windows 10. <strong>Nothing checks these commands first and there is no sandbox</strong>, so a wrong one can change or delete files outside the project, which Swampnet can't undo. Keep a backup. What you forbid in the app's own settings stays forbidden.")}
+        <label class="check"><input type="checkbox" name="ask_usage" ${draftAttr("d-askusage")}${p.ask_usage ? " checked" : ""}> Ask each agent how much usage it has left when it joins</label><p class="small muted">Antigravity isn't asked, because it can't see its usage. See the Usage page for that.</p>`)}
       ${fold("s-fails", "When an agent fails or goes quiet", `<label class="check"><input type="checkbox" name="retry" ${draftAttr("d-retry")}${p.retry ? " checked" : ""}> Try a failed agent again by itself</label>
         <p class="small muted">After 1 minute, then 3, 15 and 60. After three failures in a row it's set aside between tries: nobody waits for it, and its tasks go to others. After five it waits for you.</p>
         ${field("Minutes until planning goes on without it", `<input name="go_on" type="number" min="0" max="1440" ${draftAttr("d-goon")} value="${p.go_on ?? 5}">`, "Counted once it has failed or gone silent and the others are done. An agent that is still busy isn't left out, and at least one answer is needed. 0 waits for as long as it takes. You still approve the plan as before.")}`)}
@@ -1997,6 +2005,8 @@ const ACTS = {
   redo: async (id) => { if (await send("redo", { id: +id })) { close(); toast("The changes are back."); } },
   again: async (id) => { if (await send("again", { id: +id, note: drafts["d-note"] || "" })) close(); },
   handover: async () => { const r = await send("handover", { project: current }); if (r) toast(`Wrote ${r.name} in the project folder.`); },
+  "check-login": async (id) => { if (await send("check_login", { id: +id })) toast("Checking. This takes a few seconds."); },
+  "forget-login": (id) => send("forget_login", { id: +id }),
   "has-reset": async (id) => { if (await send("reset_account", { id: +id })) toast("Its limits are set to 100%."); },
   recheck: async (id) => { if (await send("recheck", { id: +id, agent: +drafts["d-again"] || null, note: drafts["d-look"] || "" })) { close(); toast("It will be checked again."); } },
   "list-ok": async (id) => { if (await send("followup", { id: +id, ok: true })) toast("The task list is changed."); },
@@ -2344,6 +2354,7 @@ document.addEventListener("change", (e) => {
     if ($("d-skills")) $("d-skills").placeholder = usual({ family: x.value }) || "Nothing special";
   }
   if (x.dataset.mateWake) { const m = mate(+x.dataset.mateWake); send("update_agent", { id: m.id, family: m.family, strength: m.strength, cost: m.cost, model: m.model, account: account(m)?.name || "", wake: x.value }); }
+  if (x.dataset.option) send("set_option", { name: x.dataset.option, on: x.checked });
   if (x.dataset.account) send("update_account", { id: +x.dataset.account, [x.dataset.field]: x.value });
   if (x.dataset.short) {               // a time today, or tomorrow when it has passed
     const at = new Date(S.now * 1000), [h, m] = x.value.split(":");

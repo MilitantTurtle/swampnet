@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 
-from . import checks, files, handover, pause, recheck, routing, skills, sync, undo, usage, who
+from . import checks, files, handover, pause, recheck, routing, signin, skills, sync, undo, usage, who
 from .checks import Checks, model_of
 from .estimate import REVIEW, WRITING, Estimate
 from .files import Oops
@@ -23,6 +23,7 @@ from .places import Places
 from .projects import Projects
 from .recheck import Recheck
 from .rules import MOST, Rules
+from .signin import SignIn
 from .speed import Speed
 from .sync import Sync
 from .team import ELSEWHERE, TEAM, Team
@@ -112,7 +113,7 @@ COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents
            ("tasks", "checked", "INTEGER DEFAULT 1"), ("tasks", "check_now", "INTEGER DEFAULT 0"), ("tasks", "check_why", "TEXT DEFAULT ''"),
            ("tasks", "pass_id", "INTEGER"), ("tasks", "fix_num", "INTEGER"), ("tasks", "undone_at", "REAL"),
            ("reviews", "author_model", "TEXT DEFAULT ''"), ("reviews", "reviewer_model", "TEXT DEFAULT ''"), ("reviews", "overruled", "INTEGER DEFAULT 0"),
-           *recheck.COLUMNS, *pause.COLUMNS]
+           *recheck.COLUMNS, *pause.COLUMNS, *signin.COLUMNS]
 
 FAMILIES = {   # defaults offered when an agent is added; everything can be changed
     "claude": dict(strength=5, cost="high", wake="self"),
@@ -144,7 +145,7 @@ QUIET = 5 * 60            # seconds an agent's app may be silent before the page
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
 HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or message) during building before flagging as hung
-FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk"}      # not sent by the agent itself
+FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
@@ -206,7 +207,7 @@ def _ago(at):
     return "just now" if mins < 1 else f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago"
 
 
-class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
+class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
     def __init__(self, db_path, command="python swamp.py", human="You", wait_seconds=30, preferences_path=None):
         self.command, self.human, self.wait_seconds = command, human, wait_seconds
         self.preferences_path = preferences_path
@@ -215,6 +216,8 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         self.custom_apis = None                    # optional callable(slug) -> public info dict, set by the server
         self.ratings = None                        # optional ModelRatings cache, set by the server
         self.launchpad_models = None               # optional callable returning saved Launchpad model dicts, set by the server
+        self.options = lambda: {}                  # choices for every project, set by the server: any_command, antigravity_usage
+        self.read_usage = set()                    # agents that finished something since their usage was read; see signin.py
         self.loaded = None                         # the model Launchpad is running: {card, name, family, context, port, ready}
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
@@ -229,7 +232,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         self.no_vision = set()                     # agent ids that hit an image-input error at runtime
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + signin.SCHEMA)
         for table, column, kind in COLUMNS:
             if column not in {c["name"] for c in self.db.execute(f"PRAGMA table_info({table})")}:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
@@ -338,7 +341,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
                 if not a["auto"] and a["id"] not in manual:
                     continue
                 here = self.waiting.get(a["id"]) or self._awake(a)
-                a["wanted"] = not a["paused"] and not here and (a["id"] in manual or not a["joined_at"] or bool(self._pending(a, self._project(a["project_id"]))))
+                a["wanted"] = not a["paused"] and not here and (a["id"] in manual or not a["joined_at"] or self._look_again(a) or bool(self._pending(a, self._project(a["project_id"]))))
                 out.append(a)
             return out
 
@@ -404,9 +407,6 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
     def _agent(self, aid):
         return self._one("SELECT * FROM agents WHERE id=?", aid) if aid else None
 
-    def _account(self, agent):
-        return self._one("SELECT * FROM accounts WHERE id=?", agent["account_id"]) if agent["account_id"] else None
-
     def _task(self, pid, num):
         try:
             n = int(str(num).lstrip("#"))
@@ -432,6 +432,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         needs = (job or {}).get("needs")
         if needs:                          # with nobody free who can do it, someone else makes a simple version
             agents = [a for a in agents if self._able(a, needs) and not self._is_out(a)] or agents
+        agents = [a for a in agents if self._fits(a, need)]
         records, speeds = self._records() if work else {}, self._speeds() if job else {}
         for a in agents:
             seen = records.get(model_of(a).lower())
@@ -440,7 +441,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         return routing.rank([(a, self._account(a), self._load(a)) for a in agents], need, avoid_family, job=job)
 
     def _is_out(self, a):
-        return bool(a["aside"]) or routing.is_out(a, self._account(a))
+        return bool(a["aside"]) or self._elsewhere(a) or routing.is_out(a, self._account(a))
 
     def _team(self, p):
         """Everyone who has joined and may use credits now."""
@@ -475,6 +476,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         if picked:
             return [a for a in picked if self._here(a)] or picked
         there = [a for a in joined if self._here(a)] or [a for a in joined if not self._is_out(a)] or joined
+        there = [a for a in there if self._fits(a, 3)] or there       # a small limit isn't spent on planning
         strong = [a for a in there if a["strength"] >= PLANS]
         if not strong and there:               # one is enough; the lead if it is as strong as any
             strong = [max(there, key=lambda a: (a["strength"], a["id"] == p["lead_id"], -a["id"]))]
@@ -847,9 +849,11 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
                     self.db.commit()
                     a = self._badge(badge)
                     what = "" if p["paused"] else self._pending(a, p)
+                    look = not p["paused"] and self._look_again(a)
                     left = deadline - time.time()
-                    if what or left <= 0:
-                        return dict(self._ok(what), folder=p["folder"], title=self._run_title(a, p), resume=self._unfinished_talk(a, p, what) if what else "")
+                    if what or look or left <= 0:
+                        return dict(self._ok(what), look=look, model=a["model"] if self._in_antigravity(a) else "", effort=a["effort"],
+                                    usage=self._reads_usage(a), any=bool(p["commands"] and self.options().get("any_command")), folder=p["folder"], title=self._run_title(a, p), resume=self._unfinished_talk(a, p, what) if what else "")
                     self.changed.wait(min(left, 2))
                     if gone and gone():      # its window was closed, or it was stopped
                         if self.waiting[aid] == 1:
@@ -894,8 +898,12 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
                 self._post(a["project_id"], "Swampnet", f"{a['name']} stayed open after finishing its turn; closed its lingering app so it can pick up new work.", kind="event")
                 return self._ok("stop")
             # OpenCode keeps trying for hours when a day's free requests are gone, so end that run
-            left = from_openrouter(a) and (self._account(a) or {}).get("left_pct")
-            return self._ok("stop" if left == 0 and self._is_out(a) else "")
+            if from_openrouter(a) and (self._account(a) or {}).get("left_pct") == 0 and self._is_out(a):
+                return self._ok("stop")
+            if a["id"] in self.read_usage:
+                self.read_usage.discard(a["id"])
+                return self._ok("usage")
+            return self._ok("")
 
     # ---- limits ------------------------------------------------------------
 
@@ -975,7 +983,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
             if out != bool(a["out"]):
                 self._set("agents", a["id"], out=int(out))
                 if out and not a["aside"]:
-                    self._post(p["id"], "Swampnet", f"{a['name']} {self._why_out(a)}. It finishes the task it is on and gets nothing new until it has usage again.", kind="event")
+                    self._post(p["id"], "Swampnet", f"{a['name']} {self._why_out(a)}. It finishes the task it is on and gets nothing new until {'you switch back' if self._elsewhere(a) else 'it has usage again'}.", kind="event")
                 elif not out:
                     self._post(p["id"], "Swampnet", f"{a['name']} can work again.", kind="event")
                 self._bump()
@@ -1006,6 +1014,8 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
     def _why_out(self, a):
         if a["aside"]:
             return "is set aside"
+        if self._elsewhere(a):
+            return "waits, because Antigravity is signed in with another account"
         acc = self._account(a)
         at = self._back_at(acc)
         if routing.limited(acc) == "week":
@@ -1066,7 +1076,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         if not p["handover"] and not asked:
             return ""
         agents = self._agents(p["id"])
-        team = [f"- {a['name']}: {model_of(a)}" + (", set aside" if a["aside"] else ", at its usage limit" if self._is_out(a) else "") for a in agents if a["joined_at"]]
+        team = [f"- {a['name']}: {model_of(a)}" + (", set aside" if a["aside"] else ", waiting for its account to be signed in" if self._elsewhere(a) else ", at its usage limit" if self._is_out(a) else "") for a in agents if a["joined_at"]]
         text = handover.build(p, why, self._tasks(p), {a["id"]: a["name"] for a in agents},
                               self._all("SELECT * FROM questions WHERE project_id=? ORDER BY num", p["id"]), team)
         try:
@@ -1354,6 +1364,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
             acc = self._account(g)
             left = f", {acc['left_pct']:.0f}% usage left" if acc and acc["left_pct"] is not None else ""
             left += f", {acc['short_left']:.0f}% of its 5-hour limit left" if acc and acc["short_left"] is not None else ""
+            left += "" if self._fits(g, 6) else f", ONLY for tasks up to {next(k for k, v in routing.STRENGTH_FOR.items() if v == acc['up_to'])}, because its limit is small"
             scores = self._rating_words(g)
             team.append(f"- {g['name']}: {g['model'] or g['family']}, strength {g['strength']} of 6, cost {g['cost']}{scores}{self._pace_words(g, speeds)}{left}")
         text = f"{self._goal(p, a)}{self._prefers()}\n\n{self._read_first(p)}TEAM\n" + "\n".join(team) + "\n\n" + self._known_text(p) + f"PROPOSALS\n{said}\n\n"
@@ -1491,7 +1502,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
                   note="" if t["note"].startswith("You are taking this over") else t["note"], **cols)
         t = self._one("SELECT * FROM tasks WHERE id=?", t["id"])
         self._post(p["id"], a["name"], f"Task {n} needs {', '.join(scope[:8])}{' and more' if len(scope) > 8 else ''}{', and is ' + hard if cols else ''}.", kind="event")
-        if cols and routing.STRENGTH_FOR[hard] > a["strength"] and t["why"] != "chosen by you":
+        if cols and (routing.STRENGTH_FOR[hard] > a["strength"] or not self._fits(a, routing.STRENGTH_FOR[hard])) and t["why"] != "chosen by you":
             self._pass_on(p, t, a, f"found it {hard}")
         return self._then_next(a, "Saved.")
 
@@ -2002,6 +2013,8 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
 
     def _add_task(self, p, num, t, after, status, why="chosen by the lead", awaited=False):
         owner_id, why = t.get("owner_id"), why if t.get("owner_id") else ""
+        if owner_id and why == "chosen by the lead" and not self._fits(self._agent(owner_id), routing.STRENGTH_FOR[t["difficulty"]]):
+            owner_id, why = None, ""
         if not owner_id:
             ranked = self._rank(self._agents(p["id"], joined=True), routing.STRENGTH_FOR[t["difficulty"]], job={"prefer": p["prefer"], "awaited": awaited, "needs": t.get("needs")})
             if ranked:
@@ -2553,7 +2566,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         t["owner_id"] = d.get("owner_id") or None
         self._check_needs(p, t)
         num = self._one("SELECT COALESCE(MAX(num),0)+1 n FROM tasks WHERE project_id=?", p["id"])["n"]
-        self._add_task(p, num, t, [], "todo")
+        self._add_task(p, num, t, [], "todo", *(["chosen by you"] if t["owner_id"] else []))
         if d.get("difficulty") == "":
             self.db.execute("UPDATE tasks SET guess=1 WHERE project_id=? AND num=?", (p["id"], num))
         if t["owner_id"]:
@@ -2704,8 +2717,10 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
                 a["state"] = ("new" if not a["joined_at"] else "aside" if a["aside"] else "waiting" if self.waiting.get(a["id"]) else
                               "working" if self._awake(a) else "away")
                 a["there"] = bool(self.polling.get(a["id"]))
-                a["out"] = routing.limited(self._account(a))
-                a["back"] = self._back_at(self._account(a)) if a["out"] else None
+                acc = self._account(a)
+                a["counts_on"] = acc["id"] if acc else None
+                a["out"] = "login" if self._elsewhere(a) else routing.limited(acc)
+                a["back"] = self._back_at(acc) if a["out"] in ("week", "short") else None
                 a["local"] = is_local(a)
                 a["parked"] = not p["paused"] and a["state"] != "new" and not self._model_ready(a) and bool(self._due(a, p))
                 a["needed"] = a["state"] == "away" and not p["paused"] and bool(self._pending(a, p))
