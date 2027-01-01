@@ -190,7 +190,7 @@ class Sync:
             path = files.clean_scope(path)
         except ValueError:
             return False
-        return (not p["archived"] and not self._of_another(p, path) and (not files.private(path) or "private" in self._share(p)) and not files.SKIP_DIRS & set(path.split("/"))
+        return (not p["archived"] and p["id"] not in self.going and not self._of_another(p, path) and (not files.private(path) or "private" in self._share(p)) and not files.SKIP_DIRS & set(path.split("/"))
                 and not files.outside(p["folder"], path) and not files.ours(os.path.join(p["folder"], *path.split("/"))) and not files.linked(p["folder"], path)
                 and any(files.matches(path, s) for s in self._busy_scope(a)))
 

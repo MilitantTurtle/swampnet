@@ -184,7 +184,7 @@ class Results(base.Project):
         os.makedirs(os.path.dirname(big), exist_ok=True)
         with open(big, "wb") as f:
             f.write(b"a" * 2_000_000)
-        p, t = self.hub._project(self.pid), dict(id=999, files='["src/**"]')
+        p, t = dict(self.hub._project(self.pid), points="off"), dict(id=999, num=1, files='["src/**"]')
         with mock.patch.object(undo, "AHEAD", 1_000_000):
             with self.hub.lock:
                 self.assertFalse(self.hub._saved_ahead(p, t))             # not yet: they are being saved

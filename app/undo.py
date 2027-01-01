@@ -79,7 +79,7 @@ class Undo:
 
     def _saved_ahead(self, p, t):
         """May this task start? When its files are big they are saved first, in the background, so the app isn't held up."""
-        if t["id"] in self.saving:
+        if t["id"] in self.saving or not self._point_before(p, t):
             return False
         if t["id"] in self.ready:
             return True
@@ -306,6 +306,7 @@ class Undo:
         """Without a `mode`, stops to ask when some files were changed again later.
         "safe" leaves those alone, "all" puts them back too."""
         t, p = self._task_by_id(d)
+        self._not_going(p)
         mode, owner = d.get("mode"), self._agent(t["owner_id"])
         if t["status"] not in ("done", "review", "stuck", "doing", "changes"):
             raise Oops("There is nothing to undo in this task now.")
@@ -340,14 +341,25 @@ class Undo:
         for path in kept:          # not put back, so not part of a later "put the changes back" either
             self.db.execute("DELETE FROM saved WHERE task_id=? AND path=?", (t["id"], path))
         self._settle_baselines(p, [r["path"] for r in chosen])
-        self._set("tasks", t["id"], status="undone", undone_at=time.time(), done_at=t["done_at"] or time.time(), checked=1,
-                  pass_id=None, reviewer_id=None, baseline="{}", recheck="", early="")
-        if owner:
-            self._result(t, owner, undone=1)
+        self._mark_undone(t)
         self._post(p["id"], self.human, f"{self.human} undid task {t['num']}: {t['title']}"
                    + (f"\nLeft as they are: {', '.join(kept)}" if kept else ""), kind="event")
         self._check_finished(p)
         return {}
+
+    def _mark_undone(self, t):
+        owner = self._agent(t["owner_id"])
+        self._set("tasks", t["id"], status="undone", undone_at=time.time(), done_at=t["done_at"] or time.time(), checked=1,
+                  pass_id=None, reviewer_id=None, baseline="{}", recheck="", early="")
+        if owner:
+            self._result(t, owner, undone=1)
+
+    def _mark_done_again(self, t):
+        """Returns whether it was approved before."""
+        seen = self._one("SELECT 1 FROM reviews WHERE task_id=? AND verdict='approve'", t["id"])
+        self._set("tasks", t["id"], status="done", undone_at=None, checked=int(bool(seen)))
+        self.db.execute("UPDATE results SET undone=0 WHERE task_id=?", (t["id"],))
+        return bool(seen)
 
     def _changed_later(self, t, path):
         return [r["num"] for r in self._all(
@@ -357,6 +369,7 @@ class Undo:
     def gui_redo(self, d):
         """Put an undone task's changes back."""
         t, p = self._task_by_id(d)
+        self._not_going(p)
         rows = self._changed(t)
         if t["status"] != "undone" or not rows:
             raise Oops("There are no changes to put back.")
@@ -369,9 +382,7 @@ class Undo:
             if r["now"] != r["undone"]:
                 self._put(p, r["path"], r["undone"])
         self._settle_baselines(p, [r["path"] for r in rows])
-        seen = self._one("SELECT 1 FROM reviews WHERE task_id=? AND verdict='approve'", t["id"])
-        self._set("tasks", t["id"], status="done", undone_at=None, checked=int(bool(seen)))
-        self.db.execute("UPDATE results SET undone=0 WHERE task_id=?", (t["id"],))
+        seen = self._mark_done_again(t)
         self._post(p["id"], self.human, f"{self.human} put back the changes from task {t['num']}: {t['title']}", kind="event")
         if p["phase"] == "finished" and not seen:
             self._set("projects", p["id"], phase="building")

@@ -207,6 +207,7 @@ class OtherComputer(unittest.TestCase):
         with open(there, "rb") as f:
             self.assertEqual(f.read(), big)
         sent.clear()
+        self.hub.human_call("update_project", dict(project=self.pid, points="off"))      # else the task waits until this big file is saved
         self.build(["src/**"])
         self.write(self.dir, "src/b.py", "y = 2\n")
         self.client(self.badges["gem-2"], "next")

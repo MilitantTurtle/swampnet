@@ -453,3 +453,7 @@ dialog .tabs button[aria-pressed=true], :root[data-accents="calm"] dialog .tabs 
 .offer-level { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; }
 .offer-level select { width: auto; flex: none; }
 .offer-level .level-note { margin: 0; flex: 1 1 220px; }
+.points { display: grid; gap: 2px; max-height: min(46vh, 480px); overflow-y: auto; } .points h3 { margin: 10px 0 2px; font-size: 13px; color: var(--muted); }
+.point { display: flex; align-items: center; gap: var(--s3); padding: 6px 8px; border-radius: 8px; } .point:nth-of-type(even) { background: var(--sunken); }
+.point > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; } .point button { flex: none; padding: 3px 10px; font-size: 13px; }
+.point-new { flex-wrap: nowrap; } .point-new input { flex: 1; min-width: 0; } .point-files { max-height: 220px; overflow-y: auto; }

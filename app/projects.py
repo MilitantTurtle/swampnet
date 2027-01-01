@@ -129,6 +129,7 @@ class Projects:
         """Take a project out of Swampnet. How its models did still counts on the scoreboard."""
         with self.lock:
             p = self._project(pid)
+            self._not_going(p)
             for t in self._all("SELECT id FROM tasks WHERE project_id=?", p["id"]):
                 self.ready.discard(t["id"])
                 for table in ("saved", "at_start"):
@@ -140,6 +141,7 @@ class Projects:
             self.db.execute("DELETE FROM mail WHERE agent_id IN (SELECT id FROM agents WHERE project_id=?)", (p["id"],))
             for table in ("messages", "answers", "questions", "passes", "followups", "notes", "tasks", "agents"):
                 self.db.execute(f"DELETE FROM {table} WHERE project_id=?", (p["id"],))
+            self._forget_points(p)
             self.db.execute("DELETE FROM projects WHERE id=?", (p["id"],))
             self.left_out.pop(p["id"], None)
             if not self.saving and not self.ready:           # else that waits for the next start

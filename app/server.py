@@ -254,6 +254,10 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         {"get_window": app.desktop.get, "open_window": lambda: app.desktop.switch("own"),
                          "use_browser": lambda: app.desktop.switch("browser"), "quit": app.desktop.on_quit}[data["action"]]()
                         return self._send(200, {})
+                    if data["action"] == "points":
+                        return self._send(200, hub.point_list(data["project"]))
+                    if data["action"] == "point_changes":
+                        return self._send(200, hub.point_changes(data["project"], data["id"]))
                     if data["action"] == "about_project":
                         return self._send(200, hub.about_project(data["project"], app.ours))
                     if data["action"] in ("delete_project", "recycle_project"):

@@ -124,6 +124,7 @@ class Checks:
         else:
             self._set("tasks", t["id"], status="done", done_at=time.time(), baseline="{}", checked=0, check_why="", reviewer_id=None)
             self._post(p["id"], a["name"], text + "\nIt will be checked in the next review.", kind="event")
+            self._point_after(p, t)
             self._check_finished(p)
         return why
 

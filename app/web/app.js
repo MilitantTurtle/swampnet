@@ -564,7 +564,7 @@ function drawWork() {
       <div class="row"><button class="primary" data-act="list-ok" data-id="${f.id}">Change the tasks</button><button data-act="list-keep" data-id="${f.id}">Leave them as they are</button></div></div>`);
   }
   const groups = [["Needs you", ["stuck"]], ["Declined, another agent is asked", ["refused"]], ["Being built", ["doing", "changes", "testing"]], ["Being checked", ["review"]], ["Up next", ["todo"]], ["Proposed tasks", ["planned"]], ["Finished", ["done"]], ["Undone", ["undone"]]];
-  if (p.phase === "building" || p.phase === "finished") parts.push('<div class="head"><h2>Tasks</h2><div class="row">' + prefer("prefer-tasks") + '<button class="btn-add" data-act="add-task">Add task</button></div></div>');
+  if (p.phase === "building" || p.phase === "finished") parts.push('<div class="head"><h2>Tasks</h2><div class="row">' + prefer("prefer-tasks") + '' + (p.points.mode !== "off" || p.points.rev[0] !== "0" ? '<button data-act="points">Save points</button>' : "") + '<button class="btn-add" data-act="add-task">Add task</button></div></div>');
   for (const [title, states] of groups) {
     const list = S.tasks.filter((t) => states.includes(t.status));
     if (list.length) parts.push(`<div class="group"><h3>${title}</h3>${list.map(taskRow).join("")}</div>`);
@@ -1318,7 +1318,62 @@ function appModelRow(k, m) {
     ${on ? rowChoices(k, m, now) : ""}</div>`;
 }
 
+/* Save points. The list is asked for when it has changed while the dialog is open. */
+let points = null, pointLook = null, pointBusy = "";
+const pointDay = (t) => { const d = new Date(t * 1000); return d.toDateString() === new Date(S.now * 1000).toDateString() ? "Today" : d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short", ...(S.now - t > 2e7 ? { year: "numeric" } : {}) }); };
+const GIT_PAGE = '<a href="https://git-scm.com/downloads" target="_blank" rel="noopener">Install Git</a>';
+async function loadPoints() {
+  const want = `${current}:${S.project.points.rev}`;
+  if (pointBusy === want) return;
+  pointBusy = want;
+  const r = await send("points", { project: current });
+  points = { of: current, key: want, ...(r || { points: [], left: { files: [], folders: [] } }) };
+  pointBusy = "";
+  if (open?.kind === "points") drawDialog();
+}
+function pointGoing(g) {
+  if (!g.over) return `<p role="status">${esc(g.text)}</p><p class="small muted">You can close this. It goes on.</p>${closeRow("")}`;
+  return `<p role="status"${g.ok ? "" : ' class="late"'}>${esc(g.text)}</p>
+    ${g.ok ? "<p>The project is paused. Look at it first if you like, then press Resume.</p>" : g.failed ? '<p class="muted">The project is still paused. If some files were changed already, go back to the newest save point to have them as they were.</p>' : '<p class="muted">The project is still paused. Close its app, or go back anyway if you know that it has stopped.</p>'}
+    <div class="row">${g.ok ? '<button class="primary" data-act="point-resume">Resume the project</button>' : g.busy ? `<button class="danger" data-act="point-go" data-id="${g.point}" data-force="1">Go back anyway</button>` : ""}<button data-act="point-seen">Show the save points</button></div>`;
+}
+function pointChanges(c) {
+  const WORDS = { back: "changes back", new: "comes back", gone: "goes away" }, nums = (xs) => `${xs.length > 1 ? "Tasks" : "Task"} ${names(xs.map(String))}`, one = (xs) => xs.length === 1;
+  const says = [c.undone.length && `<li>${nums(c.undone)} ${one(c.undone) ? "was finished later and counts" : "were finished later and count"} as undone.</li>`, c.done.length && `<li>${nums(c.done)} ${one(c.done) ? "counts" : "count"} as finished again.</li>`,
+    c.again.length && `<li>${nums(c.again)} ${one(c.again) ? "is" : "are"} in progress and ${one(c.again) ? "starts" : "start"} again.</li>`,
+    ...c.commits.map((x) => `<li><strong>${x === "." ? "The project's Git repository" : `The Git repository in <code>${esc(x)}</code>`} has moved to another commit since.</strong> Its commits, branches and staged changes stay as they are, so Git will show the older files as changes you haven't committed.</li>`),
+    c.kept.length && `<li>These can't be saved as they are now, so they are left alone: ${c.kept.map((x) => `<code>${esc(x)}</code>`).join(", ")}</li>`].filter(Boolean);
+  return `<div><h2>${esc(c.title)}</h2><p class="muted">${pointDay(c.at)} ${clock(c.at)}</p></div>
+    ${!c.n ? "<p>Nothing has changed since then, so there is nothing to go back to.</p>" : `<p><strong>${plural(c.n, "file")} will change.</strong> Agents stop first. How things are now is saved too, so you can come back.</p>
+    ${says.length ? `<ul>${says.join("")}</ul>` : ""}
+    <details${c.n <= 12 ? " open" : ""}><summary>Files</summary><ul class="small point-files">${c.files.map(([x, k]) => `<li><code>${esc(x)}</code> <span class="muted">${WORDS[k]}</span></li>`).join("")}</ul>${c.n > c.files.length ? `<p class="small muted">And ${c.n - c.files.length} more.</p>` : ""}</details>`}
+    <div class="row dialog-foot">${c.n ? `<button class="primary" data-act="point-go" data-id="${c.id}">Go back to this</button>` : ""}<button class="plain" data-act="points">Back to the list</button></div>`;
+}
+
 const DIALOGS = {
+  points: () => {
+    const p = S.project;
+    if (!p) return "";
+    const s = p.points, mine = points?.of === p.id ? points : null;
+    if (s.going) return `<div class="stack"><h2>Going back</h2>${pointGoing(s.going)}</div>`;
+    if (pointLook?.of === p.id) return `<div class="stack">${pointLook.n === undefined ? `<h2>Looking at what would change...</h2>${closeRow("")}` : pointChanges(pointLook)}</div>`;
+    if (mine?.key !== `${p.id}:${s.rev}`) loadPoints();
+    let day = "";
+    const rows = (mine?.points || []).map((x) => {
+      const d = pointDay(x.at), head = d === day ? "" : `<h3>${d}</h3>`;
+      day = d;
+      return `${head}<div class="point"><span class="muted">${clock(x.at)}</span><span>${esc(x.title)}</span><button data-act="point-look" data-id="${x.id}">Go back...</button>${x.by_you && x.store === "own" ? `<button class="plain" data-act="point-drop" data-id="${x.id}" aria-label="Remove ${esc(x.title)}">Remove</button>` : ""}</div>`;
+    }).join("");
+    const left = mine?.left, out = left ? [...left.files.map(([x, why]) => `<code>${esc(x)}</code> (${esc(why)})`), ...left.folders.map((x) => `<code>${esc(x)}/</code>`)] : [];
+    const more = left ? (left.more || 0) + (left.more_folders || 0) : 0;
+    return `<div class="stack"><div><h2>Save points</h2><p class="muted">The whole project as it was, ${s.mode === "off" ? "from before you turned them off" : "before and after each task"}. Go back to any of them.</p></div>
+      <form data-form="point" class="row point-new"><input name="name" ${draftAttr("d-point")} maxlength="80" aria-label="Name" placeholder="Optional name, such as Before the redesign"><button class="primary"${s.saving ? " disabled" : ""}>${s.saving ? "Saving..." : "Save now"}</button></form>
+      ${s.trouble ? `<p class="late" role="alert">The last one wasn't made. ${esc(s.trouble)}</p>` : ""}
+      <div class="points">${rows || `<p class="muted">${mine ? "None yet. The first is made before the next task." : "Loading..."}</p>`}</div>
+      ${out.length ? `<details><summary>What isn't saved</summary><p class="small">${out.join(", ")}${more ? ` and ${more} more` : ""}. Going back leaves these as they are.</p></details>` : ""}
+      <p class="small muted">${s.mode === "git" ? (s.git ? "Kept in a hidden Git history of Swampnet's own. Your own repository isn't used." : `Git isn't found on this computer, so Swampnet keeps them itself for now. ${GIT_PAGE}`) : `The automatic ones are kept for 30 days, and yours until you remove them.${s.mode === "on" && s.git ? ' You have Git, which can keep all of them in a hidden history, apart from your own repository. <button type="button" class="link" data-act="point-git">Use Git</button>' : ""}`}</p>
+      <div class="row dialog-foot"><button class="plain" data-act="close">Close</button></div></div>`;
+  },
   pause: () => {
     const p = S.project, busy = S.agents.filter((a) => a.job && a.hold !== "now"), doing = (word) => busy.map((a) => [`${word}-${a.id}`, `${word === "then" ? "When " : ""}${a.name} finishes ${a.job}`]);
     const there = (v) => !v || !v.includes("-") || busy.some((a) => v.endsWith(`-${a.id}`));      // it may finish while this is open
@@ -1365,6 +1420,8 @@ const DIALOGS = {
         field("Check finished work", `<select name="review_every" ${draftAttr("d-every")}>${options([[1, "After every task"], [2, "Every 2 tasks"], [4, "Every 4 tasks"], [6, "Every 6 tasks"], [10, "Every 10 tasks"], [0, "Only at the end"]], p.review_every)}</select>`, "One agent checks the finished tasks together, and whatever is left at the end. Risky tasks, failed tests and models without a good record are checked straight away. Your tests still run on every task.") +
         `<label class="check"><input type="checkbox" name="ask_me" ${draftAttr("d-ask")}${p.ask_me ? " checked" : ""}> Ask me before they start coding</label>` +
         field("When an agent refuses a task", `<select name="ask_other" ${draftAttr("d-other")}>${options([[0, "Come to me"], [1, "Ask one other agent first"]], p.ask_other ? 1 : 0)}</select>`, "This is for an agent that declines, and for one that its model's safety check stops. The other agent sees the reason and a warning not to do anything that could harm your files or computer. It takes the task or sends it to you. If deleting or damaging something may be involved, it always comes to you. Refused tasks don't count as failed work."))}
+      ${fold("s-points", "Save points", field("Save the whole project before and after each task", `<select name="points" ${draftAttr("d-points")}>${options([["git", p.points.git ? "Yes, with Git (suggested, you have it)" : "Yes, with Git"], ["on", "Yes, in Swampnet's own storage"], ["off", "No"]], p.points.mode)}</select>`, "You go back to one with Save points, above the tasks. With Git they're all kept, in a hidden history in Swampnet's data folder. Your own repository, its branches and its commits aren't used or changed. Without Git, the automatic ones are kept for 30 days.") +
+        (p.points.git ? "" : `<p class="small muted">Git isn't found on this computer. ${GIT_PAGE}</p>`) + `<p class="small muted">Left out are files that usually hold keys, folders that tools make such as node_modules, and files over 50 MB. Changes outside the project folder can't be undone, so keep a normal backup too.</p>`)}
       ${fold("s-share", "Other computers", `<p class="small muted">Agents on other computers normally don't get these. Tick what they should get in this project.</p>` +
         SHARE.map(([k, l, note]) => `<div><label class="check"><input type="checkbox" name="share" value="${k}" ${draftAttr(`d-share-${k}`)}${(p.share || "").split(" ").includes(k) ? " checked" : ""}> ${l}</label><p class="small muted">${note}</p></div>`).join("") +
         `<p class="small muted">When you untick one, its copies are deleted there at the next update, except files that were changed there.</p>`)}
@@ -2177,6 +2234,20 @@ const ACTS = {
     undoing = r.later ? { ...r, id: +id } : null;
     if (undoing) drawDialog(); else { close(); toast("Undone. The files are as they were before the task."); }
   },
+  points: () => { pointLook = null; show("points"); },
+  "point-look": async (id) => {
+    const look = pointLook = { of: current };
+    drawDialog();
+    const r = await send("point_changes", { project: current, id: +id });
+    if (pointLook !== look) return;
+    pointLook = r ? { ...r, of: look.of } : null;
+    if (open?.kind === "points") { drawDialog(); $("dialog").scrollTop = 0; }
+  },
+  "point-go": async (id, b) => { b.disabled = true; if (await send("go_back", { project: current, point: +id, force: !!b.dataset.force })) pointLook = null; else b.disabled = false; },
+  "point-seen": () => send("point_seen", { project: current }),
+  "point-resume": async () => { const pid = current; if (await send("point_seen", { project: pid }) && await send("pause", { project: pid, paused: false })) close(); },
+  "point-drop": (id, b) => twice(b, "Press again to remove", () => send("drop_point", { id: +id })),
+  "point-git": async () => { if (await send("update_project", { project: current, points: "git" })) toast("New save points are kept with Git from now on. The older ones stay."); },
   redo: async (id) => { if (await send("redo", { id: +id })) { close(); toast("The changes are back."); } },
   again: async (id) => { if (await send("again", { id: +id, note: drafts["d-note"] || "" })) close(); },
   handover: async () => { const r = await send("handover", { project: current }); if (r) toast(`Wrote ${r.name} in the project folder.`); },
@@ -2226,6 +2297,7 @@ const modelFields = (f) => ({ profile: f.profile.value, watch: f.watch.value, ag
 /* The page hears of a change a moment after it is made. */
 async function heard(yes, tries = 40) { for (let i = 0; i < tries && !yes(); i++) await new Promise((r) => setTimeout(r, 100)); }
 const FORMS = {
+  point: async (d) => { if (await send("save_point", { project: current, name: d.name })) { delete drafts["d-point"]; $("d-point").value = ""; toast("Saving the project as it is now."); } },
   pause: async (f) => {
     const agents = S.agents.filter((a) => f[`who-${a.id}`]).map((a) => a.id), when = f.when.startsWith("then-") ? +f.when.slice(5) : f.when, until = f.until ? +f.until.slice(6) : null;
     if (!agents.length) return toast("Tick who has to wait.");

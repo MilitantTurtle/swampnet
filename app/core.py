@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 
-from . import checks, direct, files, handover, notes, pause, recheck, refusals, routing, signin, skills, sync, undo, usage, who
+from . import checks, direct, files, handover, notes, pause, points, recheck, refusals, routing, signin, skills, sync, undo, usage, who
 from .checks import Checks, model_of
 from .estimate import REVIEW, WRITING, Estimate
 from .direct import Direct
@@ -22,6 +22,7 @@ from .files import Oops
 from .notes import Notes
 from .pause import Pause
 from .places import Places
+from .points import Points
 from .projects import Projects
 from .recheck import Recheck
 from .refusals import Refusals
@@ -116,7 +117,7 @@ COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents
            ("tasks", "checked", "INTEGER DEFAULT 1"), ("tasks", "check_now", "INTEGER DEFAULT 0"), ("tasks", "check_why", "TEXT DEFAULT ''"),
            ("tasks", "pass_id", "INTEGER"), ("tasks", "fix_num", "INTEGER"), ("tasks", "undone_at", "REAL"),
            ("reviews", "author_model", "TEXT DEFAULT ''"), ("reviews", "reviewer_model", "TEXT DEFAULT ''"), ("reviews", "overruled", "INTEGER DEFAULT 0"),
-           *recheck.COLUMNS, *direct.COLUMNS, *notes.COLUMNS, *pause.COLUMNS, *signin.COLUMNS, *refusals.COLUMNS]
+           *recheck.COLUMNS, *direct.COLUMNS, *notes.COLUMNS, *pause.COLUMNS, *points.COLUMNS, *signin.COLUMNS, *refusals.COLUMNS]
 
 FAMILIES = {   # defaults offered when an agent is added; everything can be changed
     "claude": dict(strength=5, cost="high", wake="self"),
@@ -210,7 +211,7 @@ def _ago(at):
     return "just now" if mins < 1 else f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago"
 
 
-class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
+class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
     def __init__(self, db_path, command="python swamp.py", human="You", wait_seconds=30, preferences_path=None):
         self.command, self.human, self.wait_seconds = command, human, wait_seconds
         self.preferences_path = preferences_path
@@ -237,7 +238,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
         self.no_vision = set()                     # agent ids that hit an image-input error at runtime
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA + signin.SCHEMA)
+        self.db.executescript(SCHEMA + signin.SCHEMA + points.SCHEMA)
         for table, column, kind in COLUMNS:
             if column not in {c["name"] for c in self.db.execute(f"PRAGMA table_info({table})")}:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
@@ -255,6 +256,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
         self.store = os.path.join(os.path.dirname(os.path.abspath(db_path)), "undo")      # big files; see undo.py
         self.saving, self.ready = set(), set()       # tasks whose files are being saved, or are
         self._forget_old_saves()
+        self._points_ready()
         # a test run cannot survive a restart, so hand those tasks back
         self.db.execute("UPDATE tasks SET status='changes', note='Swampnet restarted during the tests. "
                         "Run done again.' WHERE status='testing'")
@@ -393,7 +395,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
         with self.lock:
             rows = self._all("SELECT DISTINCT a.* FROM agents a JOIN tasks t ON t.owner_id=a.id JOIN projects p ON p.id=t.project_id"
                              " WHERE t.status='doing' AND p.paused=0 AND a.hold<>'now'")
-            return [a["name"] for a in rows if self._awake(a)]
+            going = ["Going back to a save point"] if any(not g.get("over") for g in self.going.values()) else []
+            return going + [a["name"] for a in rows if self._awake(a)]
 
     def _post(self, project_id, sender, body, recipient="all", kind="chat"):
         return self.db.execute("INSERT INTO messages(project_id,sender,recipient,kind,body,at) VALUES(?,?,?,?,?,?)",
@@ -1426,6 +1429,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
         """(reason, blocking task or None) while a task can't start yet, or None when it can."""
         if t["id"] in self.saving:
             return "waiting until its big files are saved, so it can be undone", None
+        if t["id"] in self.point_waits:
+            return "waiting until a save point of the project is made", None
         held = self._held(p, t)
         if held:
             return held
@@ -1449,6 +1454,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
         for path in files.in_scope(manifest, json.loads(t["files"])):
             self._save_before(p, t, path)
         self.ready.discard(t["id"])
+        self.point_ready.pop(t["id"], None)
         self._set("tasks", t["id"], status="doing", started_at=time.time(), baseline=json.dumps(manifest), busy=0, tick_at=time.time())
         self._save_start(p, t, manifest)
         self._post(p["id"], a["name"], f"{a['name']} {'is working out what' if self._unclear(t) else 'started'} task {t['num']}{' needs' if self._unclear(t) else ''}: {t['title']}", kind="event")
@@ -1656,6 +1662,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
         self.db.execute("DELETE FROM saved WHERE task_id=? AND before IS after", (t["id"],))
         self.db.execute("DELETE FROM at_start WHERE task_id=?", (t["id"],))
         self._post(p["id"], who, f"{who} {'checked' if again else 'approved'} task {t['num']}{' again, and it is right' if again else ''}: {t['title']}" + (f"\n{notes}" if notes else ""), kind="event")
+        if not again:
+            self._point_after(p, t)
         self._handover_soon(p)
         if t["fixes"] and not again:
             self._after_fix(p, t)
@@ -2302,6 +2310,11 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
             cols["go_on"] = min(1440, max(0, int(float(d["go_on"]))))
         if "rules" in d and str(d["rules"]).strip() != p["rules"]:
             cols.update(rules=str(d["rules"]).strip()[:MOST], rules_by_you=1)
+        if d.get("points") in points.MODES and d["points"] != p["points"]:
+            if d["points"] == "git" and not points.find_git():
+                raise Oops("Git isn't installed on this computer. Install it first, or let Swampnet keep the save points.")
+            cols["points"] = d["points"]
+            self.point_trouble.pop(p["id"], None)
         if d.get("prefer") in routing.PREFER:
             cols["prefer"] = d["prefer"]
         if "share" in d:
@@ -2543,6 +2556,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
     def gui_pause(self, d):
         """Stop all projects, pause just this one (when `one` is true), or resume this one."""
         if not d["paused"]:
+            self._not_going(self._project(d["project"]))
             self._set("projects", self._project(d["project"])["id"], archived=0, then_hold="")
             self._release([a for a in self._agents(d["project"]) if a["hold"]])
         targets = [self._project(d["project"])] if not d["paused"] or d.get("one") else self._all("SELECT id FROM projects WHERE paused=0")
@@ -2763,6 +2777,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, 
             out.update(mail=self._all("SELECT r.* FROM mail r JOIN agents a ON a.id=r.agent_id WHERE a.project_id=? ORDER BY r.message_id DESC LIMIT 600", pid))
             for r in out["mail"]:
                 r["job"] = json.loads(r["job"])["text"] if r["job"] else ""
+            p["points"] = self._points_state(p)      # last, because what is above needs the setting itself
             out.update(project=p, agents=agents, tasks=tasks, planning=planning,
                        messages=self._messages(pid),
                        questions=[dict(q, votes=list(json.loads(q["votes"]).values())) for q in

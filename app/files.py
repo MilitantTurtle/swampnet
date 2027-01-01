@@ -124,11 +124,12 @@ def linked(folder, path):
     return os.path.normcase(os.path.realpath(straight)) != os.path.normcase(straight)
 
 
-def walk(folder, skipped=None, links=None, also=(), followed=None, without=()):
+def walk(folder, skipped=None, links=None, also=(), followed=None, without=(), missed=None):
     """{relative path: [size, mtime_ns]} for the files in a project. All of them, however many there are.
     Folders that never count are added to `skipped`, and links to `links`.
     `also` names such folders to go into anyway. Given a list `followed`, linked folders are gone into and noted there.
-    `without`: folders, relative to this one, that belong to other projects."""
+    `without`: folders, relative to this one, that belong to other projects.
+    Folders that can't be read are added to `missed`."""
     without = {os.path.normcase(x) for x in [*without, *ours_in(folder)]}
     found, todo, skip = {}, [(folder, "")], SKIP_DIRS - set(also)
     top, seen = os.path.realpath(folder), set()
@@ -172,6 +173,8 @@ def walk(folder, skipped=None, links=None, also=(), followed=None, without=()):
                     except OSError:
                         continue
         except OSError:
+            if missed is not None:
+                missed.append(rel.rstrip("/"))
             continue
     return found
 
