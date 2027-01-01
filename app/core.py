@@ -793,17 +793,18 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
                 why, on = held
                 if not on:
                     return f"\nYour task {t['num']} is {why}."
-                text, owner = f"\nYour task {t['num']} is {why}. {self._latest(on)}", self._agent(on["owner_id"])
+                text, owner = f"\nYour task {t['num']} is {why}. {self._latest(on, progress=False)}", self._agent(on["owner_id"])
                 if self.agents_may_start and owner and owner["cost"] == "free" and not from_openrouter(owner) and owner["id"] != a["id"] and not self._awake(owner):
                     text += f"\n{owner['name']} is not running. You may start it with:\n{self._cmd(a, 'startmodel ' + owner['name'])}"
                 return text
         return ""
 
-    def _latest(self, t):
+    def _latest(self, t, progress=True):
+        """How a task is going. Without its progress note for an agent that only waits, which could take what is left as its own work."""
         owner = self._agent(t["owner_id"])
         who = owner["name"] if owner else "Nobody"
         text = f"Task {t['num']} ({t['title']}) is with {who} and is {t['status']}."
-        if t["progress"]:
+        if progress and t["progress"]:
             text += f" Progress {_ago(t['progress_at'])}: {t['progress']}"
         if owner and owner["last_seen"]:
             text += f" {who} was last active {_ago(owner['last_seen'])}."
@@ -1703,9 +1704,11 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
 
     def _do_pause(self, a, p, args):
         why = " ".join(args).strip()[:300]
+        if not why:
+            raise Oops(f"This stops everyone in the project, so only do it when {self.human} asks. Add the reason in quotes: {self._cmd(a, 'pause')} \"why\"")
         self._set("projects", p["id"], paused=1)
         self._clock_off(project=p["id"])
-        self._post(p["id"], a["name"], f"{a['name']} paused the project" + (f": {why}" if why else "."), kind="event")
+        self._post(p["id"], a["name"], f"{a['name']} paused the project: {why}", kind="event")
         return self._idle(a, "The project is paused.")["text"]
 
     def _do_say(self, a, p, args):

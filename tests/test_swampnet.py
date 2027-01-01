@@ -539,6 +539,8 @@ class Flow(Project):
         told = self.run_as("qwen", "next")
         self.assertIn("say Sam", told)
         self.assertIn("pause \"why\"", told)
+        self.assertIn("Add the reason", self.run_as("qwen", "pause", ok=False))     # an agent that only tries the command stops nobody
+        self.assertFalse(self.hub.state(self.pid)["project"]["paused"])
         paused = self.run_as("qwen", "pause", "waiting for user")
         self.assertIn("paused", paused)
         self.assertTrue(self.hub.state(self.pid)["project"]["paused"])

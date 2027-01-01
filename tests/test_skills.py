@@ -185,6 +185,11 @@ class Skills(base.Project):
         self.run_as("gemini", "needs", "2", "src/**")
         self.assertNotIn("Loose", self.run_as("gemini", "next"))
         self.assertIn("waiting for task 1", self.task(2)["blocked"])
+        self.run_as("claude", "note", "1", "Left: run the tests")
+        told = self.run_as("gemini", "next")
+        self.assertIn("is with claude", told)
+        self.assertNotIn("run the tests", told)                     # it took that as its own work
+        self.assertIn("run the tests", self.run_as("gemini", "ask", "claude"))
 
     def test_a_task_that_is_too_hard_goes_to_a_stronger_agent(self):
         self.add()
