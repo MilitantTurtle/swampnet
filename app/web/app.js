@@ -271,8 +271,9 @@ function drawAlert() {
     if (p.phase === "approval") rows.push(`<div>The plan is ready for you to approve.${tab !== "project" ? ' <button data-act="tab" data-id="project">See the plan</button>' : ""}</div>`);
     for (const t of S.tasks.filter((t) => t.status === "stuck")) rows.push(`<div>Task ${t.num} needs your decision. <button data-act="task" data-id="${t.id}">Look at it</button></div>`);
     for (const q of S.questions.filter((q) => q.status === "human")) rows.push(`<div>Question ${q.num} from ${esc(byId(q.asker_id)?.name)} needs your answer.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
-    if (p.phase === "building") for (const t of S.tasks.filter((t) => t.status === "review" && !t.reviewer_id))
+    if (p.phase === "building") for (const t of S.tasks.filter((t) => t.status === "review" && !t.reviewer_id && !t.blocked))
       rows.push(`<div>No other agent can review task ${t.num}${S.agents.some((a) => a.out === "short" && a.id !== t.owner_id) ? ` until ${clockAt(Math.min(...S.agents.filter((a) => a.out === "short" && a.id !== t.owner_id).map((a) => a.back)))}, when a 5-hour limit resets` : ""}. <button data-act="task" data-id="${t.id}">Review it yourself</button></div>`);
+    for (const f of S.followups.filter((f) => f.status === "human")) rows.push(`<div>${esc(byId(f.agent_id)?.name || "An agent")} thinks the task list has to change after task ${f.task_num}.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
     for (const r of S.passes.filter((r) => r.status === "human" || !r.reviewer_id)) rows.push(`<div>Review ${r.num} needs you.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
     for (const a of S.agents.filter((a) => S.auto.running.includes(a.id) && a.state === "working")) delete localStorage[`hide-${a.id}`];      // it works again, so the next problem is news
     for (const a of S.agents.filter((a) => (itself(a) || byHand(a)) && S.auto.problems[a.id] && !dismissed(a.id))) rows.push(`<div>${esc(a.name)} isn't running: ${esc(S.auto.problems[a.id])} You can also paste its start message into its app yourself. ${installing(a.id)}<button data-act="try-again" data-id="${a.id}">Try again</button> <button data-act="paste-instead" data-id="${a.id}">Switch ${esc(a.name)} to pasting</button>${S.auto.missing?.[a.id] ? "" : ` <button data-act="agent-log" data-id="${a.id}">See its log</button>`} <button class="plain" data-act="dismiss" data-id="${a.id}">Dismiss</button></div>`);
@@ -508,6 +509,15 @@ function drawWork() {
       <div class="row">${mine ? `<button class="primary" data-act="pass-ok" data-id="${r.id}">I checked it, it's fine</button>` : ""}<button data-act="pass-skip" data-id="${r.id}">Skip this review</button>
       <select data-pass="${r.id}" id="pass-${r.id}" aria-label="Who does review ${r.num}">${rev && !mine ? "" : '<option value="">Give it to...</option>'}${options(S.agents.filter((a) => a.joined_at).map((a) => [a.id, a.name]), mine ? "" : r.reviewer_id)}</select></div></div>`);
   }
+  for (const f of S.followups) {
+    const g = byId(f.agent_id), name = esc(g?.name || "An agent"), nums = f.items.map((i) => i.num).join(", ");
+    if (f.status === "open") { parts.push(`<div class="card"><h3>Looking at what task ${f.task_num} changes</h3><p>${g ? who(g) : name} corrected task ${f.root} and says what that means for task ${nums}.</p></div>`); continue; }
+    const list = [...f.plan.drop.map((n) => `<li><strong>Drop task ${n}:</strong> ${esc(S.tasks.find((t) => t.num === n)?.title)}</li>`),
+      ...f.plan.change.filter((c) => !f.plan.drop.includes(c.num)).map((c) => `<li><strong>Change task ${c.num}:</strong> ${esc(c.title)}<p class="text">${esc(c.details)}</p><p class="small muted">Files: ${esc(c.files.join(", ")) || "its agent works that out"}. Difficulty: ${esc(c.difficulty)}.</p>${c.was !== c.details ? `<details><summary>What it asks now</summary><p class="text">${esc(c.was)}</p></details>` : ""}</li>`),
+      ...f.plan.add.map((c) => `<li><strong>Add a task:</strong> ${esc(c.title)}<p class="text">${esc(c.details)}</p><p class="small muted">Files: ${esc(c.files.join(", "))}. Difficulty: ${esc(c.difficulty)}.${c.after.length ? ` After task ${c.after.join(", ")}.` : ""}</p></li>`)];
+    parts.push(`<div class="card call"><h2>Change the task list?</h2><p>${name} corrected task ${f.root} in task ${f.task_num} and suggests this:</p>${f.note ? `<p class="text">${esc(f.note)}</p>` : ""}<ul>${list.join("")}</ul>
+      <div class="row"><button class="primary" data-act="list-ok" data-id="${f.id}">Change the tasks</button><button data-act="list-keep" data-id="${f.id}">Leave them as they are</button></div></div>`);
+  }
   const groups = [["Needs you", ["stuck"]], ["Declined, another agent is asked", ["refused"]], ["Being built", ["doing", "changes", "testing"]], ["Being checked", ["review"]], ["Up next", ["todo"]], ["Proposed tasks", ["planned"]], ["Finished", ["done"]], ["Undone", ["undone"]]];
   if (p.phase === "building" || p.phase === "finished") parts.push('<div class="head"><h2>Tasks</h2><div class="row">' + prefer("prefer-tasks") + '<button class="btn-add" data-act="add-task">Add task</button></div></div>');
   for (const [title, states] of groups) {
@@ -521,7 +531,7 @@ function drawWork() {
 const STATES = { planned: ["", ""], todo: ["Ready", ""], doing: ["Working", "go"], changes: ["Fixing", "go"], testing: ["Running tests", "go"], review: ["In review", "go"], stuck: ["Needs you", "call"], refused: ["Declined", ""], done: ["Done", ""], undone: ["Undone", ""] };
 function taskRow(t) {
   const [label, cls] = STATES[t.status], rev = byId(t.reviewer_id);
-  return `<button class="task" data-act="task" data-id="${t.id}"><span class="num">${t.num}</span><span class="title">${esc(t.title)}</span><span class="state ${cls}">${t.blocked ? "Waiting" : t.status === "done" && !t.checked ? "Done, not checked yet" : label}</span>
+  return `<button class="task" data-act="task" data-id="${t.id}"><span class="num">${t.num}</span><span class="title">${esc(t.title)}</span><span class="state ${cls}">${t.blocked ? "Waiting" : t.status === "done" && !t.checked ? "Done, not checked yet" : t.recheck && t.status === "review" ? "Checking again" : label}</span>
     <span class="sub">${who(byId(t.owner_id))}${t.status === "review" && rev ? `, checked by ${who(rev)}` : ""}${t.status === "refused" ? ` declined it, ${who(byId(t.asked_id))} is asked` : ""}${t.blocked ? `, ${esc(t.blocked)}` : ""}${t.status === "planned" ? `, ${t.difficulty}${t.risky ? ", risky" : ""}` : ""}<br>${esc(t.files.join(", "))}</span></button>`;
 }
 
@@ -1671,10 +1681,10 @@ const DIALOGS = {
 
   task: (id) => {
     const t = S.tasks.find((t) => t.id === id); if (!t) return null;
-    const owner = byId(t.owner_id), can = ["planned", "todo", "doing", "changes", "stuck", "refused"].includes(t.status), declined = t.status === "stuck" && t.refusals?.length > 0, judge = ["review", "stuck"].includes(t.status) && !declined;
+    const owner = byId(t.owner_id), can = ["planned", "todo", "doing", "changes", "stuck", "refused"].includes(t.status) && !t.recheck, declined = t.status === "stuck" && t.refusals?.length > 0, judge = ["review", "stuck"].includes(t.status) && !declined;
     const diff = t.diff && t.diff.split("\n").slice(0, 3000).map((l) => `<span class="${/^(---|\+\+\+|@@)/.test(l) ? "h" : l[0] === "+" ? "a" : l[0] === "-" ? "d" : ""}">${esc(l) || " "}</span>`).join("");
     return `<div class="stack"><h2>${t.num}. ${esc(t.title)}</h2>
-      <p class="muted">${t.blocked ? "Waiting" : STATES[t.status][0] || "Proposed"}, ${t.guess ? "difficulty not judged yet" : t.difficulty}${t.risky ? ", risky" : ""}${t.after.length ? `, after task ${t.after.join(", ")}` : ""}</p>
+      <p class="muted">${t.blocked ? `${t.blocked[0].toUpperCase()}${esc(t.blocked.slice(1))}` : t.recheck && t.status === "review" ? "Being checked again" : STATES[t.status][0] || "Proposed"}, ${t.guess ? "difficulty not judged yet" : t.difficulty}${t.risky ? ", risky" : ""}${t.after.length ? `, after task ${t.after.join(", ")}` : ""}</p>
       ${t.needs.length ? `<p class="small muted">Needs someone who can ${esc(t.needs.join(" and "))}.${t.simple ? " That didn't work, so this is a simple version." : owner && !t.needs.every((n) => owner.can.some((c) => c.toLowerCase() === n.toLowerCase())) ? ` ${esc(owner.name)} can't, so it makes a simple version.` : ""}</p>` : ""}
       ${t.status === "stuck" ? `<div class="card call"><strong>Why it needs you</strong><p class="text">${esc(t.note)}</p>${declined ? `<p>Give it to someone else:</p><div class="row">${S.agents.filter((a) => a.id !== t.owner_id && !t.refusals.some((r) => r.name === a.name)).map((a) => `<button data-act="hand" data-id="${id}" data-agent="${a.id}">${esc(a.name)}</button>`).join("") || '<span class="muted">No other agent is left.</span>'}</div>` : ""}</div>` : ""}
       ${t.status === "refused" ? `<div class="card"><strong>Declined</strong><p class="text">${esc(t.note)}</p><p class="small muted">${who(byId(t.asked_id))} is asked whether it can take it, or whether you should look first.</p></div>` : ""}
@@ -1685,7 +1695,8 @@ const DIALOGS = {
         <details><summary>Correct the model</summary><div class="row"><input id="ran-${id}" data-draft="d-ran" aria-label="The model that did it" placeholder="Opus 5.6"><button data-act="ran-model" data-id="${id}">Save</button></div></details></div>` : ""}
       ${t.sent_at || t.helpers.length ? `<div><h3>Helpers</h3>${t.helpers.length ? `<ul>${t.helpers.map((h) => `<li>${ranOn(h.model, h.seen ? "app" : "", h.effort, "") || "Unknown model"}: ${esc(h.job || "its job is not known")}<div class="small muted">${h.told ? h.seen ? "Its app confirms this." : `${esc(h.agent)} said this.` : `${esc(h.agent)} didn't say so. Its app showed it.`}</div></li>`).join("")}</ul>` : '<p class="muted">None were reported.</p>'}</div>` : ""}
       ${t.status === "review" ? `<div><h3>Checked by</h3><select data-task-reviewer="${id}" id="reviewer-${id}" aria-label="Checked by">${t.reviewer_id ? "" : '<option value="">Nobody yet</option>'}${options(S.agents.filter((a) => a.id !== t.owner_id).map((a) => [a.id, a.name]), t.reviewer_id)}</select>${t.review_why ? `<p class="small muted">Why: ${esc(t.review_why)}</p>` : ""}${t.check_why ? `<p class="small muted">Checked straight away because ${esc(t.check_why)}.</p>` : ""}</div>` : ""}
-      ${t.status === "done" ? `<p class="small muted">${t.fix_num ? `A review found mistakes, so task ${t.fix_num} fixes them.` : t.checked ? "" : "Another agent will check it in the next review."}</p>` : ""}
+      ${t.status === "done" ? `<p class="small muted">${t.fix_num ? `Task ${t.fix_num} ${S.tasks.find((x) => x.num === t.fix_num)?.status === "done" ? "corrected" : "corrects"} this one.` : t.checked ? "" : "Another agent will check it in the next review."}</p>` : ""}
+      ${t.recheck ? `<p class="text">${esc(t.recheck.why)}</p>` : ""}${t.since ? `<div><h3>Changed since it was handed in</h3><p class="text">${esc(t.since)}</p></div>` : ""}
       ${t.progress && t.status !== "done" ? `<div><h3>Progress</h3><p class="text">${esc(t.progress)} <span class="muted small">${ago(t.progress_at)}</span></p></div>` : ""}
       ${["doing", "changes"].includes(t.status) && owner ? `<div><button data-act="ask-update" data-id="${id}">Ask ${esc(owner.name)} for an update</button></div>` : ""}
       ${t.status === "changes" && t.note ? `<div><h3>What came back</h3><p class="text">${esc(t.note)}</p></div>` : ""}
@@ -1693,13 +1704,16 @@ const DIALOGS = {
       ${t.tests ? `<div><h3>Tests ${t.tests_ok ? "passed" : "failed"}</h3><pre><span>${esc(t.tests)}</span></pre></div>` : ""}
       ${t.strays.length ? `<div><h3>Also changed, outside this task</h3><p class="text">${esc(t.strays.join(", "))}</p></div>` : ""}${diff ? `<div><h3>Changes</h3><pre tabindex="0">${diff}</pre></div>` : ""}
       ${judge ? `<div class="stack"><label class="field"><span>Your note</span><textarea ${draftAttr("d-note")} rows="2" placeholder="Needed if you send it back"></textarea></label><div class="row"><button class="primary" data-act="approve" data-id="${id}">Approve</button><button data-act="back" data-id="${id}">Send back</button></div></div>` : ""}
+      ${t.status === "done" ? `<details data-fold="again"${folded("again", false) ? " open" : ""}><summary>Check again</summary><div class="stack"><p class="small muted">Tasks that build on this one wait until the check is finished. A mistake becomes a new task, and its agent then says which later tasks it affects.</p>
+        <textarea ${draftAttr("d-look")} rows="2" aria-label="What to look at" placeholder="Optional: what to look at"></textarea>
+        <div class="row"><select ${draftAttr("d-again")} aria-label="Who checks it">${options([["", "Let Swampnet choose"], ...S.agents.filter((a) => a.joined_at && a.id !== t.owner_id).map((a) => [a.id, a.name])])}</select><button data-act="recheck" data-id="${id}">Check again</button></div></div></details>` : ""}
       ${undoing && undoing.id === id ? `<div class="card call"><h3>Some files can't simply be put back</h3>
         ${undoing.later.map((x) => `<p><code>${esc(x.path)}</code> was changed again ${x.tasks.length ? `by task ${x.tasks.join(", ")}` : "outside Swampnet's tasks"}.</p>`).join("")}
         ${undoing.lost.length ? `<p>There was no room to save these before the task, so they stay as they are: ${undoing.lost.map((x) => `<code>${esc(x)}</code>`).join(", ")}</p>` : ""}
         <div class="row">${undoing.ready ? `<button data-act="undo" data-id="${id}" data-mode="safe">Undo only the other ${plural(undoing.ready, "file")}</button>` : ""}${undoing.later.length ? `<button class="danger" data-act="undo" data-id="${id}" data-mode="all">Undo all, and lose the later changes too</button>` : ""}</div></div>`
         : t.saved && ["done", "review", "stuck", "doing", "changes"].includes(t.status) ? `<div><button data-act="undo" data-id="${id}">Undo this task</button><p class="small muted">Puts back ${t.status === "done" ? plural(t.saved, "file") : "its files"} as they were before the task. Nothing else changes, and you can put the changes back.</p></div>` : ""}
       ${t.status === "undone" ? `<div class="stack"><label class="field"><span>Your note</span><textarea ${draftAttr("d-note")} rows="2" placeholder="Optional: what to do differently"></textarea></label><div class="row"><button data-act="again" data-id="${id}">Have it done again</button>${t.saved ? `<button data-act="redo" data-id="${id}">Put the changes back</button>` : ""}</div></div>` : ""}
-      <div class="row dialog-foot"><button class="plain" data-act="close">Close</button>${!["done", "undone"].includes(t.status) ? `<button class="plain danger" data-act="drop" data-id="${id}" style="margin-left:auto">Drop this task</button>` : ""}</div></div>`;
+      <div class="row dialog-foot"><button class="plain" data-act="close">Close</button>${!["done", "undone"].includes(t.status) && !t.recheck ? `<button class="plain danger" data-act="drop" data-id="${id}" style="margin-left:auto">Drop this task</button>` : ""}</div></div>`;
   },
 };
 function drawDialog() {
@@ -1944,6 +1958,9 @@ const ACTS = {
   again: async (id) => { if (await send("again", { id: +id, note: drafts["d-note"] || "" })) close(); },
   handover: async () => { const r = await send("handover", { project: current }); if (r) toast(`Wrote ${r.name} in the project folder.`); },
   "has-reset": async (id) => { if (await send("reset_account", { id: +id })) toast("Its limits are set to 100%."); },
+  recheck: async (id) => { if (await send("recheck", { id: +id, agent: +drafts["d-again"] || null, note: drafts["d-look"] || "" })) { close(); toast("It will be checked again."); } },
+  "list-ok": async (id) => { if (await send("followup", { id: +id, ok: true })) toast("The task list is changed."); },
+  "list-keep": (id) => send("followup", { id: +id, ok: false }),
   "pass-ok": (id) => send("pass", { id: +id, do: "approve" }),
   "pass-skip": (id) => send("pass", { id: +id, do: "skip" }),
   "bring-back": async (id) => {

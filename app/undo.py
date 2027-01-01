@@ -160,6 +160,8 @@ class Undo:
 
     def _save_after(self, p, t):
         """Note what the task's files look like now. Returns the ones it changed."""
+        if t["recheck"]:                     # it was finished before, and that was noted then
+            return [r["path"] for r in self._changed(t)]
         before, now, scope = json.loads(t["baseline"]), self._walk(p), json.loads(t["files"])
         paths = {f for f in files.compare(before, now) if any(files.matches(f, s) for s in scope)}
         paths -= {n for n in handover.NAMES if handover.ours(p["folder"], n)}
@@ -258,7 +260,7 @@ class Undo:
             self.db.execute("DELETE FROM saved WHERE task_id=? AND path=?", (t["id"], path))
         self._settle_baselines(p, [r["path"] for r in chosen])
         self._set("tasks", t["id"], status="undone", undone_at=time.time(), done_at=t["done_at"] or time.time(), checked=1,
-                  pass_id=None, reviewer_id=None, baseline="{}")
+                  pass_id=None, reviewer_id=None, baseline="{}", recheck="", early="")
         if owner:
             self._result(t, owner, undone=1)
         self._post(p["id"], self.human, f"{self.human} undid task {t['num']}: {t['title']}"
@@ -302,7 +304,7 @@ class Undo:
         note = str(d.get("note", "")).strip()
         self.db.execute("DELETE FROM saved WHERE task_id=?", (t["id"],))
         self._set("tasks", t["id"], status="todo", undone_at=None, done_at=None, started_at=None, sent_at=None, rejections=0, diff="", summary="",
-                  tests="", tests_ok=None, strays="[]", progress="", progress_at=None, check_now=1, fix_num=None,
+                  tests="", tests_ok=None, strays="[]", progress="", progress_at=None, check_now=1, fix_num=None, since="", reopened=0,
                   note="An earlier try was undone, so start afresh." + (f" {note}" if note else ""))
         self._set("projects", p["id"], phase="building")
         self._post(p["id"], self.human, f"{self.human} wants task {t['num']} done again: {t['title']}", kind="event")

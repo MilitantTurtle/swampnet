@@ -289,10 +289,10 @@ class Results(base.Project):
         self.assertEqual(fix["owner_id"], self.id("qwen"))
         self.assertIn("needs a comment", fix["details"])
         self.assertEqual([(r["verdict"]) for r in s["reviews"]], ["reject", "approve", "approve"])
+        self.do("qwen", 5, path="src/f2.py", text="v = 22  # yes\n")          # fixes go first, because other tasks wait for them
+        self.assertEqual(self.task(5)["status"], "review")
         self.do("qwen", 4)
         self.assertIn("risky", self.task(4)["check_why"])
-        self.do("qwen", 5, path="src/f2.py", text="v = 22  # yes\n")
-        self.assertEqual(self.task(5)["status"], "review")
 
     def sent_back(self):
         """Claude's task, sent back by the agent that checks it. Returns that agent."""

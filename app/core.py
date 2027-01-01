@@ -14,12 +14,13 @@ import subprocess
 import threading
 import time
 
-from . import checks, files, handover, routing, skills, sync, undo, usage, who
+from . import checks, files, handover, recheck, routing, skills, sync, undo, usage, who
 from .checks import Checks, model_of
 from .estimate import REVIEW, WRITING, Estimate
 from .files import Oops
 from .places import Places
 from .projects import Projects
+from .recheck import Recheck
 from .rules import MOST, Rules
 from .speed import Speed
 from .sync import Sync
@@ -65,7 +66,7 @@ CREATE TABLE IF NOT EXISTS reviews(
   id INTEGER PRIMARY KEY, project_id INTEGER, task_id INTEGER, reviewer TEXT, author TEXT,
   reviewer_family TEXT, author_family TEXT, verdict TEXT, notes TEXT, at REAL);
 CREATE INDEX IF NOT EXISTS msg_project ON messages(project_id, id);
-""" + undo.SCHEMA + checks.SCHEMA + sync.SCHEMA + who.SCHEMA
+""" + undo.SCHEMA + checks.SCHEMA + sync.SCHEMA + who.SCHEMA + recheck.SCHEMA
 
 # Added since the first version, so older databases get them too.
 COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents", "machine", "TEXT"), ("agents", "out", "INTEGER DEFAULT 0"),
@@ -109,7 +110,8 @@ COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents
            ("accounts", "stop_at", "REAL"), ("projects", "review_every", "INTEGER DEFAULT 4"), ("projects", "handover", "INTEGER DEFAULT 1"),
            ("tasks", "checked", "INTEGER DEFAULT 1"), ("tasks", "check_now", "INTEGER DEFAULT 0"), ("tasks", "check_why", "TEXT DEFAULT ''"),
            ("tasks", "pass_id", "INTEGER"), ("tasks", "fix_num", "INTEGER"), ("tasks", "undone_at", "REAL"),
-           ("reviews", "author_model", "TEXT DEFAULT ''"), ("reviews", "reviewer_model", "TEXT DEFAULT ''"), ("reviews", "overruled", "INTEGER DEFAULT 0")]
+           ("reviews", "author_model", "TEXT DEFAULT ''"), ("reviews", "reviewer_model", "TEXT DEFAULT ''"), ("reviews", "overruled", "INTEGER DEFAULT 0"),
+           *recheck.COLUMNS]
 
 FAMILIES = {   # defaults offered when an agent is added; everything can be changed
     "claude": dict(strength=5, cost="high", wake="self"),
@@ -203,7 +205,7 @@ def _ago(at):
     return "just now" if mins < 1 else f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago"
 
 
-class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
+class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
     def __init__(self, db_path, command="python swamp.py", human="You", wait_seconds=30, preferences_path=None):
         self.command, self.human, self.wait_seconds = command, human, wait_seconds
         self.preferences_path = preferences_path
@@ -220,6 +222,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self.left, self.answered_at = {}, {}       # when an agent last ended such a call; when a project last got an answer about its plan
         self.began, self.goal_at = time.time(), {}  # when Swampnet started; when each project got its goal
         self.handed_at = {}                        # task_id -> when it last got another owner, or went back to its own
+        self.held_at = {}                          # task_id -> when its review was last seen waiting for other tasks
         self.hung_warned = {}                      # (agent_id, task_id) -> last_active already warned about
         self.stopped_at = {}                       # agent_id -> time next() returned STOP to a watcher
         self.no_vision = set()                     # agent ids that hit an image-input error at runtime
@@ -232,6 +235,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 if column == "runs_on":            # before this, Launchpad's agents were told by their family
                     self.db.execute("UPDATE agents SET runs_on=? WHERE family IN ('qwen','dory') AND cost='free' AND model NOT LIKE ?",
                                     (LAUNCHPAD_RUN, OPENROUTER + "%"))
+                    self.db.commit()
+                if column == "fixes":              # fixes that are still open when this version is installed
+                    self.db.execute("UPDATE tasks SET fixes=(SELECT MIN(o.num) FROM tasks o WHERE o.project_id=tasks.project_id AND o.fix_num=tasks.num)")
                     self.db.commit()
                 if column == "member_id":
                     self._first_team()
@@ -884,6 +890,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         if p["phase"] == "building":
             self._find_owners(p)
             self._settle_questions(p)
+            self._settle_again(p)
             self._assign_reviews(p)
             self._assign_pass(p)
             self._chase_opinions(p)
@@ -1123,18 +1130,21 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         q = self._open_question(a, p)
         if q:
             return f"question {q['num']} {q['status']} {q['turn']}"
+        f = self._followup_for(a, p)
+        if f:
+            return f"effects of task {f['task_num']}"
         r = self._open_pass(p)
         if r and r["reviewer_id"] == a["id"] and r["status"] == "open":
             return f"review R{r['num']}"
         t = self._asked_about(a, p)
         if t:
             return f"declined task {t['num']}"
-        t = self._one("SELECT * FROM tasks WHERE project_id=? AND ((reviewer_id=? AND status='review') OR "
-                      "(owner_id=? AND status IN ('changes','doing'))) ORDER BY num", p["id"], a["id"], a["id"])
+        t = min(self._reviews_for(a, p) + self._all("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status IN ('changes','doing')",
+                                                    p["id"], a["id"]), key=lambda t: t["num"], default=None)
         if not t:
-            t = next((c for c in self._all("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status='todo' ORDER BY num",
+            t = next((c for c in self._all("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status='todo' ORDER BY fixes IS NULL, num",
                                            p["id"], a["id"]) if not self._blocked_by(p, c) and self._saved_ahead(p, c)), None)
-        return f"task {t['num']} {t['status']} {t['rejections']} {t['sent_at'] or 0:.0f}" if t else ""
+        return f"task {t['num']} {t['status']} {t['rejections']} {self._asked_again(t):.0f}" if t else ""
 
     def _do_watching(self, a, p, args):
         """A watcher opened, or (with a second argument) is about to start the agent's
@@ -1362,9 +1372,12 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         q = self._open_question(a, p)
         if q:
             return self._question_text(a, q)
-        r = self._one("SELECT * FROM tasks WHERE project_id=? AND reviewer_id=? AND status='review' ORDER BY sent_at", p["id"], a["id"])
+        f = self._followup_for(a, p)
+        if f:
+            return self._followup_text(a, p, f)
+        r = next(iter(self._reviews_for(a, p)), None)
         if r:
-            return self._review_text(a, p, r)
+            return self._recheck_text(a, p, r) if r["recheck"] else self._review_text(a, p, r)
         r = self._open_pass(p)
         if r and r["reviewer_id"] == a["id"] and r["status"] == "open":
             return self._pass_text(a, p, r)
@@ -1374,7 +1387,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         t = self._one("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status IN ('changes','doing') "
                       "ORDER BY status, num", p["id"], a["id"])
         if not t:
-            for c in self._all("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status='todo' ORDER BY num", p["id"], a["id"]):
+            # other tasks wait for fixes, so those go first
+            for c in self._all("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status='todo' ORDER BY fixes IS NULL, num", p["id"], a["id"]):
                 if not self._blocked_by(p, c) and self._saved_ahead(p, c):
                     t = self._start(a, p, c)
                     break
@@ -1384,14 +1398,21 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         """(reason, blocking task or None) while a task can't start yet, or None when it can."""
         if t["id"] in self.saving:
             return "waiting until its big files are saved, so it can be undone", None
+        held = self._held(p, t)
+        if held:
+            return held
         for n in json.loads(t["after"]):
             d = self._one("SELECT * FROM tasks WHERE project_id=? AND num=?", p["id"], n)
             if d and d["status"] not in ("done", "dropped"):
                 return f"waiting for task {n}" + (", which was undone" if d["status"] == "undone" else ""), d
+        if self._list_waits(p, t):
+            return f"waiting until {self.human} decides about the task list", None
         mine = json.loads(t["files"])
         for o in self._all(f"SELECT * FROM tasks WHERE project_id=? AND id<>? AND status IN ({','.join('?' * len(ACTIVE))})",
                            p["id"], t["id"], *ACTIVE):
             if files.scopes_overlap(mine, json.loads(o["files"])):
+                if t["fixes"] and o["status"] == "review" and self._held(p, o):
+                    continue               # that review waits for fixes, so each would wait for the other
                 return f"waiting for task {o['num']}, which uses the same files", o
         return None
 
@@ -1545,7 +1566,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         by_id = {a["id"]: a for a in agents}
         for t in self._all("SELECT * FROM tasks WHERE project_id=? AND status='review'", p["id"]):
             current = by_id.get(t["reviewer_id"])
-            waited = time.time() - (t["sent_at"] or 0) > REVIEWER_GRACE
+            if self._held(p, t):
+                self.held_at[t["id"]] = time.time()
+            waited = time.time() - max(self._asked_again(t), self.held_at.get(t["id"], 0)) > REVIEWER_GRACE
             if (current and current["id"] != t["owner_id"]           # it may have taken the task over since it last checked it
                     and not self._is_out(current) and (self._awake(current) or not waited)):
                 continue
@@ -1556,6 +1579,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 if current:
                     self._set("tasks", t["id"], reviewer_id=None, review_why="")
                 continue
+            if t["recheck"]:               # better not whoever made the change that it is checked for
+                avoid = json.loads(t["recheck"])["avoid"]
+                ranked.sort(key=lambda r: r[1]["id"] in avoid)
             awake = [r for r in ranked if self._awake(r[1])]
             pick = awake[0] if waited and awake else ranked[0]
             if pick[1]["id"] != t["reviewer_id"]:
@@ -1577,7 +1603,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             text += f"\nTESTS: {'passed' if t['tests_ok'] else 'FAILED, and the author says it is not their fault'}\n"
             if not t["tests_ok"]:
                 text += t["tests"][-1500:] + "\n"
-        text += self._needs_review(t)
+        text += self._since_text(t) + self._needs_review(t)
         strays = json.loads(t["strays"])
         if strays:
             text += "\nCHANGED OUTSIDE THE TASK'S FILES (may be someone else):\n" + "\n".join("- " + s for s in strays[:20]) + "\n"
@@ -1608,14 +1634,17 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
     def _finish(self, p, t, who, notes):
         if t["status"] != "review":            # the human accepted it as it is now
             self._save_after(p, t)
-        self._set("tasks", t["id"], status="done", done_at=time.time(), note=notes, baseline="{}", checked=1)
+        again = t["recheck"]
+        self._set("tasks", t["id"], status="done", done_at=(again and t["done_at"]) or time.time(), note=notes, baseline="{}", checked=1, recheck="", since="", early="")
         self.db.execute("DELETE FROM saved WHERE task_id=? AND before IS after", (t["id"],))
-        self._post(p["id"], who, f"{who} approved task {t['num']}: {t['title']}" + (f"\n{notes}" if notes else ""), kind="event")
+        self._post(p["id"], who, f"{who} {'checked' if again else 'approved'} task {t['num']}{' again, and it is right' if again else ''}: {t['title']}" + (f"\n{notes}" if notes else ""), kind="event")
+        if t["fixes"] and not again:
+            self._after_fix(p, t)
         self._check_finished(p)
 
     def _check_finished(self, p):
         self._maybe_pass(p)
-        if p["phase"] == "building" and not self._open_pass(p) and not self._one(
+        if p["phase"] == "building" and not self._open_pass(p) and not self._followup_open(p) and not self._one(
                 "SELECT 1 FROM tasks WHERE project_id=? AND status NOT IN ('done','dropped','planned','undone')", p["id"]):
             self._set("projects", p["id"], phase="finished")
             self._post(p["id"], "Swampnet", "Every task is finished and checked.", kind="event")
@@ -2150,6 +2179,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             self._close_pass(p, r, a["name"], a["family"], " ".join(args[1:]).strip(), a)
             return self._then_next(a, "Review finished.")
         t, notes = self._reviewing(a, p, args)
+        if self._held(p, t):
+            return self._approve_early(a, p, t, notes)
         self._record(p, t, a["name"], a["family"], "approve", notes, a)
         self._finish(p, t, a["name"], notes)
         return self._then_next(a, "Approved.")
@@ -2162,7 +2193,14 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             return self._pass_reject(a, p, *found, self._text(args[1:], "each mistake and where it is"))
         t, notes = self._reviewing(a, p, args)
         notes = self._text([notes], "each mistake and where it is")
+        fix = None if t["recheck"] else self._being_fixed(p, t)
+        if fix:                            # its author can't work on them at the same time
+            self._set("tasks", t["id"], since=(t["since"] + "\n" if t["since"] else "") + f"{a['name']} found mistakes in it before that: {notes}")
+            return self._then_next(a, f"Saved. Task {fix['num']} is changing the same files now. After that, task {t['num']} is checked again with your notes.")
         self._record(p, t, a["name"], a["family"], "reject", notes, a)
+        if t["recheck"]:
+            self._found_mistakes(p, t, a["name"], notes)
+            return self._then_next(a, "Saved. It will be fixed.")
         times = t["rejections"] + 1
         self._set("tasks", t["id"], rejections=times)
         if times >= MAX_REJECTIONS:
@@ -2477,6 +2515,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         for p in targets:
             self._set("projects", p["id"], paused=int(bool(d["paused"])))
             self._clock_off(project=p["id"])
+            self.db.execute("UPDATE followups SET at=? WHERE project_id=? AND status='open'", (time.time(), p["id"]))    # nobody could answer meanwhile
             self._post(p["id"], self.human, msg, kind="event")
 
     def gui_add_task(self, d):
@@ -2501,6 +2540,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         if not t:
             raise Oops("That task is gone.")
         p, do, note = self._project(t["project_id"]), d["do"], str(d.get("note", "")).strip()
+        if t["recheck"] and do in ("owner", "edit", "pass", "drop"):
+            raise Oops("That task is finished and only being checked again. Approve it, or send it back with what to fix.")
         if do == "owner":
             g = self._agent(d.get("agent"))
             if not g or g["project_id"] != p["id"]:
@@ -2523,9 +2564,10 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             if t["status"] not in ("review", "stuck", "changes"):
                 raise Oops("There is nothing to approve yet.")
             last = self._one("SELECT * FROM reviews WHERE task_id=? ORDER BY id DESC", t["id"])
-            if last and last["verdict"] == "reject" and last["at"] > (t["sent_at"] or 0):     # nothing was changed since
+            if last and last["verdict"] == "reject" and last["at"] > self._asked_again(t):     # nothing was changed since
                 self.db.execute("UPDATE reviews SET overruled=1 WHERE id=?", (last["id"],))
             self._record(p, t, self.human, "you", "approve", note)
+            self._set("tasks", t["id"], reopened=0)
             self._finish(p, t, self.human, note)
         elif do == "back":
             if t["status"] not in ("review", "stuck"):
@@ -2535,6 +2577,13 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             note = self._text([note], "what to fix")
             if t["status"] == "review":
                 self._record(p, t, self.human, "you", "reject", note)
+            if t["recheck"]:
+                self._set("tasks", t["id"], reopened=0)
+                self._found_mistakes(p, t, self.human, note)
+                return
+            fix = self._being_fixed(p, t)
+            if fix:
+                raise Oops(f"Task {fix['num']} is changing the same files now. Wait until it is finished.")
             self._set("tasks", t["id"], rejections=0)
             self._send_back(p, t, self.human, note)
         elif do == "edit":
@@ -2649,7 +2698,8 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             changed = {r["task_id"]: r["n"] for r in self._all("SELECT task_id, COUNT(*) n FROM saved WHERE before IS NOT after GROUP BY 1")}
             for t in tasks:
                 t["saved"] = changed.get(t["id"], 0)
-                t["blocked"] = ((self._blocked_by(p, t) or [""])[0] if t["owner_id"] else "no agent can take it now") if t["status"] == "todo" else ""
+                t["blocked"] = ((self._blocked_by(p, t) or [""])[0] if t["owner_id"] else "no agent can take it now") if t["status"] == "todo" else (self._held(p, t) or [""])[0] if t["status"] == "review" else ""
+                t["recheck"] = json.loads(t["recheck"]) if t["recheck"] else None
                 for k in ("files", "strays", "after", "refusals", "needs"):
                     t[k] = json.loads(t[k])
                 t["helpers"] = helpers.get(t["id"], [])
@@ -2667,6 +2717,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                        answers=self._all("SELECT agent_id,rev,kind,body FROM answers WHERE project_id=? AND round=?", pid, p["round"]),
                        passes=[dict(r, tasks=[t["num"] for t in self._pass_tasks(r)]) for r in
                                self._all("SELECT * FROM passes WHERE project_id=? AND status IN ('open','human')", pid)],
+                       followups=self._followups(pid),
                        scoreboard=self.scoreboard(),
                        reviews=self._all("SELECT * FROM reviews WHERE project_id=? ORDER BY id", pid),
                        pairings=self._all("SELECT reviewer_family, author_family, COUNT(*) total, SUM(verdict='reject') caught "

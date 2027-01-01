@@ -143,8 +143,9 @@ class Checks:
             r = None
         if r or p["phase"] != "building":
             return
-        waiting = self._all("SELECT id FROM tasks WHERE project_id=? AND status='done' AND checked=0 AND pass_id IS NULL", p["id"])
-        busy = self._one("SELECT 1 FROM tasks WHERE project_id=? AND status NOT IN ('done','dropped','planned','undone')", p["id"])
+        waiting = self._all("SELECT * FROM tasks WHERE project_id=? AND status='done' AND checked=0 AND pass_id IS NULL", p["id"])
+        waiting = [t for t in waiting if not self._held(p, t)]
+        busy = self._followup_open(p) or self._one("SELECT 1 FROM tasks WHERE project_id=? AND status NOT IN ('done','dropped','planned','undone')", p["id"])
         if not waiting or (busy and (not p["review_every"] or len(waiting) < p["review_every"])):
             return
         num = self._one("SELECT COALESCE(MAX(num),0)+1 n FROM passes WHERE project_id=?", p["id"])["n"]
@@ -196,6 +197,7 @@ class Checks:
         for t in tasks:
             author = self._agent(t["owner_id"])
             rows.append(f"TASK {t['num']}: {t['title']} (by {author['name'] if author else '?'})\nAsked: {t['details'][:700]}\nDone: {t['summary'][:400]}"
+                        + (f"\nChanged since then: {t['since']}" if t["since"] else "")
                         + (f"\nReported already: see task {t['fix_num']}" if t["fix_num"] else ""))
         diff = self._pass_diff(p, tasks) or "(no file changes)"
         if len(diff) > DIFF_LIMIT:
@@ -227,15 +229,7 @@ class Checks:
             self._set("tasks", fix["id"], details=fix["details"] + f"\nAlso: {notes}")
         else:
             self._record(p, t, a["name"], a["family"], "reject", notes, a)
-            num = self._one("SELECT MAX(num)+1 n FROM tasks WHERE project_id=?", p["id"])["n"]
-            author = self._agent(t["owner_id"])
-            job = dict(title=f"Fix: {t['title']}"[:120], details=f"A review found mistakes in task {t['num']}. Fix them:\n{notes}\n\nWhat task {t['num']} was:\n{t['details']}",
-                       files=json.loads(t["files"]), difficulty=t["difficulty"], risky=t["risky"], needs=json.loads(t["needs"]),
-                       owner_id=author["id"] if author and author["joined_at"] and not self._is_out(author) else None)
-            self._add_task(p, num, job, [], "todo", "it wrote the original")
-            self.db.execute("UPDATE tasks SET check_now=1 WHERE project_id=? AND num=?", (p["id"], num))
-            self._set("tasks", t["id"], fix_num=num, checked=1)
-            self._post(p["id"], a["name"], f"{a['name']} found mistakes in task {t['num']}, so task {num} will fix them: {notes}", kind="event")
+            self._found_mistakes(p, t, a["name"], notes)
         return (f"Noted. Report any other task that has mistakes the same way. When you are finished, run:\n"
                 + self._cmd(a, f'approve R{r["num"]} "what you checked"'))
 
@@ -245,17 +239,21 @@ class Checks:
         if own and len(own) == len(tasks):
             raise Oops(f"You did all of this work yourself, so someone else checks it. Run: {self._cmd(agent, 'next')}")
         own = [t for t in own if not t["checked"]]
-        left = [t for t in tasks if not t["checked"] and t not in own]
+        held = [t for t in tasks if agent and not t["checked"] and t not in own and self._held(p, t)]
+        left = [t for t in tasks if not t["checked"] and t not in own + held]
+        for t in held:                             # what it builds on may still change
+            self._set("tasks", t["id"], pass_id=None)
         for t in own:                              # nobody approves its own work, so this waits for the next review
             self._set("tasks", t["id"], pass_id=None)
         for t in left:
             if record:
                 self._record(p, t, who, family, "approve", notes, agent)
-            self._set("tasks", t["id"], checked=1)
+            self._set("tasks", t["id"], checked=1, since="")
         self._set("passes", r["id"], status="done", notes=notes, done_at=time.time())
-        done = f"approved {', '.join('task ' + str(t['num']) for t in left)}" if left else "found mistakes in every task" + (" it checked" if own else "")
+        done = f"approved {', '.join('task ' + str(t['num']) for t in left)}" if left else "found mistakes in every task" + (" it checked" if own or held else "")
         self._post(p["id"], who, f"{who} {'finished review' if record else 'skipped review'} {r['num']}" + (f" and {done}." if record else ".")
                    + (f"\n{who} did task {' and '.join(str(t['num']) for t in own)} itself, so someone else checks that." if own else "")
+                   + (f"\nTask {' and '.join(str(t['num']) for t in held)} will be checked once the work before it is settled." if held else "")
                    + (f"\n{notes}" if notes else ""), kind="event")
         self._check_finished(p)
 

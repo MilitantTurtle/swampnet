@@ -1061,10 +1061,10 @@ def main(argv):
         except (IndexError, OSError, UnicodeDecodeError) as e:
             print(f"Could not read the file after --file: {e}")
             return 1
-    elif cmd == "plan" and args:
+    elif cmd == "plan" and args or cmd == "replan" and args[1:]:
         try:
-            with open(args[0], encoding="utf-8-sig") as f:
-                args = [f.read()]
+            with open(args[-1], encoding="utf-8-sig") as f:
+                args = args[:-1] + [f.read()]
         except (OSError, UnicodeDecodeError) as e:
             print(f"Could not read the plan file: {e}")
             return 1
