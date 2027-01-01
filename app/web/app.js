@@ -411,6 +411,9 @@ function composerWords() {
   const goal = $("say-to").value === "goal";
   $("say").placeholder = goal ? "What should they build?" : "Message the agents";
   $("say-go").textContent = goal ? "Start planning" : "Send";
+  const to = $("say-to").value, busy = goal ? [] : S.agents.filter((a) => a.job && a.hold !== "now" && (to === "all" || a.name === to));      // only then there is something to choose
+  put($("say-when"), options([["now", "Now"], ["task", busy.length === 1 ? `After ${busy[0].job}` : "After the work each is on"]], $("say-when").value || "now"));
+  $("say-when").hidden = !busy.length;
 }
 
 function drawFeed() {
@@ -418,38 +421,42 @@ function drawFeed() {
   const list = S.messages.filter((m) => !quiet || !["event", "output"].includes(m.kind));
   const about = new Map();                   // the newest message about each agent in trouble
   for (const a of S.agents.filter((a) => a.aside || a.trouble)) { const m = list.findLast((m) => m.kind === "alert" && m.body.startsWith(`${a.name} `)); if (m) about.set(m.id, a); }
-  const seenKey = S.agents.map((x) => `${x.id}.${x.read_upto || 0}.${x.state}.${x.hold}.${x.rush}`).join(",") + S.project.paused;
+  const seenKey = S.agents.map((x) => `${x.id}.${x.read_upto || 0}.${x.state}.${x.hold}.${x.rush}.${x.given}`).join(",") + S.project.paused + S.mail.map((r) => `${r.job}${r.read_at || ""}`).join();
   const key = `${S.project.id}:${quiet}:${list.length ? list[list.length - 1].id : 0}:${[...about].map(([id, a]) => `${id}.${mend(a).length}`).join()}:${seenKey}`;
   if (el.dataset.key === key) return;
   const fresh = !el.dataset.key.startsWith(`${S.project.id}:`), low = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   el.dataset.key = key;
   const TAGS = { proposal: "Proposal", objection: "Objection", question: "Question", brief: "Goal", alert: "Problem", output: "From log" };
   const lastSaid = list.findLast((m) => m.sender === S.human && m.kind === "chat");
+  const mail = new Map(S.mail.map((r) => [`${r.message_id}.${r.agent_id}`, r]));
+  const readBy = (m, a) => { const r = mail.get(`${m.id}.${a.id}`); return r ? !!r.read_at : (a.read_upto || 0) >= m.id; };
   /* What can be done about your newest message while it's still news: have it read at once, or pause whoever it asks to wait. */
   const canDo = (m) => {
     if (m !== lastSaid || S.project.paused || S.project.phase === "finished" || S.now - m.at > 1800) return "";
     const to = S.agents.filter((x) => x.joined_at && x.hold !== "now" && (m.recipient === "all" || m.recipient === x.name));
-    const now = to.some((x) => x.wake === "watcher" && x.state === "working" && !x.rush && (x.read_upto || 0) < m.id);
+    const busy = to.filter((x) => x.wake === "watcher" && x.state === "working" && !readBy(m, x)), later = busy.some((x) => mail.get(`${m.id}.${x.id}`)?.job);
     const wait = to.length && /\b(wait|pause|hold (on|off|everyone|everything)|stop (work|for now|until))/i.test(m.body);
-    return (now ? ` <button class="link" data-act="send-now" data-id="${esc(m.recipient)}" title="Interrupts the work, so that this is read now">Send now</button>` : "")
+    return (busy.length ? ` <button class="link" data-act="send-now" data-id="${esc(m.recipient)}" title="${later ? "It doesn't wait for the work to be finished" : "Stops what it's doing, so that this is read at once"}">${later ? "Send now" : "Interrupt now"}</button>` : "")
       + (wait ? ` <button class="link" data-act="pause-for" data-id="${esc(m.recipient)}">Pause ${m.recipient === "all" ? "everyone" : esc(m.recipient)}</button>` : "");
+  };
+  /* Where a message is that this agent hasn't read yet. */
+  const onItsWay = (m, a) => {
+    const job = mail.get(`${m.id}.${a.id}`)?.job;
+    if (a.hold === "now" || S.project.paused) return "is paused and reads this after you press Resume";
+    if (job) return `reads this after ${job}`;
+    if (a.given >= m.id) return "has this in its conversation and reads it after the step it's on";
+    if (a.rush >= m.id) return "is about to get this";
+    return a.state === "working" ? "reads this at its next step" : "reads this when it starts";
   };
   const readNote = (m) => {
     if (m.sender !== S.human || m.kind !== "chat") return "";
-    if (m.recipient !== "all") {
-      const target = S.agents.find((x) => x.name === m.recipient);
-      if (!target) return "";
-      if ((target.read_upto || 0) >= m.id) return '<div class="msg-state">Read</div>';
-      if (target.hold === "now") return `<div class="msg-state">Queued. ${esc(target.name)} is paused and reads this after you press Resume.</div>`;
-      if (target.rush) return `<div class="msg-state">Sending now. ${esc(target.name)} is being interrupted to read this.</div>`;
-      return `<div class="msg-state">Queued — ${esc(target.name)} will read this at its next step${target.state === "working" ? " (busy right now, don't worry)" : ""}</div>`;
-    }
-    const joined = S.agents.filter((x) => x.joined_at);
-    if (!joined.length) return "";
-    const read = joined.filter((x) => (x.read_upto || 0) >= m.id).length;
-    if (read >= joined.length) return '<div class="msg-state">Read by all</div>';
-    if (read) return `<div class="msg-state">Read by ${read} of ${joined.length} — the rest will see it at their next step</div>`;
-    return `<div class="msg-state">Queued — agents will read this at their next step${joined.some((x) => x.state === "working") ? " (don't worry if they're busy)" : ""}</div>`;
+    const to = S.agents.filter((x) => m.recipient === x.name || m.recipient === "all" && x.joined_at);
+    if (!to.length) return "";
+    const read = to.filter((x) => readBy(m, x)), left = to.filter((x) => !readBy(m, x));
+    const at = Math.max(0, ...read.map((x) => mail.get(`${m.id}.${x.id}`)?.read_at || 0)), when = at ? ` at ${clock(at)}` : "";
+    const say = !left.length ? `Read${to.length > 1 ? " by all" : ""}${when}` : left.length === 1 ? `${read.length ? `Read by ${read.length} of ${to.length}. ` : ""}${esc(left[0].name)} ${onItsWay(m, left[0])}.`
+      : `Read by ${read.length} of ${to.length}. Not yet: ${left.map((x) => esc(x.name)).join(", ")}.`;
+    return `<div class="msg-state"${left.length > 1 ? ` title="${left.map((x) => `${esc(x.name)} ${esc(onItsWay(m, x))}`).join("\n")}"` : ""}>${say}</div>`;
   };
   const noted = (m) => { const note = readNote(m); return note && note.replace(/<\/div>$/, `${canDo(m)}</div>`); };
   el.innerHTML = list.map((m) => {
@@ -1292,7 +1299,7 @@ function appModelRow(k, m) {
 
 const DIALOGS = {
   pause: () => {
-    const busy = S.agents.filter((a) => a.job && a.hold !== "now"), doing = (word) => busy.map((a) => [`${word}-${a.id}`, `${word === "then" ? "When " : ""}${a.name} finishes ${a.job}`]);
+    const p = S.project, busy = S.agents.filter((a) => a.job && a.hold !== "now"), doing = (word) => busy.map((a) => [`${word}-${a.id}`, `${word === "then" ? "When " : ""}${a.name} finishes ${a.job}`]);
     const there = (v) => !v || !v.includes("-") || busy.some((a) => v.endsWith(`-${a.id}`));      // it may finish while this is open
     for (const k of ["d-when", "d-until"]) if (!there(drafts[k])) delete drafts[k];
     const when = drafts["d-when"] || "now", then = when.startsWith("then"), till = then ? "" : drafts["d-until"] || "", other = +(then ? when : till).split("-")[1];
@@ -1302,6 +1309,7 @@ const DIALOGS = {
     ${field("When", `<select name="when" ${draftAttr("d-when")}>${options([["now", "Now"], ["task", "After the work each is on"], ...doing("then")], when)}</select>`)}
     ${then ? "" : field("Until", `<select name="until" ${draftAttr("d-until")}>${options([["", "I press Resume"], ...doing("until")], till)}</select>`)}
     <p class="small muted">They keep their tasks. Agents in Claude Code, Codex, OpenCode or a recent Antigravity go on in the same conversation. Others start again from their saved notes.</p>
+    ${when === "now" && p.handover && busy.length ? `<label class="check"><input type="checkbox" name="note" ${draftAttr("d-note-first")}> Have them save a note for the handover first</label><p class="small muted">Only those in the middle of something are asked. They get up to 3 minutes.</p>` : ""}
     ${closeRow('<button class="primary" autofocus>Pause</button>')}</form>`;
   },
   "new-project": () => `<form data-form="new-project" class="stack"><h2>New project</h2>
@@ -1339,7 +1347,10 @@ const DIALOGS = {
       ${fold("s-share", "Other computers", `<p class="small muted">Agents on other computers normally don't get these. Tick what they should get in this project.</p>` +
         SHARE.map(([k, l, note]) => `<div><label class="check"><input type="checkbox" name="share" value="${k}" ${draftAttr(`d-share-${k}`)}${(p.share || "").split(" ").includes(k) ? " checked" : ""}> ${l}</label><p class="small muted">${note}</p></div>`).join("") +
         `<p class="small muted">When you untick one, its copies are deleted there at the next update, except files that were changed there.</p>`)}
-      ${fold("s-handover", "Handover", `<label class="check"><input type="checkbox" name="handover" ${draftAttr("d-handover")}${p.handover ? " checked" : ""}> Write HANDOVER.md when the project is finished or an agent reaches its usage limit</label>
+      ${fold("s-handover", "Handover", `<label class="check"><input type="checkbox" name="handover" ${draftAttr("d-handover")}${p.handover ? " checked" : ""}> Keep HANDOVER.md in the project folder up to date</label>
+        <p class="small muted">Swampnet writes one marked section in it, with the facts and the agents' notes. Agents don't change the file. If you have a HANDOVER.md already, your own text stays as it is, and a copy of the file is kept first.</p>
+        <label class="check"><input type="checkbox" name="handover_mine" ${draftAttr("d-handover-mine")}${p.handover_mine ? " checked" : ""}> Keep my own HANDOVER.md as it is</label>
+        <p class="small muted">Swampnet then writes HANDOVER-swampnet.md instead.</p>
         <div><button type="button" data-act="handover">Write it now</button></div>`)}
       ${closeRow('<button class="primary">Save</button>').replace('class="row"', 'class="row dialog-foot"')}</form>`;
   },
@@ -2126,7 +2137,7 @@ const ACTS = {
   "save-rules": async () => { if (await send("update_project", { project: current, rules: $("plan-rules").value })) { delete drafts["plan-rules"]; toast("Every agent gets these from now on."); } },
   "ask-update": async (id) => {
     const t = S.tasks.find((t) => t.id === +id), a = byId(t.owner_id);
-    if (await send("say", { project: current, to: a.name, body: `How is task ${t.num} going? Please save a progress note.` })) toast(`Asked. ${a.name} will see it at its next step.`);
+    if (await send("say", { project: current, to: a.name, body: `How is task ${t.num} going? Please save a progress note.` })) toast(`Asked ${a.name}.`);
   },
   approve: async (id) => { if (await send("task", { id: +id, do: "approve", note: drafts["d-note"] || "" })) close(); },
   back: async (id) => { if (await send("task", { id: +id, do: "back", note: drafts["d-note"] || "" })) close(); },
@@ -2191,8 +2202,9 @@ const FORMS = {
   pause: async (f) => {
     const agents = S.agents.filter((a) => f[`who-${a.id}`]).map((a) => a.id), when = f.when.startsWith("then-") ? +f.when.slice(5) : f.when, until = f.until ? +f.until.slice(6) : null;
     if (!agents.length) return toast("Tick who has to wait.");
-    const all = when === "now" && !until && agents.length === S.agents.length;      // this also closes their watchers
-    if (await (all ? send("pause", { project: current, paused: true, one: true }) : send("hold", { project: current, agents, when, until }))) close();
+    const note = !!f.note;
+    const all = when === "now" && !until && !note && agents.length === S.agents.length;      // this also closes their watchers
+    if (await (all ? send("pause", { project: current, paused: true, one: true }) : send("hold", { project: current, agents, when, until, note }))) close();
   },
   model: async (_, f) => { if (await send("model_start", { ...modelFields(f), agent: +f.dataset.id })) close(); },
   "new-project": async (d, f) => {
@@ -2234,7 +2246,7 @@ const FORMS = {
     if (r) { toast(`${r.name} is on your team.`); ACTS.next(); }
   },
   server: async (d) => { const r = await send("local_server", { address: d.address }); if (r) { delete drafts["d-address"]; local = r; drawDialog(); } },
-  "project-settings": async (d, f) => { if (!d.name.trim()) return toast("Give the project a name."); if (await send("update_project", { ...d, project: current, lead_id: +d.lead_id || null, share: new FormData(f).getAll("share"), auto: f.auto.checked, ask_me: f.ask_me.checked, ask_usage: f.ask_usage.checked, handover: f.handover.checked, commands: f.commands.checked, ask_other: +f.ask_other.value, retry: f.retry.checked })) close(); },
+  "project-settings": async (d, f) => { if (!d.name.trim()) return toast("Give the project a name."); if (await send("update_project", { ...d, project: current, lead_id: +d.lead_id || null, share: new FormData(f).getAll("share"), auto: f.auto.checked, ask_me: f.ask_me.checked, ask_usage: f.ask_usage.checked, handover: f.handover.checked, handover_mine: f.handover_mine.checked, commands: f.commands.checked, ask_other: +f.ask_other.value, retry: f.retry.checked })) close(); },
   settings: async (d) => { if (d.preferences.trim() !== S.preferences && !await send("preferences", { text: d.preferences })) return; close(); },
   remote: async (d, f) => { const r = await send("set_remote", { ...d, agents: f.agents.checked, on: true }); if (r) { delete drafts["d-password"]; $("dialog-body")._html = null; S.remote = r; drawDialog(); if (r.url) toast("Other devices can connect now."); } },
   openrouter: async (d) => { if (await send("openrouter_key", { key: d.key })) { delete drafts["d-orkey"]; S.openrouter.on = true; drawDialog(); loadOffers(); } },
@@ -2586,13 +2598,10 @@ async function speak() {
     if (coming()) toast("Waiting for the agents to start...");
     await heard(() => !coming(), 100);
   }
-  if (await send(to === "goal" ? "start_planning" : "say", to === "goal" ? { project: p.id, brief: body } : { project: p.id, to, body })) {
+  if (await send(to === "goal" ? "start_planning" : "say", to === "goal" ? { project: p.id, brief: body } : { project: p.id, to, body, when: $("say-when").hidden ? "now" : $("say-when").value })) {
     delete drafts[`say-${p.id}`];
     if (current === p.id) $("say").value = "";
-    if (to !== "goal") {
-      const busy = to === "all" ? S.agents.some((a) => a.state === "working") : S.agents.some((a) => a.name === to && a.state === "working");
-      if (busy) toast("Sent. It may take a while if the model is busy — it'll read this at its next step.");
-    }
+    $("say-when").value = "now";
   }
   $("say-go").disabled = false;
 }

@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -29,6 +30,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime
 
 HOME = os.path.dirname(os.path.abspath(__file__))
@@ -944,6 +946,124 @@ def lost():
     return RESUMED.is_set() and not GOING.is_set()
 
 
+LIVE = [None]                            # how the app that runs now takes a message in the middle of its work, or None
+
+
+class ClaudeInput:
+    """Claude Code with its input kept open. It reads what comes in there at its next step, and then repeats it on its output.
+    Nothing is running when it reports a result, so then the input is closed and it ends, unless a message has just gone in."""
+    ready = True
+
+    def __init__(self, badge, proc, prompt):
+        self.badge, self.proc, self.lock, self.waiting = badge, proc, threading.Lock(), {}
+        self.give(prompt, None)
+
+    def give(self, text, upto):
+        about = {"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None, "uuid": str(uuid.uuid4())}
+        with self.lock:
+            try:
+                self.proc.stdin.write(json.dumps(about if upto is None else dict(about, priority="next")) + "\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError):
+                return False                 # it has just finished, so it gets this with its next start
+            if upto is not None:
+                self.waiting[about["uuid"]] = upto
+            return True
+
+    def saw(self, event):
+        if event.get("type") == "user" and event.get("uuid") in self.waiting:
+            with self.lock:
+                upto = self.waiting.pop(event["uuid"])
+            read_it(self.badge, upto)
+        elif event.get("type") == "result" and not self.waiting:
+            self.close()
+
+    def check(self):
+        pass                                 # it says so by itself
+
+    def close(self):
+        with self.lock:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+
+
+class OpenCodeServer:
+    """OpenCode 2 works through a server, which can be sent messages for a conversation that is going on. This one is for a single
+    run, and only reachable from this computer, with a password of its own."""
+
+    def __init__(self, badge, exe, folder, env):
+        self.badge, self.url, self.waiting, self.stepped, self.proc = badge, "", {}, 0, None
+        word = secrets.token_urlsafe(24)
+        self.env = dict(env, OPENCODE_PASSWORD=word, OPENCODE_SERVER_PASSWORD=word)
+        self.headers = {"Authorization": "Basic " + base64.b64encode(f"opencode:{word}".encode()).decode(), "Content-Type": "application/json"}
+        try:
+            self.proc = subprocess.Popen([exe, "serve", "--hostname", "127.0.0.1", "--port", "0"], cwd=folder, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError:
+            return
+        RUNNING.append(self.proc)
+        up = threading.Event()
+
+        def listen():
+            for line in self.proc.stdout:
+                m = None if self.url else re.search(r"http://127\.0\.0\.1:\d+", line)
+                if m:
+                    self.url = m[0]
+                    up.set()
+            up.set()
+        threading.Thread(target=listen, daemon=True).start()
+        up.wait(20)
+        if not self.url:
+            self.close()
+
+    @property
+    def ready(self):
+        return bool(self.url and TALK[0])
+
+    def ask(self, path, body=None):
+        req = urllib.request.Request(f"{self.url}/api/session/{TALK[0]}/{path}", json.dumps(body).encode() if body else None, self.headers)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=10) as r:
+            return json.load(r)["data"]
+
+    def give(self, text, upto):
+        try:
+            at = time.time()
+            self.waiting[self.ask("prompt", {"text": text, "delivery": "steer"})["id"]] = (upto, at)
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def saw(self, event):
+        if event.get("type") == "step_start":
+            self.stepped = time.time()
+
+    def check(self):
+        """It has read a message that left the inbox, once it has begun a step since."""
+        late = [i for i, (_, at) in self.waiting.items() if self.stepped > at]
+        try:
+            inbox = {x["id"] for x in self.ask("inbox")} if late else ()
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        for i in late:
+            if i not in inbox:
+                read_it(self.badge, self.waiting.pop(i)[0])
+
+    def close(self):
+        self.url = ""
+        if self.proc:
+            end(self.proc)
+            if self.proc in RUNNING:
+                RUNNING.remove(self.proc)
+            self.proc = None
+
+
+def read_it(badge, upto):
+    print("  (It has read your message.)", flush=True)
+    tell(badge, "ack", upto)
+
+
 def say(text):
     if text.strip():
         SAID[0] = " ".join(text.split())[-240:]
@@ -1047,7 +1167,10 @@ def show(line, badge):
     try:
         event = json.loads(line)
         kind, no = event.get("type"), blocked(event)
-        MIDWAY.clear() if kind == "result" else MIDWAY.set()
+        if kind != "command_lifecycle":      # these also come after the result
+            MIDWAY.clear() if kind == "result" else MIDWAY.set()
+        if LIVE[0]:
+            LIVE[0].saw(event)
         if no is not None:
             stop_blocked(no)
             return
@@ -1105,6 +1228,8 @@ class OpenCodeOutput:
         try:
             event = json.loads(line)
             kind, part = event.get("type"), event.get("part") or {}
+            if LIVE[0]:
+                LIVE[0].saw(event)
             MIDWAY.clear() if kind == "error" else MIDWAY.set()
             if kind != "error":
                 GOING.set()
@@ -1313,9 +1438,10 @@ def ended_by_hand(code):
     return code in (-signal.SIGTERM, -signal.SIGKILL) if os.name != "nt" else code == 1 and MIDWAY.is_set()
 
 
-def run(badge, argv, folder, env, finished=None):
+def run(badge, argv, folder, env, finished=None, live=""):
     """Run the app until it finishes. Returns True if the owner stopped the project meanwhile.
-    `finished` is called when it has done a task and goes on."""
+    `finished` is called when it has done a task and goes on. `live`: the app, if it takes messages in the middle of its work."""
+    env = dict(env, PWD=folder) if "PWD" in env else env      # OpenCode 2 goes by this
     reads = None                             # what turns the app's own report into plain lines
     if "stream-json" in argv and "--settings" in argv:
         reads = AntigravityOutput(badge).show
@@ -1332,10 +1458,27 @@ def run(badge, argv, folder, env, finished=None):
         says = dict(stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
     if codex:                                # that nobody is signed in is only said there
         says = dict(stderr=subprocess.STDOUT)
-    proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, env=env, start_new_session=os.name != "nt",
-                            **dict(dict(stdout=subprocess.PIPE, encoding="utf-8", errors="replace") if reads else {}, **says))
+    LIVE[0], prompt = None, ""
+    if live == "claude":
+        at = argv.index("-p") + 1
+        prompt, argv = argv[at], argv[:at] + argv[at + 1:] + ["--input-format", "stream-json", "--replay-user-messages"]
+        says = dict(stdin=subprocess.PIPE)
+    elif live == "opencode":
+        server = OpenCodeServer(badge, argv[0], folder, env)
+        if server.url:                       # otherwise as usual, and a message then interrupts it
+            LIVE[0], env, at = server, server.env, argv.index("--standalone")
+            argv = argv[:at] + ["--server", server.url] + argv[at + 1:]
+    try:
+        proc = subprocess.Popen(argv, cwd=folder, env=env, start_new_session=os.name != "nt", **dict(dict(stdin=subprocess.DEVNULL),
+                                **dict(dict(stdout=subprocess.PIPE, encoding="utf-8", errors="replace") if reads else {}, **says)))
+    except OSError:
+        if LIVE[0]:
+            LIVE[0].close()
+        raise
     RUNNING.append(proc)
     try:
+        if live == "claude":
+            LIVE[0] = ClaudeInput(badge, proc, prompt)
         if auto and plain:
             threading.Thread(target=pass_on, args=(proc.stderr,), daemon=True).start()
         stopped = follow(badge, proc, reads, auto, finished)
@@ -1360,6 +1503,9 @@ def run(badge, argv, folder, env, finished=None):
         return stopped
     finally:
         RUNNING.remove(proc)
+        if LIVE[0]:
+            LIVE[0].close()
+            LIVE[0] = None
 
 
 def follow(badge, proc, reads, auto=False, finished=None):
@@ -1378,14 +1524,22 @@ def follow(badge, proc, reads, auto=False, finished=None):
                 proc.wait(ASK_EVERY)
                 if reads:
                     reader.join(5)           # its last lines
+                if LIVE[0]:
+                    LIVE[0].check()
                 return False
             except subprocess.TimeoutExpired:
                 pass
             if auto and NO_AUTO.is_set():
                 end(proc)
                 return True
+            live = LIVE[0]
             try:
-                said = call({"badge": badge, "cmd": "running", "args": [int(time.time() - heard[0])] if reads else []}, 10)["text"]
+                if live:
+                    live.check()
+                reply = call({"badge": badge, "cmd": "running", "args": ([int(time.time() - heard[0])] if reads else []) + (["live"] if live and live.ready else [])}, 10)
+                said = reply["text"]
+                if said == "mail" and live and live.give(reply["mail"], reply["upto"]):
+                    print("\nYour message is in its conversation. It reads that after the step it's on.", flush=True)
                 if said == "usage" and finished:
                     threading.Thread(target=finished, daemon=True).start()
                 if said == "stop":
@@ -1468,6 +1622,9 @@ def watch(badge, args):
         argv += antigravity_options(known, args)
         reports = has_commands(known, "login", "usage")
         lists = has_commands(known, "models") and "--model" not in args
+    live = ""                                # can it be sent messages while it works?
+    if args[0] == "claude" and "--input-format" in known and "--replay-user-messages" in known or args[0] == "opencode" and "--standalone" in argv and "--format" in argv:
+        live = args[0]
     print("Watching for work. Waiting costs nothing. Keep this running; press Ctrl+C to stop.", flush=True)
     if allowed["text"]:
         print(allowed["text"], flush=True)
@@ -1556,7 +1713,7 @@ def watch(badge, args):
             if runs:
                 tell(badge, "ran", runs[1], runs[2])
             finished = (lambda: signed_in(badge, exe, True)) if reports and reply.get("usage") else (lambda: codex_usage(badge, exe)) if args[0] == "codex" else None
-            if run(badge, titled + more, place.folder if place else reply["folder"], its_env, finished):
+            if run(badge, titled + more, place.folder if place else reply["folder"], its_env, finished, live):
                 if not (auto and NO_AUTO.is_set()):
                     print("\nStopped from Swampnet. Waiting until it may work again.", flush=True)
                 last = None

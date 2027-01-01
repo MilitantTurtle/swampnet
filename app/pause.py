@@ -45,6 +45,8 @@ class Pause:
 
     def _job_over(self, job):
         """A task counts as finished when it's handed in, also if someone else took it over meanwhile."""
+        if job["kind"] == "note":
+            return self._note_over(job)
         if job["kind"] == "pass":
             r = self._one("SELECT status FROM passes WHERE id=?", job["id"])
             return not r or r["status"] != "open"
@@ -64,6 +66,8 @@ class Pause:
 
     def _release(self, agents):
         for a in agents:
+            if self._owes_note(a):
+                self._drop_request(json.loads(a["hold_job"]))
             self._set("agents", a["id"], hold="", hold_job="", hold_until="")
             self.db.execute("UPDATE followups SET at=? WHERE agent_id=? AND status='open'", (time.time(), a["id"]))     # it couldn't answer meanwhile
 
@@ -81,8 +85,16 @@ class Pause:
             self._bump()
         for a in self._agents(p["id"]):
             if a["hold"] == "after" and self._job_over(json.loads(a["hold_job"])):
+                job, said = json.loads(a["hold_job"]), f"{a['name']} finished {json.loads(a['hold_job'])['text']} and is paused now."
+                if job["kind"] == "note":
+                    self._drop_request(job)
+                    said = f"{a['name']} {'saved a note for the handover' if self._note_came(job) else 'finished ' + job['job']['text']} and is paused now."
+                    if not self._note_came(job) and not self._job_over(job["job"]):
+                        said = f"{a['name']} sent no note for the handover in time, so it's paused without one."
+                        self._add_note(a, p, f"(Swampnet) It was paused while on {job['job']['text']} and sent no note, so check what is half finished.")
                 self._hold(p, [a], a["hold_until"])
-                self._post(p["id"], "Swampnet", f"{a['name']} finished {json.loads(a['hold_job'])['text']} and is paused now.", kind="event")
+                self._handover_soon(p, 0)
+                self._post(p["id"], "Swampnet", said, kind="event")
                 self._bump()
         free = [a for a in self._agents(p["id"]) if a["hold_until"] and self._job_over(json.loads(a["hold_until"]))]
         if free:
@@ -114,7 +126,8 @@ class Pause:
     def gui_hold(self, d):
         """Pause `agents` (ids; everyone when left out).
         `when`: "now", "task" (each after what it is on), or the id of the agent whose work has to be over first.
-        `until`: the id of the agent whose work has to be over before they go on by themselves. Otherwise they wait for release."""
+        `until`: the id of the agent whose work has to be over before they go on by themselves. Otherwise they wait for release.
+        `note`, with "now": those in the middle of something first send a note for the handover, which is written once all are paused."""
         p, when = self._project(d["project"]), d.get("when") or "now"
         who, waits_for = self._chosen(p, d.get("agents")), d.get("until")
         if when not in ("now", "task"):
@@ -136,16 +149,24 @@ class Pause:
                 raise Oops("An agent can't wait for itself. Pick who has to wait.")
             if self._agent(waits_for)["hold"] == "now":
                 raise Oops(f"{self._agent(waits_for)['name']} is paused itself, so they would wait forever.")
-        later = []
+        later, asked = [], []
         for a in who:
-            job = self._job_of(a, p) if when == "task" and a["hold"] != "now" else None
-            if job:
+            if self._owes_note(a):           # pressed again, so it isn't waited for
+                self._drop_request(json.loads(a["hold_job"]))
+            first = when == "now" and d.get("note") and p["handover"] and not p["paused"] and not self._owes_note(a) and a["hold"] != "now" and self._awake(a)
+            job = self._job_of(a, p) if (when == "task" or first) and a["hold"] != "now" else None
+            if job and first:
+                asked.append(a)
+                self._ask_note(p, a, job, until)
+            elif job:
                 later.append(a)
                 self._set("agents", a["id"], hold="after", hold_job=json.dumps(job), hold_until=until)
             else:
                 self._hold(p, [a], until)
-        now = [a["name"] for a in who if a not in later]
-        said = ([f"paused {_and(now)}"] if now else []) + ([f"will pause {_and([a['name'] for a in later])} after the work they're on"] if later else [])
+        now = [a["name"] for a in who if a not in later and a not in asked]
+        self._handover_soon(p, 0)
+        said = ([f"paused {_and(now)}"] if now else []) + ([f"will pause {_and([a['name'] for a in later])} after the work they're on"] if later else []) \
+            + ([f"will pause {_and([a['name'] for a in asked])} after a note for the handover"] if asked else [])
         self._post(p["id"], self.human, f"{self.human} {' and '.join(said)}" + (f", until {json.loads(until)['agent']} finishes {json.loads(until)['text']}" if until else "") + ".", kind="event")
 
     def gui_release(self, d):
@@ -167,8 +188,9 @@ class Pause:
         who = [a for a in self._agents(p["id"], joined=True) if to in ("all", a["name"])]
         if not who:
             raise Oops("Pick who the message is for.")
-        now, fresh, cannot, held = [], [], [], []
+        now, soon, fresh, cannot, held = [], [], [], [], []
         for a in who:
+            waited = self.db.execute("UPDATE mail SET job='' WHERE agent_id=? AND job<>''", (a["id"],)).rowcount      # those left for after its work
             mail = [m for m in self._unread(a) if m["sender"] == self.human]
             if not mail or self.polling.get(a["id"]):      # it has read them, or is waiting and starts by itself
                 continue
@@ -177,9 +199,14 @@ class Pause:
             elif a["wake"] != "watcher":
                 cannot.append(a["name"])
             elif self._awake(a):
-                self._set("agents", a["id"], rush=mail[-1]["id"])
+                if waited:
+                    self._press(p, a, mail[-1]["id"])
+                    soon.append(a["name"])
+                    continue
+                self._set("agents", a["id"], rush=mail[-1]["id"], rush_at=0, rush_n=0)
                 (now if a["talk"] else fresh).append(a["name"])
         said = ([f"{_and(now)} will read it in a few seconds, and carry on in the same conversation."] if now else []) \
+            + ([f"{_and(soon)} gets it now."] if soon else []) \
             + ([f"{_and(fresh)} will read it in a few seconds, and start again from the saved notes."] if fresh else []) \
             + ([f"{_and(held)} will read it after you press Resume."] if held else []) \
             + ([f"{_and(cannot)} can't be interrupted from here, because you started it in its app yourself. It reads this at its next step."] if cannot else [])

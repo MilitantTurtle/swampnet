@@ -258,6 +258,10 @@ abbr.hint { text-decoration: underline dotted; text-underline-offset: 2px; curso
 time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; font-weight: 400; }
 #composer { display: flex; gap: var(--s2); padding: 0 var(--s4) var(--s3); align-items: flex-end; }
 #composer select { width: 172px; flex: none; }
+/* With a choice of when, the message gets a line of its own. */
+#composer:has(#say-when:not([hidden])) { flex-wrap: wrap; }
+#composer:has(#say-when:not([hidden])) textarea { order: -1; flex: 1 0 100%; }
+#composer:has(#say-when:not([hidden])) #say-go { margin-left: auto; }
 #composer textarea { resize: none; max-height: 160px; field-sizing: content; }
 
 #work { padding: var(--s4); display: flex; flex-direction: column; gap: var(--s4); }

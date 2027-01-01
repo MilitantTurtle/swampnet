@@ -137,7 +137,8 @@ class Projects:
                 for table in ("results", "reviews"):         # a later task may get the same number
                     self.db.execute(f"UPDATE {table} SET task_id=? WHERE task_id=?", (low - 1, t["id"]))
             self.db.execute("UPDATE reviews SET project_id=?, notes='' WHERE project_id=?", (TEAM, p["id"]))
-            for table in ("messages", "answers", "questions", "passes", "followups", "tasks", "agents"):
+            self.db.execute("DELETE FROM mail WHERE agent_id IN (SELECT id FROM agents WHERE project_id=?)", (p["id"],))
+            for table in ("messages", "answers", "questions", "passes", "followups", "notes", "tasks", "agents"):
                 self.db.execute(f"DELETE FROM {table} WHERE project_id=?", (p["id"],))
             self.db.execute("DELETE FROM projects WHERE id=?", (p["id"],))
             self.left_out.pop(p["id"], None)

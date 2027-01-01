@@ -14,10 +14,12 @@ import subprocess
 import threading
 import time
 
-from . import checks, files, handover, pause, recheck, refusals, routing, signin, skills, sync, undo, usage, who
+from . import checks, direct, files, handover, notes, pause, recheck, refusals, routing, signin, skills, sync, undo, usage, who
 from .checks import Checks, model_of
 from .estimate import REVIEW, WRITING, Estimate
+from .direct import Direct
 from .files import Oops
+from .notes import Notes
 from .pause import Pause
 from .places import Places
 from .projects import Projects
@@ -69,7 +71,7 @@ CREATE TABLE IF NOT EXISTS reviews(
   id INTEGER PRIMARY KEY, project_id INTEGER, task_id INTEGER, reviewer TEXT, author TEXT,
   reviewer_family TEXT, author_family TEXT, verdict TEXT, notes TEXT, at REAL);
 CREATE INDEX IF NOT EXISTS msg_project ON messages(project_id, id);
-""" + undo.SCHEMA + checks.SCHEMA + sync.SCHEMA + who.SCHEMA + recheck.SCHEMA
+""" + undo.SCHEMA + checks.SCHEMA + sync.SCHEMA + who.SCHEMA + recheck.SCHEMA + direct.SCHEMA + notes.SCHEMA
 
 # Added since the first version, so older databases get them too.
 COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents", "machine", "TEXT"), ("agents", "out", "INTEGER DEFAULT 0"),
@@ -114,7 +116,7 @@ COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents
            ("tasks", "checked", "INTEGER DEFAULT 1"), ("tasks", "check_now", "INTEGER DEFAULT 0"), ("tasks", "check_why", "TEXT DEFAULT ''"),
            ("tasks", "pass_id", "INTEGER"), ("tasks", "fix_num", "INTEGER"), ("tasks", "undone_at", "REAL"),
            ("reviews", "author_model", "TEXT DEFAULT ''"), ("reviews", "reviewer_model", "TEXT DEFAULT ''"), ("reviews", "overruled", "INTEGER DEFAULT 0"),
-           *recheck.COLUMNS, *pause.COLUMNS, *signin.COLUMNS, *refusals.COLUMNS]
+           *recheck.COLUMNS, *direct.COLUMNS, *notes.COLUMNS, *pause.COLUMNS, *signin.COLUMNS, *refusals.COLUMNS]
 
 FAMILIES = {   # defaults offered when an agent is added; everything can be changed
     "claude": dict(strength=5, cost="high", wake="self"),
@@ -208,7 +210,7 @@ def _ago(at):
     return "just now" if mins < 1 else f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago"
 
 
-class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
+class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, SignIn, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
     def __init__(self, db_path, command="python swamp.py", human="You", wait_seconds=30, preferences_path=None):
         self.command, self.human, self.wait_seconds = command, human, wait_seconds
         self.preferences_path = preferences_path
@@ -231,6 +233,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
         self.held_at = {}                          # task_id -> when its review was last seen waiting for other tasks
         self.hung_warned = {}                      # (agent_id, task_id) -> last_active already warned about
         self.stopped_at = {}                       # agent_id -> time next() returned STOP to a watcher
+        self.handover_trouble = {}                 # project_id -> why it couldn't be written, as last said
         self.no_vision = set()                     # agent ids that hit an image-input error at runtime
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -393,8 +396,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             return [a["name"] for a in rows if self._awake(a)]
 
     def _post(self, project_id, sender, body, recipient="all", kind="chat"):
-        self.db.execute("INSERT INTO messages(project_id,sender,recipient,kind,body,at) VALUES(?,?,?,?,?,?)",
-                        (project_id, sender, recipient, kind, body, time.time()))
+        return self.db.execute("INSERT INTO messages(project_id,sender,recipient,kind,body,at) VALUES(?,?,?,?,?,?)",
+                               (project_id, sender, recipient, kind, body, time.time())).lastrowid
 
     def _project(self, pid):
         p = self._one("SELECT * FROM projects WHERE id=?", pid)
@@ -544,8 +547,9 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             with self.lock:
                 a = self._badge(badge)
                 if cmd == "ack":
-                    self.db.execute("UPDATE agents SET read_upto=MAX(read_upto,?) WHERE id=?", (int(args[0]), a["id"]))
+                    self._has_read(a, int(args[0]))
                     self.db.commit()
+                    self._bump()
                     return self._ok("")
                 fn = getattr(self, "_do_" + cmd, None) if cmd.isalpha() else None
                 if not fn:
@@ -570,7 +574,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                                 out["text"] = out["text"].replace(CARRY_ON, "") + "\n\n" + self._mail_text(a, mail) + "\n\n" + self._comes_first(a, self._under_way(a))
                             else:
                                 out["text"] += "\n\n" + self._mail_text(a, mail)
-                            self._set("agents", a["id"], read_upto=mail[-1]["id"])
+                            self._has_read(a, mail[-1]["id"], mail)
                     self.db.commit()
                 except BaseException:
                     self.db.rollback()
@@ -707,6 +711,9 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                         self._tick(p)
                         if self._agent(a["id"])["hold"] == "now":
                             return self._idle(a, f"{self.human} has paused you. What you were working on stays yours.")
+                        if self._owes_note(self._agent(a["id"])):
+                            self.db.commit()
+                            return self._ok(self._note_request(a))
                         question = self._asks_usage(a, p)
                         if question:
                             self.db.commit()
@@ -777,6 +784,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
         out = self._ok("\n\n".join(parts))
         if unread:
             out["ack"] = unread[-1]["id"]
+            self._handed(a, unread)
+            self.db.commit()
         return out
 
     def _idle(self, a, why):
@@ -817,8 +826,9 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
         return text
 
     def _unread(self, a):
-        return self._all("SELECT * FROM messages WHERE project_id=? AND id>? AND sender<>? AND kind IN ('chat','ask') "
-                         "AND recipient IN ('all',?) ORDER BY id", a["project_id"], a["read_upto"], a["name"], a["name"])
+        return self._all("SELECT m.* FROM messages m LEFT JOIN mail r ON r.message_id=m.id AND r.agent_id=? WHERE m.project_id=? AND m.sender<>? "
+                         "AND m.kind IN ('chat','ask') AND m.recipient IN ('all',?) AND CASE WHEN r.late=1 THEN r.job='' AND r.read_at IS NULL "
+                         "ELSE m.id>? END ORDER BY m.id", a["id"], a["project_id"], a["name"], a["name"], a["read_upto"])
 
     def _wakes(self, unread):
         return any(m["recipient"] != "all" or m["sender"] == self.human for m in unread)
@@ -886,11 +896,10 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                 self._bump()
             if self._project(a["project_id"])["paused"] or a["hold"] == "now":
                 return self._ok("stop")
-            if a["rush"]:                      # once, and not if it has read the message meanwhile
-                self._set("agents", a["id"], rush=0)
+            urgent = self._urgent(a, "live" in args[1:])
+            if urgent:
                 self.db.commit()
-                if a["rush"] > a["read_upto"]:
-                    return self._ok("stop")
+                return urgent
             if self.loaded and not self._model_ready(a):        # another model took its place: it must not answer for this one
                 return self._ok("stop")
             # Close a watcher app (e.g. OpenCode stuck on an orphaned PTY child) that never exited after STOP
@@ -914,7 +923,9 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
     def _tick(self, p):
         """Everything that can change by itself. `p` is brought up to date."""
         self._settle_accounts()
+        self._settle_mail(p)
         self._settle_pauses(p)
+        self._handover_when_due(p)
         self._bring_back_due(p)
         self._check_limits(p)
         if p["phase"] in ("proposing", "drafting", "agreeing"):
@@ -1076,29 +1087,6 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                 self._post(p["id"], "Swampnet", f"{g['name']} gets task {t['num']}, which had no agent: {t['title']}", kind="event")
                 self._bump()
 
-    # ---- handover ------------------------------------------------------------
-
-    def _write_handover(self, p, why, asked=False):
-        if not p["handover"] and not asked:
-            return ""
-        agents = self._agents(p["id"])
-        team = [f"- {a['name']}: {model_of(a)}" + (", set aside" if a["aside"] else ", waiting for its account to be signed in" if self._elsewhere(a) or self._lacks(a) else ", at its usage limit" if self._is_out(a) else "") for a in agents if a["joined_at"]]
-        text = handover.build(p, why, self._tasks(p), {a["id"]: a["name"] for a in agents},
-                              self._all("SELECT * FROM questions WHERE project_id=? ORDER BY num", p["id"]), team)
-        try:
-            name = handover.write(p["folder"], text)
-        except OSError as e:
-            if asked:
-                raise Oops(f"Could not write the handover file: {e}")
-            self._post(p["id"], "Swampnet", f"Could not write the handover file: {e}", kind="alert")
-            return ""
-        self._post(p["id"], "Swampnet", f"Wrote {name} in the project folder. A new agent can start from it.", kind="event")
-        return name
-
-    def gui_handover(self, d):
-        p = self._project(d["project"])
-        return {"name": self._write_handover(p, f"{self.human} asked for it.", asked=True)}
-
     def _model_ready(self, a):
         """Launchpad answers with whatever model it has loaded, so a local agent has to wait for its own."""
         now = self.loaded
@@ -1196,7 +1184,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             self._bring_back(a)
         if args[1:]:                       # each start is a new conversation
             self.stopped_at.pop(a["id"], None)
-            self._set("agents", a["id"], rush=0, ctx_used=None, ctx_full=None, ctx_short=0, ran_at=time.time(), heard_at=None)
+            self._rush_again(a)
+            self._set("agents", a["id"], ctx_used=None, ctx_full=None, ctx_short=0, ran_at=time.time(), heard_at=None)
         if args[1:] and from_openrouter(a):
             return json.dumps({"model": a["model"], "context": a["context"], "effort": a["effort"],
                                "via": a["badge"] if self.openrouter_key() and not a["machine"] else ""})
@@ -1524,12 +1513,12 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             text += f"\n\nNOTE FROM {self.human.upper()}:\n{t['note']}"
         if t["progress"]:
             text += f"\n\nYOUR LAST PROGRESS NOTE ({_ago(t['progress_at'])}):\n{t['progress']}"
-        text += self._read_if_needed(p) + self._needs_text(a, t) + self._vision_hint(a, p)
+        text += self._catch_up(a, p) + self._needs_text(a, t) + self._vision_hint(a, p)
         return (text + f"\n\nWHAT TO DO\n{DO_NOW} Check in every 4-5 steps with a short note so you pick up "
                 f"urgent messages from {self.human} and don't lose progress:\n"
                 + self._cmd(a, f'note {n} "what is done and what is left"') + "\nWhen it is finished, run:\n"
                 + self._cmd(a, f'done {n} "what you changed"' + self._who_flags(a)) + self._who_hint(a)
-                + "\nIf you need another file, run:\n" + self._cmd(a, f"grow {n} path/to/file")
+                + self._tell_hint(a, p) + "\nIf you need another file, run:\n" + self._cmd(a, f"grow {n} path/to/file")
                 + "\nTo read recent log output from an agent or task in this project, run:\n" + self._cmd(a, "logs [agent|task]")
                 + "\nIf a design choice affects the others, run:\n" + self._cmd(a, 'suggest "what you want to do and why"')
                 + "\nIf something stops you, run:\n" + self._cmd(a, f'stuck {n} "why"')
@@ -1667,6 +1656,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
         self.db.execute("DELETE FROM saved WHERE task_id=? AND before IS after", (t["id"],))
         self.db.execute("DELETE FROM at_start WHERE task_id=?", (t["id"],))
         self._post(p["id"], who, f"{who} {'checked' if again else 'approved'} task {t['num']}{' again, and it is right' if again else ''}: {t['title']}" + (f"\n{notes}" if notes else ""), kind="event")
+        self._handover_soon(p)
         if t["fixes"] and not again:
             self._after_fix(p, t)
         self._check_finished(p)
@@ -1707,6 +1697,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                 + f"\n{SETTING_TIP} If you do, put --setting before the text, so {self.human} can find it later."
                 + "\nTo see how a teammate is getting on:\n" + self._cmd(a, "ask NAME")
                 + "\nTo see everything:\n" + self._cmd(a, "status")
+                + "\nTo add something to the project's handover:\n" + self._cmd(a, 'tell "what whoever goes on with this has to know"')
                 + "\nTo pause this project when " + self.human + " asks:\n" + self._cmd(a, 'pause "why"'))
 
     def _do_pause(self, a, p, args):
@@ -1982,6 +1973,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                 raise Oops(where + '"after" must be a list of earlier task numbers.')
             try:
                 out.append(self._check_needs(p, dict(self._valid_task(t), owner_id=names.get(owner), after=after)))
+                if p["handover"] and set(out[-1]["files"]) & set(handover.NAMES):
+                    raise Oops("Swampnet writes HANDOVER.md, so leave it out of the files.")
             except (Oops, ValueError) as e:
                 raise Oops(where + str(e))
         return out
@@ -2102,7 +2095,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
         self._set("tasks", t["id"], **self._who_did(a))
         self._record_speed(t, a, diff)
         self._spend_on_task(a, t, diff)
-        self._set("agents", a["id"], sub_model=None, sub_job=None, sub_at=None, blocks=0)
+        self._set("agents", a["id"], sub_model=None, sub_job=None, sub_at=None, blocks=0, notes_upto=a["notes_seen"] or 0)
         cols = dict(summary=summary, diff=diff, strays=json.dumps(strays), sent_at=time.time(), note="", simple=int("--simple" in flags and t["needs"] != "[]"))
         if cols["simple"] and not t["simple"]:
             self._post(p["id"], a["name"], f"{a['name']} couldn't {' and '.join(json.loads(t['needs']))} for task {n}, so it made a simple version: {summary}", kind="event")
@@ -2188,6 +2181,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
         if self._unclear(t):
             raise Oops(f"First say what task {t['num']} needs. Run: {self._cmd(a, 'next')}")
         new = files.clean_scope(args[1])
+        if p["handover"] and new in handover.NAMES:
+            raise Oops(f"Swampnet writes that file. To add something to it, run: {self._cmd(a, 'tell')} \"what to add\"")
         for o in self._all(f"SELECT num, files FROM tasks WHERE project_id=? AND id<>? AND status IN ({','.join('?' * len(ACTIVE))})",
                            p["id"], t["id"], *ACTIVE):
             if files.scopes_overlap([new], json.loads(o["files"])):
@@ -2302,7 +2297,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
     def gui_update_project(self, d):
         p = self._project(d["project"])
         cols = {k: str(d[k]).strip() for k in ("name", "brief", "test_cmd") if k in d}
-        cols.update({k: int(bool(d[k])) for k in ("ask_me", "ask_usage", "handover", "commands", "ask_other", "retry") if k in d})
+        cols.update({k: int(bool(d[k])) for k in ("ask_me", "ask_usage", "handover", "handover_mine", "commands", "ask_other", "retry") if k in d})
         if str(d.get("go_on", "")).strip():
             cols["go_on"] = min(1440, max(0, int(float(d["go_on"]))))
         if "rules" in d and str(d["rules"]).strip() != p["rules"]:
@@ -2493,11 +2488,14 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             f.write(text + "\n")
 
     def gui_say(self, d):
+        """`when`: "now", into the conversation of whoever it is for, or "task": after the work each of them is on."""
         p = self._project(d["project"])
         names = {g["name"] for g in self._agents(p["id"])} | {"all"}
         if d.get("to", "all") not in names:
             raise Oops("Pick who the message is for.")
-        self._post(p["id"], self.human, self._text([d.get("body", "")], "a message"), d.get("to", "all"))
+        to = d.get("to", "all")
+        mid = self._post(p["id"], self.human, self._text([d.get("body", "")], "a message"), to)
+        self._address(p, mid, [a for a in self._agents(p["id"], joined=True) if to in ("all", a["name"])], d.get("when") == "task")
 
     def gui_start_planning(self, d):
         p = self._project(d["project"])
@@ -2554,6 +2552,9 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             self._clock_off(project=p["id"])
             self.db.execute("UPDATE followups SET at=? WHERE project_id=? AND status='open'", (time.time(), p["id"]))    # nobody could answer meanwhile
             self._post(p["id"], self.human, msg, kind="event")
+            if d["paused"] and self._project(p["id"])["phase"] == "building":
+                self._handover_soon(self._project(p["id"]), 0)
+                self._handover_when_due(self._project(p["id"]))
 
     def gui_add_task(self, d):
         p = self._project(d["project"])
@@ -2732,6 +2733,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
                 a["job"] = (self._job_of(a, p) or {}).get("text", "")
                 a["hold_until"] = json.loads(a["hold_until"]) if a["hold_until"] else None
                 del a["talk"]
+                a["owes_note"] = self._owes_note(a)
                 a["hung_since"] = hung[0] if hung else None
                 a["hung_task"] = hung[1]["id"] if hung else None
             speeds = self._speeds()
@@ -2758,6 +2760,9 @@ class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Pro
             sug = self._best_lead(lead_pool) if lead_pool else None
             p["suggested_lead"] = {"id": sug["id"], "name": sug["name"], "why": self.ratings.summary_for(sug["model"] or sug["now_model"] or "") if self.ratings else ""} if sug else None
             p["guides"] = [dict(name=n, rules=found) for n, found, own in self._guides(p) if found and not (own and p["rules"])]
+            out.update(mail=self._all("SELECT r.* FROM mail r JOIN agents a ON a.id=r.agent_id WHERE a.project_id=? ORDER BY r.message_id DESC LIMIT 600", pid))
+            for r in out["mail"]:
+                r["job"] = json.loads(r["job"])["text"] if r["job"] else ""
             out.update(project=p, agents=agents, tasks=tasks, planning=planning,
                        messages=self._messages(pid),
                        questions=[dict(q, votes=list(json.loads(q["votes"]).values())) for q in

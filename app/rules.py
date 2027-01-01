@@ -47,7 +47,8 @@ class Rules:
                     text = f.read(400_000)
             except OSError:
                 continue
-            out.append((name, sections(text), handover.ours(p["folder"], name)))
+            own = handover.theirs(text) if name in handover.NAMES else text       # the rest is Swampnet's, which has the rules already
+            out.append((name, sections(own), not own.strip()))
         return out
 
     def _with_rules(self, p, text):

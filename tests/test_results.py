@@ -456,6 +456,7 @@ class Results(base.Project):
 
     def test_handover_never_replaces_your_own_file(self):
         self.write("HANDOVER.md", "Sam's notes\n")
+        self.hub.human_call("update_project", dict(project=self.pid, handover_mine=True))
         self.build(job(1))
         self.run_as("qwen", "next")
         self.run_as("qwen", "note", "1", "header left")

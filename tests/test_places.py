@@ -71,11 +71,12 @@ class Inside(base.Project):
         text = self.run_as("claude", "next")
         self.assertIn("- Never touch `legacy/`.", text)
         self.assertNotIn("Half done", text)
-        self.assertIn("More about this project is in HANDOVER.md", text)
+        self.assertIn("READ FIRST: HANDOVER.md", text)
         self.write("HANDOVER.md", HANDOVER.replace("Use tabs", "Use spaces"))
         self.assertIn("Use spaces", self.run_as("claude", "next"))
         self.hub.human_call("update_project", dict(project=self.pid, rules="- Be kind."))
         self.assertIn("- Be kind.", self.run_as("claude", "next"))
+        self.hub.human_call("update_project", dict(project=self.pid, handover_mine=True))
         self.assertIn(handover.NAMES[1], self.hub._write_handover(self.hub._project(self.pid), "Test.", asked=True))
         with open(os.path.join(self.dir, "HANDOVER.md")) as f:
             self.assertIn("Use spaces", f.read())
