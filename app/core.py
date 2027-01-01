@@ -145,6 +145,7 @@ FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
+DO_NOW, CARRY_ON = "Do the task now.", " Carry on with the task."     # both are left out when the human has just written
 IDLE_END_SECS = 120             # close a watcher app that stays silent this long after next returned STOP
 SEEN_RECENTLY = 20 * 60   # silence after which an agent counts as away...
 SEEN_RECENTLY_LOCAL = 60 * 60   # ...and for free local models, which are slower
@@ -545,7 +546,10 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                     elif cmd in ("note", "grow"):   # the moments a busy agent looks up
                         mail = [m for m in self._unread(a) if self._wakes([m])]
                         if mail:
-                            out["text"] += "\n\n" + self._mail_text(a, mail)
+                            if any(m["sender"] == self.human for m in mail):
+                                out["text"] = out["text"].replace(CARRY_ON, "") + "\n\n" + self._mail_text(a, mail) + "\n\n" + self._comes_first(a, self._under_way(a))
+                            else:
+                                out["text"] += "\n\n" + self._mail_text(a, mail)
                             self._set("agents", a["id"], read_upto=mail[-1]["id"])
                     self.db.commit()
                 except BaseException:
@@ -717,11 +721,31 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                      + self._cmd(a, 'pause "why"') + ")")
         return text
 
+    def _under_way(self, a):
+        """The task this agent is in the middle of, if any."""
+        return self._one("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status IN ('doing','changes') ORDER BY status, num", a["project_id"], a["id"])
+
+    def _comes_first(self, a, t=None):
+        """Said after a message from the human to a busy agent, which would otherwise just go on with its work.
+        `t` is its own task. Handing that back keeps it waiting: an agent that only ends its turn is started on it again."""
+        wait = (f"don't go on with the work. Save a note of what is done and what is left, then run:\n"
+                + self._cmd(a, f'stuck {t["num"]} "waiting, because {self.human} asked"') + f"\n{self.human} gives the task back when you may go on."
+                if t else "don't do the job below. End your turn.")
+        return (f"{self.human.upper()}'S MESSAGE COMES FIRST\nDo what it says before anything else. If it asks you to change something, do it that way. "
+                f"If it asks you to wait or stop, {wait}\nIf it asks for none of that, carry on with your work.")
+
     def _deliver(self, a, unread, todo):
         self.stopped_at.pop(a["id"], None)
         parts = []
         if unread:
             parts.append(self._mail_text(a, unread))
+        if todo and any(m["sender"] == self.human for m in unread):
+            t = self._under_way(a)
+            own = t and self._cmd(a, f"stuck {t['num']} ") in todo      # it may be asked to check something else first
+            parts.append(self._comes_first(a, t if own else None))
+            before, now, after = todo.rpartition(DO_NOW)
+            if own and now:
+                todo = f"{before}First do what {self.human}'s message at the top says. Go on with the task only if it doesn't ask you to wait or stop.{after}"
         if todo:
             parts.append(todo)
         else:
@@ -1439,7 +1463,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         if t["progress"]:
             text += f"\n\nYOUR LAST PROGRESS NOTE ({_ago(t['progress_at'])}):\n{t['progress']}"
         text += self._read_if_needed(p) + self._needs_text(a, t) + self._vision_hint(a, p)
-        return (text + "\n\nWHAT TO DO\nDo the task now. Check in every 4-5 steps with a short note so you pick up "
+        return (text + f"\n\nWHAT TO DO\n{DO_NOW} Check in every 4-5 steps with a short note so you pick up "
                 f"urgent messages from {self.human} and don't lose progress:\n"
                 + self._cmd(a, f'note {n} "what is done and what is left"') + "\nWhen it is finished, run:\n"
                 + self._cmd(a, f'done {n} "what you changed"' + self._who_flags(a)) + self._who_hint(a)
@@ -2055,7 +2079,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         note = self._text(args[1:], "what is done and what is left", 2000)
         self._set("tasks", t["id"], progress=note, progress_at=time.time())
         self._post(p["id"], a["name"], f"Note on task {t['num']}: {note}", self.human, kind="event")
-        return "Note saved. Carry on with the task."
+        return "Note saved." + CARRY_ON
 
     def _do_ask(self, a, p, args):
         """Answer "how is it going?" from what is already known. The other agent
@@ -2110,7 +2134,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             self._save_before(p, t, path)
         self._set("tasks", t["id"], files=json.dumps(json.loads(t["files"]) + [new]))
         self._post(p["id"], a["name"], f"{a['name']} added {new} to task {t['num']}.", kind="event")
-        return f"You may now change {new}. Carry on with task {t['num']}."
+        return f"You may now change {new}." + CARRY_ON
 
     def _do_stuck(self, a, p, args):
         t = self._mine(a, p, args, ("doing", "changes"))
