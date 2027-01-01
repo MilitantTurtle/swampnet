@@ -310,6 +310,43 @@ class Watcher(unittest.TestCase):
         self.until(lambda: all(w.poll() is not None for w in watchers))        # they really end, and let go of their logs
         self.assertEqual(self.agent("claude")["wake"], "self")
 
+    def test_signing_in(self):
+        """Apps that say nobody is signed in. They show how, and go on by themselves."""
+        account = os.path.join(self.bin, "signed-in")
+        answer = ("import os, sys\nIN = os.path.exists(" + repr(account) + ")\n"
+                  "if sys.argv[-1] == '--help':\n    print('Commands:\\n  auth  Manage\\n  login  Sign in\\n  status  Show\\n  --status  Check')\n    sys.exit()\n"
+                  "if sys.argv[1:] == ['auth', 'status']:\n    print('{\\n  \"loggedIn\": ' + ('true' if IN else 'false') + '\\n}')\n    sys.exit(not IN)\n"
+                  "if sys.argv[1:] == ['login', '--status']:\n    print('Signed in as a@example.com' if IN else 'Error: not signed in; run agy login')\n    sys.exit(not IN)\n")
+        for name in ("agy", "claude"):
+            stand_ins.stand_in(self.bin, name, answer + STAND_IN)
+        claude, gem = self.agent("claude")["id"], self.agent("antigravity")["id"]
+        with mock.patch.object(autostart, "OFTEN", 0.2):
+            auto = self.automatic()
+            self.hub.human_call("update_project", dict(project=self.pid, auto=True))
+            self.until(lambda: len(auto.status()["missing"]) == 2)
+            self.assertEqual({aid: how["command"] for aid, how in auto.status()["missing"].items()}, {claude: "claude auth login", gem: "agy login"})
+            self.assertIn("nobody is signed in to the claude command", auto.status()["problems"][claude])
+            self.assertEqual(auto.status()["running"], [])
+            open(account, "w").close()
+            self.until(lambda: sorted(auto.status()["running"]) == sorted([claude, gem]))
+            self.assertEqual((auto.status()["missing"], auto.status()["problems"]), ({}, {}))
+
+    def test_only_a_clear_answer_means_signed_out(self):
+        no_net = "Error: could not verify saved credentials: dial tcp: connect failed"
+        for program, about, code, said, out in (
+                ("claude", "  auth   Manage\n  status  Show", 1, '{"loggedIn": false}', True), ("claude", "  auth   Manage\n  status  Show", 0, '{"loggedIn": true}', False),
+                ("claude", "  mcp   Manage", 1, '{"loggedIn": false}', False), ("agy", "  login   Sign in\n  --status  Check", 1, "Error: not signed in; run 'agy login'", True),
+                ("agy", "  login   Sign in\n  --status  Check", 1, no_net, False), ("agy", "  --login  Sign in", 1, "not signed in", False), ("opencode", "", 1, "not signed in", False)):
+            with mock.patch.object(autostart, "find", lambda name: name), \
+                    mock.patch.object(autostart, "quick", lambda exe, *args, wait: (0, about) if "--help" in args else (code, said)):
+                self.assertEqual(autostart.signed_out(program), out, (program, about, said))
+
+    def test_the_sign_in_command_has_the_path_where_it_is_needed(self):
+        with mock.patch.object(autostart, "find", lambda name: os.path.join("x", "It's here", "claude.exe")), mock.patch.object(autostart.shutil, "which", lambda name: None):
+            self.assertEqual(autostart.how_to_sign_in("claude", windows=True)["command"], "& '" + os.path.join("x", "It''s here", "claude.exe") + "' auth login")
+        with mock.patch.object(autostart, "find", lambda name: "/home/sam/my apps/agy"), mock.patch.object(autostart.shutil, "which", lambda name: None):
+            self.assertEqual(autostart.how_to_sign_in("agy", windows=False)["command"], "'/home/sam/my apps/agy' login")
+
     def test_finds_what_was_installed_since_it_was_opened(self):
         with tempfile.TemporaryDirectory() as new:
             exe = os.path.join(new, "brand-new.exe" if os.name == "nt" else "brand-new")

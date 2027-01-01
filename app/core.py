@@ -983,7 +983,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
             if out != bool(a["out"]):
                 self._set("agents", a["id"], out=int(out))
                 if out and not a["aside"]:
-                    self._post(p["id"], "Swampnet", f"{a['name']} {self._why_out(a)}. It finishes the task it is on and gets nothing new until {'you switch back' if self._elsewhere(a) else 'it has usage again'}.", kind="event")
+                    self._post(p["id"], "Swampnet", f"{a['name']} {self._why_out(a)}. It finishes the task it is on and gets nothing new until {'you switch back' if self._elsewhere(a) else 'it has usage again' + (', or you switch Antigravity to another account' if self._follows(a) and not a['aside'] else '')}.", kind="event")
                 elif not out:
                     self._post(p["id"], "Swampnet", f"{a['name']} can work again.", kind="event")
                 self._bump()
@@ -2392,6 +2392,8 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
             out["effort"] = str(d["effort"] or "")[:20]
         if "skills" in d:
             out["skills"] = ", ".join(skills._split(d["skills"]))
+        if "own_account" in d:
+            out["own_account"] = int(bool(d["own_account"]))
         return dict(out, context=int(d["context"])) if d.get("context") else out
 
     def _account_called(self, name):
@@ -2410,12 +2412,14 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
             raise Oops("Agent names use letters, numbers and dashes, like claude or qwen-2.")
         p = self._project(d["project"]) if d["project"] != TEAM else None
         fields = self._agent_fields(d)
-        mode = fields.pop("wake_mode")
+        mode, own = fields.pop("wake_mode"), fields.pop("own_account", 0)
         if p and mode == "follow":
             fields["wake"] = self._resolve_wake(p, fields, "follow")
         a = self._add_agent(d["project"], name, **fields)
         if mode:
             self._set("agents", a["id"], wake_mode=mode)
+        if own:
+            self._set("agents", a["id"], own_account=1)
         if d.get("elsewhere"):
             self._set("agents", a["id"], machine=ELSEWHERE)
         return {"id": a["id"], "name": name}
@@ -2720,6 +2724,8 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
                 acc = self._account(a)
                 a["counts_on"] = acc["id"] if acc else None
                 a["out"] = "login" if self._elsewhere(a) else routing.limited(acc)
+                a["another"] = self._another(a) if a["out"] in ("week", "short") else ""
+                a["follows"] = self._follows(a)
                 a["back"] = self._back_at(acc) if a["out"] in ("week", "short") else None
                 a["local"] = is_local(a)
                 a["parked"] = not p["paused"] and a["state"] != "new" and not self._model_ready(a) and bool(self._due(a, p))

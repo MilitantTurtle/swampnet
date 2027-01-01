@@ -9,7 +9,7 @@ from .files import Oops
 
 TEAM = 0                         # agents.project_id of a member
 ELSEWHERE = "another computer"   # agents.machine until it is set up there
-SETUP = ("family", "model", "strength", "cost", "account_id", "wake", "wake_mode", "context", "effort", "card", "profile", "runs_on", "skills")
+SETUP = ("family", "model", "strength", "cost", "account_id", "wake", "wake_mode", "context", "effort", "card", "profile", "runs_on", "skills", "own_account")
 CONNECTED = 40                   # another computer asks for its projects every 10 seconds
 
 
@@ -25,7 +25,7 @@ class Team:
 
     def _copy(self, a, pid, wake):
         new = self._add_agent(pid, a["name"], a["family"], a["strength"], a["cost"], wake, a["model"], a["account_id"], a["context"])
-        self._set("agents", new["id"], wake_mode=a.get("wake_mode") or "", effort=a["effort"], skills=a["skills"], card=a["card"], profile=a["profile"], runs_on=a["runs_on"], machine=ELSEWHERE if a["machine"] else None)
+        self._set("agents", new["id"], wake_mode=a.get("wake_mode") or "", effort=a["effort"], skills=a["skills"], card=a["card"], profile=a["profile"], runs_on=a["runs_on"], own_account=a["own_account"], machine=ELSEWHERE if a["machine"] else None)
         return self._agent(new["id"])
 
     def _member(self, mid):

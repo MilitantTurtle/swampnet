@@ -70,10 +70,12 @@ class Reading(unittest.TestCase):
 
 
 class Accounts(base.Project):
+    """Agents that are tied to one account each."""
+
     def setUp(self):
         super().setUp()
         for name, account, model in (("gem-one", "Google", ""), ("gem-two", "Google 2", ""), ("opus-two", "Google 2", "Claude Opus 5.5")):
-            self.hub.human_call("add_agent", dict(project=self.pid, name=name, family="gemini", account=account, model=model, wake="watcher"))
+            self.hub.human_call("add_agent", dict(project=self.pid, name=name, family="gemini", account=account, model=model, wake="watcher", own_account="1"))
         self.badges = {a["name"]: a["badge"] for a in self.state()["agents"]}
 
     def signed(self, who, login, gemini=0.5, other=None):
@@ -181,6 +183,70 @@ class Accounts(base.Project):
         self.assertEqual(self.acc("Google")["login"], "three@example.com")
 
 
+class Following(base.Project):
+    """One agent for every account, which is the default."""
+    signed = Accounts.signed
+    acc, out = Accounts.acc, Accounts.out
+
+    def setUp(self):
+        super().setUp()
+        for name, model in (("anti", ""), ("opus", "Claude Opus 5.5")):
+            self.hub.human_call("add_agent", dict(project=self.pid, name=name, family="gemini", account="Google", model=model, wake="watcher"))
+        self.badges = {a["name"]: a["badge"] for a in self.state()["agents"]}
+
+    def on(self, who):
+        """The names of its account and of what its work is counted on."""
+        names, a = {x["id"]: x["name"] for x in self.state()["accounts"]}, self.agent(who)
+        return names[a["account_id"]], names[a["counts_on"]]
+
+    def test_it_goes_on_with_the_account_that_is_signed_in(self):
+        self.assertEqual(self.signed("anti", ONE, 0.27), "")
+        self.hub._set("agents", self.agent("anti")["id"], talk="s-1")
+        self.assertEqual(self.signed("anti", TWO, 0.9, 1), "new")
+        self.assertEqual(self.signed("anti", TWO, 0.9, 1), "")
+        self.assertEqual([(self.acc(n)["login"], self.acc(n)["left_pct"]) for n in ("Google", "Google 2")], [(ONE, 27), (TWO, 90)])
+        self.assertEqual((self.on("anti"), self.on("opus")), (("Google 2",) * 2, ("Google 2", "Google 2: Claude and GPT")))
+        self.assertEqual(self.hub._one("SELECT talk FROM agents WHERE name='anti'")["talk"], "")      # the other account may not open it
+        self.assertEqual(self.signed("anti", ONE, 0.2), "new")
+        self.assertEqual((self.on("anti")[0], self.acc("Google")["left_pct"], self.acc("Google 2")["left_pct"]), ("Google", 20, 90))
+        said = [m["body"] for m in self.state()["messages"] if "another account now" in m["body"]]
+        self.assertEqual(len(said), 2)
+        self.assertNotIn("example.com", json.dumps(self.state()["messages"]))
+
+    def test_an_account_that_ran_out(self):
+        self.signed("anti", TWO, 0.9)
+        self.assertEqual(self.signed("anti", ONE, 0.004), "wait")
+        a = self.agent("anti")
+        self.assertEqual((a["out"], a["another"], a["follows"]), ("week", "Google", True))
+        row = self.hub._one("SELECT * FROM agents WHERE name='anti'")
+        self.assertFalse(self.hub._look_again(row))
+        self.hub.human_call("check_login", dict(id=a["id"]))
+        self.assertTrue(self.hub._look_again(row))
+        self.assertEqual(self.signed("anti", TWO), "new")                      # the owner has switched
+        self.assertEqual((self.out("anti"), self.on("anti")[0]), ("", "Google"))
+        self.assertFalse(self.hub._look_again(self.hub._one("SELECT * FROM agents WHERE name='anti'")))
+
+    def test_it_looks_who_is_signed_in_when_its_old_number_says_it_ran_out(self):
+        self.hub.human_call("update_account", dict(id=self.acc("Google")["id"], left_pct=0))      # from before Swampnet could see it
+        row = self.hub._one("SELECT * FROM agents WHERE name='anti'")
+        self.assertTrue(self.hub._look_again(row))
+        self.assertEqual(self.run_as("anti", "signed", ""), "wait")            # an older agy can't say, so not at once again
+        self.assertFalse(self.hub._look_again(row))
+
+    def test_agents_it_does_not_count_for(self):
+        self.hub.human_call("add_agent", dict(project=0, name="mate", family="gemini", account="Google", wake="watcher"))
+        for name, more in (("tied", dict(own_account="1")), ("pasted", dict(wake="self")), ("far", {})):
+            self.hub.human_call("add_agent", dict(dict(project=self.pid, name=name, family="gemini", account="Google", wake="watcher"), **more))
+        self.hub.db.execute("UPDATE agents SET machine='laptop' WHERE name='far'")
+        self.signed("anti", ONE)
+        self.signed("anti", TWO)
+        self.assertEqual([self.on(n)[0] for n in ("anti", "tied", "pasted", "far")], ["Google 2", "Google", "Google", "Google"])
+        self.assertEqual([self.out(n) for n in ("anti", "tied", "pasted", "far")], ["", "login", "", ""])
+        self.assertEqual(self.hub.state(self.pid)["team"][-1]["account_id"], self.acc("Google 2")["id"])
+        self.hub.human_call("update_agent", dict(id=self.agent("tied")["id"], family="gemini", account="Google", wake="watcher", own_account=""))
+        self.assertEqual(self.out("tied"), "")
+
+
 class Switching(test_watcher.Watcher):
     """The real watcher, with an app that tells which account it has."""
 
@@ -210,6 +276,8 @@ class Switching(test_watcher.Watcher):
         self.started(1)
         self.until(lambda: self.left() == 50)
         self.quiet("antigravity")
+        a = self.agent("antigravity")
+        self.hub.human_call("update_agent", dict(id=a["id"], family="gemini", wake="watcher", account="Antigravity", own_account="1"))
         self.switch(TWO, 0.9)
         # another agent has that account, so this one waits
         self.hub.human_call("add_agent", dict(project=self.pid, name="second", family="gemini", account="Second", wake="watcher"))
@@ -224,6 +292,19 @@ class Switching(test_watcher.Watcher):
         self.hub.human_call("check_login", dict(id=self.agent("antigravity")["id"]))
         self.started(2)
         self.until(lambda: self.left() == 45)
+
+    def test_the_same_agent_goes_on_after_a_switch(self):
+        self.watch("antigravity")
+        self.say("antigravity", "hello")
+        self.started(1)
+        self.until(lambda: self.left() == 50)
+        self.quiet("antigravity")
+        self.switch(TWO, 0.9)
+        self.hub.db.execute("UPDATE agents SET talk='s-1' WHERE name='antigravity'")
+        self.say("antigravity", "again")
+        self.assertNotIn("--conversation", self.started(2)["args"])            # a new conversation
+        self.until(lambda: self.left("Google") == 90)
+        self.assertEqual((self.left(), self.agent("antigravity")["out"]), (50, ""))
 
     def test_usage_is_not_read_unless_the_owner_chose_that(self):
         self.hub.options = lambda: {}
@@ -265,7 +346,7 @@ class Switching(test_watcher.Watcher):
         self.assertFalse(os.path.exists(self.starts))
 
 
-for cls, parent in ((Accounts, base.Project), (Switching, test_watcher.Watcher)):
+for cls, parent in ((Accounts, base.Project), (Following, base.Project), (Switching, test_watcher.Watcher)):
     for name in dir(parent):
         if name.startswith("test_") and name not in cls.__dict__:
             setattr(cls, name, None)

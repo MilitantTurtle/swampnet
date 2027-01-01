@@ -7,12 +7,14 @@ Their windows (on Windows) only show what they print. Closing one doesn't stop a
 """
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import threading
 import time
 
 from .core import Oops, is_local, watcher_app
-from .swamp import HARNESSES, find, log_name
+from .swamp import HARNESSES, find, has_commands, log_name, quick
 
 EVERY = 2
 NAMES = {"claude": "Claude Code", "agy": "Antigravity's command line, agy,", "opencode": "OpenCode", "goose": "Goose"}
@@ -23,6 +25,38 @@ INSTALL = {
     "agy": ("irm https://antigravity.google/cli/install.ps1 | iex", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
             "https://www.antigravity.google/docs/cli/install"),
 }
+
+# The apps' own commands: (the command for it, which part of it says who is signed in, what that says when nobody is, signing in).
+# An older version without it isn't asked. Anything else it says, such as that there is no internet, doesn't count as signed out.
+SIGN_IN = {
+    "claude": ("auth", "status", r'"loggedIn":\s*false', ["auth", "login"]),
+    "agy": ("login", "--status", r"\bnot signed in\b", ["login"]),
+}
+OFTEN, RARELY = 15, 60               # seconds between looks whether the owner has signed in, and that much after ten minutes
+
+
+def signed_out(program):
+    """Does this app itself say that nobody is signed in? Its command only looks; Swampnet never signs in."""
+    exe = find(program) if program in SIGN_IN else None
+    if not exe:
+        return False
+    command, status, says, _ = SIGN_IN[program]
+    if not has_commands(quick(exe, "--help", wait=20)[1], command) or not has_commands(quick(exe, command, "--help", wait=20)[1], status):
+        return False
+    code, said = quick(exe, command, status, wait=20)
+    return bool(code and re.search(says, said))
+
+
+def how_to_sign_in(program, windows=os.name == "nt"):
+    """The command to sign in, with the whole path where a new terminal wouldn't find the app by its name."""
+    words, exe = SIGN_IN[program][-1], find(program)
+    if shutil.which(program):
+        start = program
+    elif windows:
+        start = "& '" + os.path.normpath(exe).replace("'", "''") + "'"
+    else:
+        start = shlex.quote(exe)
+    return {"run": program, "command": " ".join([start, *words]), "shell": "PowerShell" if windows else "a terminal", "sign_in": True}
 
 
 def how_to_install(program):
@@ -35,7 +69,7 @@ class AutoStart:
         self.app, self.logs = app, os.path.join(home, "logs")
         self.lock = threading.Lock()
         self.running, self.problems, self.missing, self.closed = {}, {}, {}, False     # by agent id
-
+        self.asking, self.out = threading.Lock(), {}      # apps that nobody is signed in to: (since when, when to look again)
         self.manual = set()                  # agents whose watcher the owner started; they come back after a stop
         self.shown, self.windows = set(), {}      # agents that should have a window, and the ones that are open
 
@@ -92,6 +126,7 @@ class AutoStart:
     def look(self):
         """Start whoever should be running, and see who has ended."""
         agents = {a["id"]: a for a in self.app.hub.automatic(self.manual)}
+        self._ask_who_is_signed_in(agents)
         with self.lock:
             if self.closed:
                 return
@@ -108,10 +143,33 @@ class AutoStart:
                     self.app.hub.fell_asleep(aid)
             for aid in set(self.problems) - set(agents):
                 del self.problems[aid]
+            for aid in self._signed_out_agents():
+                if self.missing[aid]["run"] not in self.out:      # its owner has signed in
+                    del self.missing[aid], self.problems[aid]
+                    self.app.hub.touch()
             for aid, a in agents.items():
                 if aid not in self.running and aid not in self.problems and a["wanted"] and self._app(a):
                     self._start(a)
             self._arrange()
+
+    def _signed_out_agents(self):
+        return [aid for aid, how in list(self.missing.items()) if how.get("sign_in") and aid in self.problems]
+
+    def _ask_who_is_signed_in(self, agents):
+        """Before an app is started, and now and then while it waits for its owner to sign in. Not while `lock` is held, since it can take seconds."""
+        with self.asking:
+            waiting, now = {self.missing[aid]["run"] for aid in self._signed_out_agents()}, time.monotonic()
+            starting = {HARNESSES[self._app(a)][0] for aid, a in agents.items()
+                        if a["wanted"] and self._app(a) and aid not in self.running and aid not in self.problems}
+            for program in starting | waiting:
+                since, again = self.out.get(program, (now, 0))
+                if now < again:
+                    continue
+                if signed_out(program):
+                    now = time.monotonic()
+                    self.out[program] = since, now + (OFTEN if now - since < 600 else RARELY)
+                else:
+                    self.out.pop(program, None)
 
     def let_go(self, aids):
         """End these agents for good, and wait until they have."""
@@ -148,6 +206,9 @@ class AutoStart:
                 return self._problem(a, f"{NAMES[program]} wasn't found on this computer. Install it, run it once and sign in, then try again.")
             self.missing[a["id"]] = how_to_install(program)
             return self._problem(a, f"the {program} command wasn't found on this computer. The desktop app doesn't include it, so it has to be installed as well.")
+        if program in self.out:
+            self.missing[a["id"]] = how_to_sign_in(program)
+            return self._problem(a, f"nobody is signed in to the {program} command on this computer. It has a sign-in of its own, which you do once.")
         os.makedirs(self.logs, exist_ok=True)
         try:
             with open(self._log(a), "wb") as out:
@@ -182,6 +243,7 @@ class AutoStart:
         with self.lock:
             if self.problems.pop(aid, None) is None:
                 raise Oops("It is running already.")
+            self.out = {}                    # look at once
         self.app.hub.touch()
 
     def restart(self, aid):

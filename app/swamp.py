@@ -608,10 +608,11 @@ def chosen_model(reply, given, env):
     return ["--model", model], env
 
 
-def quick(exe, *args):
+def quick(exe, *args, wait=60):
     """(exit code, what it printed) of a command that only looks something up, or (None, "")."""
     try:
-        r = subprocess.run([exe, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        r = subprocess.run([exe, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=wait,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired):
         return None, ""
     return r.returncode, (r.stdout + b"\n" + r.stderr).decode("utf-8", "replace")
@@ -652,7 +653,8 @@ READ = {}                                # whose usage was read last, and when
 
 def signed_in(badge, exe, usage, again=True):
     """Tell Swampnet which account Antigravity is signed in with, and how much that has left. Neither uses a model.
-    `again`: read the usage also when that was done just now. Returns False if this agent shouldn't start now."""
+    `again`: read the usage also when that was done just now. Returns "wait" if this agent
+    shouldn't start now, "new" if it goes on with another account than before, or ""."""
     code, said = quick(exe, "login", "--status")
     who = re.search(r"Signed in as (\S+@\S+)", said) if code == 0 else None
     limits = {}
@@ -662,8 +664,8 @@ def signed_in(badge, exe, usage, again=True):
     try:
         reply = call({"badge": badge, "cmd": "signed", "args": [who[1] if who else "", json.dumps(limits)]}, 20)
     except (OSError, ValueError):
-        return True                          # Swampnet is away; it is asked again before the start
-    return not (reply["ok"] and reply["text"] == "wait")
+        return ""                            # Swampnet is away; it is asked again before the start
+    return reply["text"] if reply["ok"] else ""
 
 
 def antigravity_model(listed, model, effort):
@@ -1128,12 +1130,16 @@ def watch(badge, args):
         print(allowed["text"], flush=True)
     env = dict(os.environ, CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS="1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH="1")
     last, tries = None, 0
+    look = (lambda: signed_in(badge, exe, False)) if reports else (lambda: tell(badge, "signed", ""))      # an older version can't say
     while True:
-        reply = poll(badge, look=(lambda: signed_in(badge, exe, False)) if reports else None)
+        reply = poll(badge, look=look if args[0] == "antigravity" else None)
         if not reply["ok"]:
             print(reply["text"])
             return 1
-        if reports and not signed_in(badge, exe, reply.get("usage"), again=False):
+        account = signed_in(badge, exe, reply.get("usage"), again=False) if reports else ""
+        if account == "new":                 # the other one may not be able to open that conversation
+            reply["resume"] = ""
+        if account == "wait":
             print("\nIts account isn't the one that is signed in, or has too little usage left. Waiting until that changes.", flush=True)
             last = None
             continue

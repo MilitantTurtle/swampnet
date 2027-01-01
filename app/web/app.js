@@ -298,7 +298,7 @@ function drawAlert() {
     for (const a of S.agents.filter((a) => a.out && a.out !== "login")) {
       const tasks = S.tasks.filter((t) => t.owner_id === a.id && ["todo", "doing", "changes"].includes(t.status)).map((t) => t.num);
       const waits = tasks.length && a.state !== "working" ? ` ${tasks.length > 1 ? `Tasks ${tasks.join(", ")} wait` : `Task ${tasks[0]} waits`} for it. To give ${tasks.length > 1 ? "one" : "it"} to someone else, open the task.` : "";
-      if (a.out === "short" ? waits : true) remind(`out-${a.id}-${a.out}-${tasks.join()}`, `${esc(a.name)} ${a.out === "short" ? `is paused until ${clockAt(a.back)}, because it's close to its 5-hour limit.` : "is at its usage limit."}${waits} <button data-act="tab" data-id="usage">Usage</button>`);
+      if (a.out === "short" ? waits || a.another : true) remind(`out-${a.id}-${a.out}-${tasks.join()}`, `${esc(a.name)} ${a.out === "short" ? `is paused until ${clockAt(a.back)}, because it's close to its 5-hour limit.` : "is at its usage limit."}${waits}${a.another ? ` ${esc(a.another)} should have usage left, so you can switch Antigravity to that account.` : ""} <button data-act="tab" data-id="usage">Usage</button>${a.follows ? ` ${checkLogin(a)}` : ""}`);
     }
     for (const a of S.agents.filter((a) => a.aside || a.trouble)) {
       const waits = S.tasks.filter((t) => t.owner_id === a.id && ["todo", "doing", "changes"].includes(t.status)).map((t) => t.num);
@@ -329,6 +329,7 @@ const dismissed = (id) => localStorage[`hide-${id}`] === S.auto.problems[id];   
 /* How to get an app's command, when only its desktop app is there or nothing at all. */
 function installing(id) {
   const how = S.auto.missing?.[id];
+  if (how?.sign_in) return `<span class="install">Paste this into ${how.shell}: <code>${esc(how.command)}</code> <button data-act="copy-install" data-id="${id}">Copy</button> It opens your browser to sign in. ${esc(byId(id)?.name || "The agent")} starts by itself within a minute after that.</span> `;
   return how ? `<span class="install">Paste this into ${how.shell}: <code>${esc(how.command)}</code> <button data-act="copy-install" data-id="${id}">Copy</button> Then open a new window, run <code>${how.run}</code> once and sign in. <a href="${how.page}" target="_blank" rel="noopener">Install guide</a></span> ` : "";
 }
 const itself = (a) => S.project.auto && a.wake === "watcher" && !a.machine;       // Swampnet starts it out of sight
@@ -634,7 +635,7 @@ function drawUsage() {
   });
   const team = S.agents.map((a) => `<tr><td>${who(a)}<div class="small muted">${esc(modelName(a))}</div></td><td>${a.strength} of 6</td><td>${COST_NAMES[a.cost] || esc(a.cost)}</td><td>${pace(a.speed)}</td>
     <td>${esc(account(a)?.name || "None")}</td><td><button data-act="agent" data-id="${a.id}">Edit</button></td></tr>`);
-  put(el, `<div class="inner"><div class="stack"><div class="head"><h2>Usage left</h2><button data-act="add-agent">Add an account</button></div><p class="muted">An account is a name you give an agent, to count its usage. To add one, add an agent to your team and type a new account name.</p><p class="muted">Copy these numbers from each app's usage page. Claude Code fills in its own when a watcher starts it, Antigravity if you turn that on below, and OpenRouter always does. Where a plan has both a weekly and a 5-hour limit, fill in both. Swampnet uses them to decide who gets each new task. An account with usage that resets within a day is used up first.</p>
+  put(el, `<div class="inner"><div class="stack"><div class="head"><h2>Usage left</h2><button data-act="add-agent">Add an account</button></div><p class="muted">An account is a name you give an agent, to count its usage. To add one, add an agent to your team and type a new account name. Antigravity's are added by themselves when Swampnet starts it.</p><p class="muted">Copy these numbers from each app's usage page. Claude Code fills in its own when a watcher starts it, Antigravity if you turn that on below, and OpenRouter always does. Where a plan has both a weekly and a 5-hour limit, fill in both. Swampnet uses them to decide who gets each new task. An account with usage that resets within a day is used up first.</p>
     <p class="muted">Where the app can't say what is left, such as Antigravity unless Swampnet reads it, Swampnet lowers your last number a little with each task and calls it an estimate. Each time you type a new number, it learns how much its tasks really take. It can't see what you use the app for yourself, so type a new number now and then. An old one counts for less. At its reset time, an account goes back to 100%. Choose a day under <strong>Resets</strong> to repeat it every week. The 5-hour limit does this by itself, five hours later at most. If a provider resets your usage early, press <strong>It has reset</strong>.</p>
     <p class="muted"><strong>Save below</strong>: under this, the agent only gets work that nobody else is strong enough for, unless its usage resets within a day. <strong>Stop at</strong>: it finishes the task it is on and gets nothing new until the reset. <strong>Pause at</strong>: the same for the 5-hour limit, so it's back within hours. A bigger task also goes to someone else when it may not fit in what's left of the 5 hours. Others take over waiting tasks and reviews if they are strong enough.</p>
     ${S.accounts.some((a) => a.part_of) ? `<p class="muted">Claude and GPT models in Antigravity have their own, small limits, so they have their own line. <strong>Hardest work</strong> keeps bigger tasks, reviews and planning away from them, however much is left.</p>` : ""}
@@ -765,6 +766,8 @@ const OPENCODE = "<strong>In OpenCode:</strong> version 2 goes on by itself when
 // The special things that an app can usually do. A model that runs in OpenCode has none.
 const usual = (f) => f.runs_on || (drafts["d-model"] ?? f.model ?? "").includes("/") ? "" : S.usual[drafts["d-family"] ?? f.family] || "";
 
+const followsField = (a) => (drafts["d-family"] ?? a.family) !== "gemini" || (drafts["d-model"] ?? a.model ?? "").includes("/") ? "" : field("Google account it works with", `<select name="own_account" ${draftAttr("d-own")}>${options([["", "Whichever Antigravity is signed in with"], ["1", "Only the account named here"]], drafts["d-own"] ?? (a.own_account ? "1" : ""))}</select>`, "With the first, one agent is enough for all your accounts. Swampnet sees which one you switched to, and adds new ones to the Usage page. It counts when Swampnet starts the agent.");
+
 function agentFields(a, auto = true) {
   const f = a || { family: "claude", ...S.families.claude };
   return `<div class="two">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options([...Object.entries(NAMES).filter(([k]) => k !== "you"), ...(NAMES[f.family] ? [] : [[f.family, famName(f.family)]])], f.family)}</select>`)}
@@ -774,6 +777,7 @@ function agentFields(a, auto = true) {
       ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), f.cost)}</select>`)}
       ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(a ? account(a)?.name : "")}" placeholder="Any name" autocomplete="off">`)}</div>
     <p class="small muted">The account is only a name for counting usage. Agents with the same name share one figure on the Usage page. Leave it empty for free models. Which sign-in an agent really uses is the one in its own app, on the computer where it runs.</p>
+    ${followsField(f)}
     ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(f.skills || "")}" placeholder="${esc(usual(f) || "Nothing special")}">`, "Special things that others may not be able to do, separated by commas. Leave it empty for the usual ones of its app, or type none.")}
     ${field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(HOW, wakeChoice(a))}</select>`,
       "Follow project setting uses the Automatic / I paste toggle on each project. Always auto or Always paste overrides it for this agent.")}
@@ -1311,6 +1315,7 @@ const DIALOGS = {
         <div class="three">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options(Object.entries(NAMES).filter(([k]) => k !== "you"), fam)}</select>`)}
           ${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, drafts["d-strength"] ?? p.strength)}</select>`)}
           ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), drafts["d-cost"] ?? p.cost)}</select>`)}</div>
+        ${followsField({ family: fam })}
         ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(drafts["d-skills"] || "")}" placeholder="${esc(S.usual[fam] || "Nothing special")}">`, "Comma-separated, empty for defaults, or none.")}
         ${whereField()}
       </div></details>
@@ -1927,7 +1932,7 @@ const ACTS = {
   "try-again": async (id) => { delete localStorage[`hide-${id}`]; if (await send("try_again", { id: +id })) toast("Trying again."); },
   "hung-retry": async (id) => { if (await send("restart_agent", { id: +id })) toast("Restarting watcher..."); },
   "hung-pass": async (id) => { if (await send("task", { id: +id, do: "pass" })) toast("Task passed on."); },
-  "copy-install": (id) => copy(S.auto.missing?.[id].command, `Install command copied. Paste it into ${S.auto.missing?.[id].shell}.`),
+  "copy-install": (id) => copy(S.auto.missing?.[id].command, `${S.auto.missing?.[id].sign_in ? "Sign-in" : "Install"} command copied. Paste it into ${S.auto.missing?.[id].shell}.`),
   "ran-model": async (id) => { if (await send("task", { id: +id, do: "model", model: $(`ran-${id}`).value })) { delete drafts["d-ran"]; drawDialog(); } },
   "right-number": (id, b) => { const a = S.accounts.find((a) => a.id === +id); send("update_account", { id: +id, [b.dataset.field]: a[b.dataset.field] }); },
   "agent-log": async (id) => { const r = await send("agent_log", { id: +id }); if (r) { logOpen.clear(); agentLog = r.log; show("log", +id); logEnd(); } },
