@@ -306,11 +306,11 @@ class Flow(Project):
             self.run_as(who, "yes", "1")
         self.assertEqual(self.state()["decisions"][0]["decision"], "Made it a setting")
 
-    def refused(self, **settings):
+    def refused(self, ask_other=True, why="It breaks the layout"):
         self.build(self.T1)
-        self.hub.human_call("update_project", dict(project=self.pid, **settings))
+        self.hub.human_call("update_project", dict(project=self.pid, ask_other=ask_other))
         self.assertIn("refuse 1", self.run_as("qwen", "next"))
-        self.run_as("qwen", "refuse", "1", "It deletes user data")
+        self.run_as("qwen", "refuse", "1", why)
         return self.task(1)
 
     def said(self, text):
@@ -319,12 +319,12 @@ class Flow(Project):
     def test_another_agent_takes_a_declined_task(self):
         t = self.refused()
         self.assertEqual(t["status"], "refused")
-        self.assertTrue(self.said("Refusal: It deletes user data"))
+        self.assertTrue(self.said("Refusal: It breaks the layout"))
         self.assertNotIn("YOUR TASK", self.run_as("qwen", "next"))
         other = next(a["name"] for a in self.state()["agents"] if a["id"] == t["asked_id"])
         self.assertNotEqual(other, "qwen")
         self.assertTrue(self.hub.agent_call(self.badges[other], "peek", [])["text"])
-        self.assertIn("It deletes user data", self.run_as(other, "next"))
+        self.assertIn("It breaks the layout", self.run_as(other, "next"))
         third = ({"claude", "gemini"} - {other}).pop()
         self.run_as(third, "take", "1", "me first", ok=False)            # only the one that was asked
         self.run_as(other, "take", "1", "It only edits a comment")
@@ -340,7 +340,7 @@ class Flow(Project):
         self.run_as(other, "concern", "1", "The reason holds")
         t = self.task(1)
         self.assertEqual(t["status"], "stuck")
-        self.assertIn("It deletes user data", t["note"])
+        self.assertIn("It breaks the layout", t["note"])
         self.assertIn("The reason holds", t["note"])
         self.hub.human_call("task", dict(id=t["id"], do="edit", details="Only edit the comment"))
         self.assertIn("Only edit the comment", self.run_as("qwen", "next"))
@@ -353,6 +353,10 @@ class Flow(Project):
         self.assertIn("Sam read that and gives this task to you", self.run_as("gemini", "next"))
         self.hub.human_call("task", dict(id=self.task(1)["id"], do="drop"))
         self.assertFalse([t for t in self.state()["tasks"] if t["num"] == 1])
+
+    def test_possible_damage_is_never_passed_on(self):
+        t = self.refused(why="It deletes user data")
+        self.assertEqual((t["status"], t["asked_id"]), ("stuck", None))
 
     def test_no_answer_about_a_declined_task(self):
         t = self.refused()

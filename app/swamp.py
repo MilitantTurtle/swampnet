@@ -743,6 +743,17 @@ def claude_model(name):
     return (f"claude-{m[1]}-{m[2].replace('.', '-')}" if m[2] else m[1]) + ("[1m]" if "[1m]" in name else "")
 
 
+def claude_keeps_model(known, given):
+    """When a safety check stops Claude Code, it would go on with another model by itself. Swampnet leaves that to its owner, who
+    may want to look first. Only for the runs that we start: the owner's own settings aren't changed."""
+    if not re.search(r"--settings\b", known) or any(x.split("=")[0] == "--settings" for x in given):
+        return []
+    path = os.path.join(HOME, "claude-settings.json")      # a file, because on Windows quotes may not survive
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"switchModelsOnFlag": False}, f)
+    return ["--settings=" + path]                          # one word: "--settings" on its own means Antigravity here
+
+
 def claude_options(known, given, model, effort, env):
     """(extra options, environment) that start Claude Code with this agent's own model and thinking level. Its settings aren't changed."""
     more, env = [], dict(env)
@@ -795,6 +806,9 @@ TALK = [""]                              # the conversation the app is in, once 
 RESUMED, GOING = threading.Event(), threading.Event()      # this run goes on with an earlier conversation; the app has done something in it
 
 
+BLOCKED = []                             # what its model's safety check said, if that stopped this run
+
+
 ENDING = threading.Event()               # we are ending the app, so an error that it reports now isn't one
 
 
@@ -802,6 +816,15 @@ def talk(badge, which):
     """Tell Swampnet which conversation the app is in, so that it can go on there if it's stopped."""
     if which and not TALK[0] and tell(badge, "talk", which):
         TALK[0] = which
+
+
+def blocked(event):
+    """Was this agent's answer stopped by its model's safety check? Then {category, explanation}, which may both be None.
+    One that stops a helper doesn't count: the agent hears about that and goes on."""
+    about = event.get("message") or {} if event.get("type") == "assistant" else event if event.get("type") == "result" else {}
+    if about.get("stop_reason") != "refusal" or event.get("parent_tool_use_id") or event.get("type") == "assistant" and about.get("model") != "<synthetic>":
+        return None
+    return about.get("stop_details") or {}
 
 
 def lost():
@@ -896,12 +919,26 @@ def tool_detail(tool, state):
     return title
 
 
+def stop_blocked(no):
+    """End the app at once, and `run` tells Swampnet: Claude Code may go on by itself after this, and be stopped again and again."""
+    if ENDING.is_set():
+        return
+    ENDING.set()
+    print(f"Its model's safety check stopped it{' (' + str(no['category']) + ')' if no.get('category') else ''}. The same request isn't sent again.", flush=True)
+    BLOCKED.append([no.get("category") or "", no.get("explanation") or "", "resumed" if RESUMED.is_set() else ""])
+    for proc in list(RUNNING):
+        end(proc)
+
+
 def show(line, badge):
     """Print what Claude Code says, and pass on how much usage it has left."""
     try:
         event = json.loads(line)
-        kind = event.get("type")
+        kind, no = event.get("type"), blocked(event)
         MIDWAY.clear() if kind == "result" else MIDWAY.set()
+        if no is not None:
+            stop_blocked(no)
+            return
         if kind == "assistant":
             GOING.set()
         if not lost() or kind == "system":
@@ -1088,6 +1125,11 @@ def run(badge, argv, folder, env, finished=None):
         if says:
             threading.Thread(target=pass_on, args=(proc.stderr,), daemon=True).start()
         stopped = follow(badge, proc, reads, auto, finished)
+        if BLOCKED:
+            while not tell(badge, "blocked", *BLOCKED[0]):
+                time.sleep(ASK_EVERY)        # it must not be started on the same work before Swampnet knows
+            FAILED.set()
+            return False
         if auto and NO_AUTO.is_set():
             print("Its auto mode isn't available here. Starting it again without.", flush=True)
             return True
@@ -1201,6 +1243,8 @@ def watch(badge, args):
         argv += opencode_options(exe, args)
     reports, lists = False, False            # whether it can say who is signed in, and which models it has
     known = quick(exe, "--help")[1] if args[0] in ("claude", "antigravity") else ""
+    if args[0] == "claude":
+        argv += claude_keeps_model(known, args)
     if args[0] == "antigravity":
         argv += antigravity_options(known, args)
         reports = has_commands(known, "login", "usage")
@@ -1264,6 +1308,7 @@ def watch(badge, args):
             auto = can_auto and allowed["text"] == "auto" and not NO_AUTO.is_set()
             for flag in (FAILED, MIDWAY, GOING, RESUMED, ENDING):
                 flag.clear()
+            BLOCKED.clear()
             SAID[0] = TALK[0] = ""
             if reply.get("resume") and args[0] in CARRY_ON:
                 titled = [again if x == prompt else x for x in titled]

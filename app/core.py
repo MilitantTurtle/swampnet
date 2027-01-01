@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 
-from . import checks, files, handover, pause, recheck, routing, signin, skills, sync, undo, usage, who
+from . import checks, files, handover, pause, recheck, refusals, routing, signin, skills, sync, undo, usage, who
 from .checks import Checks, model_of
 from .estimate import REVIEW, WRITING, Estimate
 from .files import Oops
@@ -22,6 +22,7 @@ from .pause import Pause
 from .places import Places
 from .projects import Projects
 from .recheck import Recheck
+from .refusals import Refusals
 from .rules import MOST, Rules
 from .signin import SignIn
 from .speed import Speed
@@ -113,7 +114,7 @@ COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents
            ("tasks", "checked", "INTEGER DEFAULT 1"), ("tasks", "check_now", "INTEGER DEFAULT 0"), ("tasks", "check_why", "TEXT DEFAULT ''"),
            ("tasks", "pass_id", "INTEGER"), ("tasks", "fix_num", "INTEGER"), ("tasks", "undone_at", "REAL"),
            ("reviews", "author_model", "TEXT DEFAULT ''"), ("reviews", "reviewer_model", "TEXT DEFAULT ''"), ("reviews", "overruled", "INTEGER DEFAULT 0"),
-           *recheck.COLUMNS, *pause.COLUMNS, *signin.COLUMNS]
+           *recheck.COLUMNS, *pause.COLUMNS, *signin.COLUMNS, *refusals.COLUMNS]
 
 FAMILIES = {   # defaults offered when an agent is added; everything can be changed
     "claude": dict(strength=5, cost="high", wake="self"),
@@ -145,7 +146,7 @@ QUIET = 5 * 60            # seconds an agent's app may be silent before the page
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
 HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or message) during building before flagging as hung
-FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed"}      # not sent by the agent itself
+FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed", "blocked"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
@@ -207,7 +208,7 @@ def _ago(at):
     return "just now" if mins < 1 else f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago"
 
 
-class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
+class Hub(Undo, Checks, Recheck, Refusals, Pause, SignIn, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
     def __init__(self, db_path, command="python swamp.py", human="You", wait_seconds=30, preferences_path=None):
         self.command, self.human, self.wait_seconds = command, human, wait_seconds
         self.preferences_path = preferences_path
@@ -222,6 +223,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.rev = 1
+        self.spoke = {}                            # when each agent last ran a command itself
         self.waiting, self.polling = {}, {}        # agents in any waiting call; those in the free poller
         self.left, self.answered_at = {}, {}       # when an agent last ended such a call; when a project last got an answer about its plan
         self.began, self.goal_at = time.time(), {}  # when Swampnet started; when each project got its goal
@@ -551,6 +553,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
                 try:
                     self._touch(a)
                     if cmd not in FROM_WATCHER:
+                        self.spoke[a["id"]] = time.time()
                         self._clock_on(a)
                     if a["fails"] and cmd not in FROM_WATCHER:
                         self._set("agents", a["id"], fails=0)
@@ -690,6 +693,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
                         aid = a["id"]
                         self.waiting[aid] = self.waiting.get(aid, 0) + 1
                         self._touch(a)
+                        self.spoke[aid] = time.time()
                         self._clock_on(a)
                         if a["trouble"] and not a["aside"]:    # its app got this far, but only real work clears the count
                             self._bring_back(a, a["fails"])
@@ -1276,7 +1280,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         self._set("agents", a["id"], aside=why, asleep=1)
 
     def _bring_back(self, a, fails=0):
-        self._set("agents", a["id"], aside="", trouble="", trouble_at=None, retry_at=None, fails=fails)
+        self._set("agents", a["id"], aside="", trouble="", trouble_at=None, retry_at=None, fails=fails, **({} if fails else {"blocks": 0}))
 
     def _bring_back_due(self, p):
         """Those whose next try has come count again, to see whether it works now."""
@@ -1537,23 +1541,10 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         return self._one("SELECT * FROM tasks WHERE project_id=? AND asked_id=? AND status='refused' ORDER BY num", p["id"], a["id"])
 
     def _do_refuse(self, a, p, args):
-        """An agent won't do its task. One other agent is asked about it, once. After that it is the human's."""
+        """An agent won't do its task."""
         t = self._mine(a, p, args, ("doing", "changes"))
-        why, before = self._text(args[1:], "why"), json.loads(t["refusals"])
-        self._save_after(p, t)
-        self._set("agents", a["id"], sub_model=None, sub_job=None, sub_at=None)
-        self._set("tasks", t["id"], refusals=json.dumps(before + [{"name": a["name"], "why": why}]))
-        self._post(p["id"], a["name"], f"{a['name']} won't do task {t['num']}: {t['title']}\nRefusal: {why}", kind="event")
-        ranked = []
-        if p["ask_other"] and not before:
-            others = [g for g in self._team(p) if g["id"] != a["id"] and self._model_ready(g)]
-            ranked = self._rank(others, max(4, self._review_need(t)), a["family"], work=False)      # a judgement call, so a capable one
-        if ranked:
-            other = ranked[0][1]
-            self._set("tasks", t["id"], status="refused", asked_id=other["id"], sent_at=time.time(), note=f"{a['name']} won't do this. Refusal: {why}")
-            self._post(p["id"], "Swampnet", f"{other['name']} is asked whether it can take task {t['num']}, or whether {self.human} should look first.", kind="event")
+        if self._declined(a, p, t, self._text(args[1:], "why")):
             return self._then_next(a, "Noted. Another agent will look at your reason. Leave that task alone.")
-        self._refusal_to_human(p, t, f"{a['name']} won't do this. Refusal: {why}")
         return self._then_next(a, f"{self.human} has been told. Leave that task alone.")
 
     def _refusal_to_human(self, p, t, note):
@@ -1571,7 +1562,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         n, no = t["num"], json.loads(t["refusals"])[-1]
         return (f"A TEAMMATE DECLINED TASK {n}: {t['title']}\n\nWHAT IT ASKS\n{t['details']}\n\nFILES\n"
                 + "\n".join("- " + f for f in json.loads(t["files"]) or ["not worked out yet"]) + f"\n\nWHY {no['name'].upper()} DECLINED\n{no['why']}\n\n"
-                f"WHAT TO DO\nJudge for yourself whether that reason is right. Nobody expects you to say yes. Do not start the task yet.\n"
+                f"WHAT TO DO\nJudge for yourself whether that reason is right. Nobody expects you to say yes. Do not start the task yet.\n{self._careful()}\n"
                 "If the reason does not hold and you would do this task yourself, run:\n" + self._cmd(a, f'take {n} "why it is fine"')
                 + f"\nIf the concern is valid, you would not do it either, or you are not sure, {self.human} decides. Run:\n"
                 + self._cmd(a, f'concern {n} "what {self.human} should know"'))
@@ -1585,7 +1576,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
     def _do_take(self, a, p, args):
         t, why, no = self._opinion_on(a, p, args)
         self._set("tasks", t["id"], status="changes", owner_id=a["id"], asked_id=None, why=f"took it over after {no['name']} declined it",
-                  note=f"{no['name']} declined this task and you took it over. Check the files first, because it may have been started.")
+                  note=f"{no['name']} declined this task and you took it over. Check the files first, because it may have been started.\n\nWhy it was declined: {no['why']}\n\n{self._careful()}")
         self._post(p["id"], a["name"], f"{a['name']} takes over task {t['num']}, which {no['name']} declined: {why}", kind="event")
         return self._then_next(a, "The task is yours.")
 
@@ -2111,7 +2102,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         self._set("tasks", t["id"], **self._who_did(a))
         self._record_speed(t, a, diff)
         self._spend_on_task(a, t, diff)
-        self._set("agents", a["id"], sub_model=None, sub_job=None, sub_at=None)
+        self._set("agents", a["id"], sub_model=None, sub_job=None, sub_at=None, blocks=0)
         cols = dict(summary=summary, diff=diff, strays=json.dumps(strays), sent_at=time.time(), note="", simple=int("--simple" in flags and t["needs"] != "[]"))
         if cols["simple"] and not t["simple"]:
             self._post(p["id"], a["name"], f"{a['name']} couldn't {' and '.join(json.loads(t['needs']))} for task {n}, so it made a simple version: {summary}", kind="event")
@@ -2301,7 +2292,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         cur = self.db.execute("INSERT INTO projects(code,name,folder,brief,ask_me,ask_usage,test_cmd,created_at) VALUES(?,?,?,?,?,?,?,?)",
                               ("team-" + words(3), name, folder, d.get("brief", "").strip(),
                                int(d.get("ask_me", True)), int(bool(d.get("ask_usage"))), d.get("test_cmd", "").strip(), time.time()))
-        self._set("projects", cur.lastrowid, auto=int(bool(d.get("auto"))), made=int(d.get("made") is True))
+        self._set("projects", cur.lastrowid, auto=int(bool(d.get("auto"))), made=int(d.get("made") is True), ask_other=0)      # a declined task comes to the human
         for g in d.get("agents", []):
             self.gui_add_agent(dict(g, project=cur.lastrowid, **({"wake": "watcher"} if d.get("auto") else {})))
         self.gui_pick(dict(project=cur.lastrowid, members=d.get("members", []), folders=d.get("folders")))

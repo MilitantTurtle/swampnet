@@ -334,6 +334,7 @@ class Results(base.Project):
 
     def test_checker_who_takes_a_refused_task_does_not_check_it(self):
         checker = self.sent_back()
+        self.hub.human_call("update_project", dict(project=self.pid, ask_other=True))
         self.run_as("claude", "next")
         self.run_as("claude", "refuse", "1", "no thanks")
         self.run_as(checker, "next")
