@@ -9,7 +9,7 @@ import struct
 
 from .files import Oops
 
-USUAL = {"claude": "search the web", "gemini": "make images, search the web"}      # Claude Code and Antigravity
+USUAL = {"claude": "search the web, read images", "gemini": "make images, search the web, read images"}      # Claude Code and Antigravity
 PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
@@ -22,17 +22,23 @@ def _split(text):
     return out[:10]
 
 
-def can_do(agent):
-    """What an agent can do. The usual things belong to an app, so a model that runs in OpenCode doesn't get them."""
+def can_do(agent, extra_vision=None):
+    """What an agent can do. The usual things belong to an app, so a model that runs in OpenCode doesn't get them.
+    `extra_vision`: optional bool from ratings DB or Launchpad profile `mmproj`/vision flag."""
     said = _split(agent["skills"])
     if [x.lower() for x in said] == ["none"]:
         return []
+    if said:
+        return said
     own_app = not agent["runs_on"] and "/" not in (agent["model"] or "")
-    return said or (_split(USUAL.get(agent["family"])) if own_app else [])
+    out = _split(USUAL.get(agent["family"])) if own_app else []
+    if extra_vision is True and "read images" not in (x.lower() for x in out):
+        out.append("read images")
+    return out
 
 
-def able(agent, needs):
-    has = {x.lower() for x in can_do(agent)}
+def able(agent, needs, extra_vision=None):
+    has = {x.lower() for x in can_do(agent, extra_vision)}
     return all(n.lower() in has for n in needs)
 
 
@@ -75,11 +81,19 @@ def about(path, data):
 
 
 class Skills:
+    def _can_do(self, a):
+        extra = self.vision_for(a) if hasattr(self, "vision_for") else None
+        return can_do(a, extra)
+
+    def _able(self, a, needs):
+        extra = self.vision_for(a) if hasattr(self, "vision_for") else None
+        return able(a, needs, extra)
+
     def _known(self, p):
         """{ability: [names]} for everyone in the project who isn't set aside."""
         out = {}
         for a in self._agents(p["id"], joined=True):
-            for x in () if a["aside"] else can_do(a):
+            for x in () if a["aside"] else self._can_do(a):
                 out.setdefault(x.lower(), []).append(a["name"])
         return out
 
@@ -94,9 +108,9 @@ class Skills:
             if n.lower() not in known:
                 raise Oops(f'nobody on the team can "{n}". ' + (f'"needs" can be: {", ".join(known)}.' if known else 'Leave "needs" empty.'))
         owner = self._agent(t["owner_id"]) if t.get("owner_id") else None
-        if owner and not able(owner, t["needs"]):
+        if owner and not self._able(owner, t["needs"]):
             raise Oops(f"{owner['name']} can't {' and '.join(t['needs'])}. Let Swampnet choose, or pick one of: "
-                       + ", ".join(a["name"] for a in self._agents(p["id"], joined=True) if able(a, t["needs"])))
+                       + ", ".join(a["name"] for a in self._agents(p["id"], joined=True) if self._able(a, t["needs"])))
         return t
 
     def _needs_text(self, a, t):
@@ -104,7 +118,7 @@ class Skills:
         if not needs:
             return ""
         what, simple = " and ".join(needs), self._cmd(a, f'done {t["num"]} "why, and what you made instead" --simple')
-        if not able(a, needs):
+        if not self._able(a, needs):
             return (f"\n\nTHIS TASK NEEDS SOMEONE WHO CAN: {what}\nNobody who can is free, so make a simple version that works in its place, for example "
                     f"a background drawn with code. Don't say that it is more than that. When it is finished, run this in place of the usual done:\n{simple}")
         return (f"\n\nTHIS TASK NEEDS YOU TO: {what}\nUse your app's own tool for it. If that saves files somewhere else, copy them into the "

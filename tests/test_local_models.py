@@ -83,7 +83,7 @@ class LocalModels(unittest.TestCase):
                  dict(id="t", model_id="small", group="Bonsai 27B", name="Bonsai 27B — Thinking", recommended={"context": 32768})]
         with mock.patch.dict(globals(), CATALOG=items):
             big, small = self.local.look()["launchpad"]["models"]
-            self.assertEqual((big["profile"], big["presets"][0]), ("e", dict(id="e", short="Fast 128K", about="remembers 128K, thinks first")))
+            self.assertEqual((big["profile"], big["presets"][0]), ("e", dict(id="e", short="Fast 128K", about="remembers 128K, thinks first", vision=False)))
             self.assertEqual((big["strength"], big["tight"], small["strength"], small["tight"]), (2, False, 1, True))
             self.assertIn("Tight fit: it remembers only 32K", small["why"])
             r = self.local.add(dict(project=0, card="m", profile="f", strength=3))

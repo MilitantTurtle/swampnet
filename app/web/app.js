@@ -319,6 +319,7 @@ function drawAgents() {
       ${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by) ? `<div class="small muted">${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by)}</div>` : ""}
       ${a.hung_since ? `<div class="small late">No log activity for ${ago(a.hung_since).replace(/ ago$/, "")}. May be hung.</div><div class="row"><button class="primary" data-act="hung-retry" data-id="${a.id}">Stop &amp; retry</button>${a.hung_task ? `<button data-act="hung-pass" data-id="${a.hung_task}">Pass task on</button>` : ""}</div>` : ""}
       ${a.aside || a.trouble ? `<div class="small late">${esc(a.aside || a.trouble)}</div><div><button class="primary" data-act="bring-back" data-id="${a.id}">Try again</button></div>` : ""}
+      ${a.cost === "free" && (a.model || "").startsWith("openrouter/") && offers?.length && !offerOf(a.model) ? '<div class="small late">This free model is no longer on OpenRouter\'s list.</div>' : ""}
       ${doing ? `<div class="small">${doing}</div>` : ""}
       ${a.sub_at ? `<div class="small helper">Helper: ${esc(a.sub_model)}, ${esc(a.sub_job)}</div>` : ""}
       ${acc && acc.left_pct != null ? `<div class="agent-usage"><div class="meter" title="Usage left on ${esc(acc.name)}"><i style="width:${acc.left_pct}%"></i></div><div class="small muted">${guessed(acc) ? "About " : ""}${Math.round(acc.left_pct)}% left${acc.resets_at ? `, ${until(acc.resets_at)}` : ""}${S.now - acc.updated_at > 86400 ? `, last update: ${ago(acc.updated_at).replace(/ ago$/, "")}` : ""}</div></div>` : ""}
@@ -705,13 +706,44 @@ const padOf = (a) => a.runs_on === "launchpad" && local?.launchpad.models.find((
 /* What OpenRouter's list and the public ratings DB say about a model. */
 const hasRating = (m) => m?.score != null || m?.coding_score != null;
 const rateBy = () => localStorage.rateBy || "both";
+const ratingBests = () => ({
+  bs: ratings?.best_score || Math.max(0, ...(offers || []).map((x) => x.score || 0)),
+  bc: ratings?.best_coding || Math.max(0, ...(offers || []).map((x) => x.coding_score || 0)),
+});
+const engOffsets = () => {
+  if (ratings?.eng_offsets && (ratings.eng_offsets.intel != null || ratings.eng_offsets.coding != null)) return ratings.eng_offsets;
+  const rows = Object.values(ratings?.scores || {}).length ? Object.values(ratings.scores) : (offers || []);
+  const id = [], cd = [];
+  for (const x of rows) {
+    if (x?.engineering_score == null) continue;
+    if (x.score != null) id.push(x.score - x.engineering_score);
+    if (x.coding_score != null) cd.push(x.coding_score - x.engineering_score);
+  }
+  const avg = (a) => a.length >= 3 ? Math.round((a.reduce((s, n) => s + n, 0) / a.length) * 100) / 100 : null;
+  return { intel: avg(id), coding: avg(cd) };
+};
+const swampInfo = (m) => {
+  const { bs, bc } = ratingBests();
+  const s = m?.score, c = m?.coding_score, e = m?.engineering_score;
+  if (s != null && c != null && bs > 0 && bc > 0) {
+    return { avg: Math.round(((s / bs) + (c / bc)) * 50), est: false, est_score: null, est_coding: null };
+  }
+  const off = engOffsets();
+  const est_score = s == null && e != null && off.intel != null && bs > 0 ? Math.round(Math.max(0, Math.min(bs, e + off.intel)) * 10) / 10 : null;
+  const est_coding = c == null && e != null && off.coding != null && bc > 0 ? Math.round(Math.max(0, Math.min(bc, e + off.coding)) * 10) / 10 : null;
+  const su = s ?? est_score, cu = c ?? est_coding;
+  const parts = [su != null && bs > 0 ? su / bs : null, cu != null && bc > 0 ? cu / bc : null].filter((x) => x != null);
+  if (!parts.length) return { avg: null, est: false, est_score: null, est_coding: null };
+  return { avg: Math.round((parts.reduce((a, b) => a + b, 0) / parts.length) * 100), est: true, est_score, est_coding };
+};
 const ratingRatio = (m, mode = rateBy()) => {
-  const bs = ratings?.best_score || Math.max(0, ...(offers || []).map((x) => x.score || 0));
-  const bc = ratings?.best_coding || Math.max(0, ...(offers || []).map((x) => x.coding_score || 0));
+  const { bs, bc } = ratingBests();
   const sp = m?.score != null && bs > 0 ? m.score / bs : null;
   const cp = m?.coding_score != null && bc > 0 ? m.coding_score / bc : null;
   if (mode === "coding") return cp ?? sp;
   if (mode === "intel") return sp ?? cp;
+  const sw = m?.swamp_avg != null ? m.swamp_avg : swampInfo(m).avg;
+  if (sw != null) return sw / 100;
   const parts = [sp, cp].filter((x) => x != null);
   return parts.length ? parts.reduce((a, b) => a + b, 0) / parts.length : null;
 };
@@ -722,8 +754,12 @@ const strengthByMode = (m, mode = rateBy()) => {
   return 1 + [.20, .35, .55, .72, .88].filter((step) => r >= step).length;
 };
 const bothPct = (m) => { const r = ratingRatio(m, "both"); return r == null ? null : Math.round(r * 100); };
-const withMode = (m) => ({ ...m, strength: strengthByMode(m), both_score: m.both_score ?? bothPct(m) });
-const sweNorm = (s) => String(s || "").toLowerCase().split("/").pop().split(":")[0].replace(/(\d)p(\d)/g, "$1$2").replace(/[^a-z0-9]+/g, "");
+const withMode = (m) => {
+  const sw = swampInfo(m);
+  const next = { ...m, swamp_avg: sw.avg ?? m.swamp_avg ?? null, swamp_est: sw.avg != null ? sw.est : !!m.swamp_est, est_score: sw.est_score, est_coding: sw.est_coding };
+  return { ...next, strength: strengthByMode(next), both_score: next.both_score ?? bothPct(next) };
+};
+const sweNorm = (s) => String(s || "").toLowerCase().split("/").pop().split(":")[0].replace(/\+/g, "plus").replace(/(\d)p(\d)/g, "$1$2").replace(/[^a-z0-9]+/g, "");
 const sweFor = (s) => {
   const map = ratings?.swe_scores; if (!map) return null;
   for (const cand of (Array.isArray(s) ? s : [s])) {
@@ -736,13 +772,27 @@ const BENCH_NAMES = { verified: "SWE", lite: "SWE Lite", pro: "SWE Pro", tb21: "
 const sweText = (swe) => swe ? `${BENCH_NAMES[swe.board] || "SWE"} ${swe.resolved}%${swe.self_reported ? " · self-reported" : ""}` : "";
 const aaEffortsFor = (s) => {
   const list = ratings?.aa_models; if (!list?.length) return [];
-  const k = sweNorm(s);
-  return list.filter((x) => x.key === k);
+  const cands = (Array.isArray(s) ? s : [s]).filter(Boolean);
+  for (const item of cands) {
+    const raw = String(item).toLowerCase().split(":")[0];
+    const parts = raw.split("/"), tail = parts.pop(), vend = parts.pop() || "";
+    const bare = tail.replace(/[-.]0$/, "");
+    const keys = [sweNorm(tail), ...(bare !== tail ? [sweNorm(bare)] : []), ...(vend ? [sweNorm(vend + tail), ...(bare !== tail ? [sweNorm(vend + bare)] : [])] : [])].filter(Boolean);
+    for (const k of keys) {
+      const hits = list.filter((x) => x.key === k);
+      if (hits.length) return hits;
+    }
+  }
+  return [];
+};
+const aaScoreFor = (s) => {
+  const vals = aaEffortsFor(s).map((x) => x.score).filter((v) => v != null);
+  return vals.length ? Math.max(...vals) : null;
 };
 const aaEffortLine = (s) => {
   const rows = aaEffortsFor(s);
   if (!rows.length) return "";
-  const order = { none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6, "": 7 };
+  const order = { none: 0, "non-reasoning": 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6, "": 7 };
   const sorted = [...rows].sort((a, b) => (order[a.effort] ?? 9) - (order[b.effort] ?? 9));
   const bits = sorted.map((r) => {
     const val = [r.score != null ? `${Math.round(r.score)}` : "", r.coding_score != null ? `c${Math.round(r.coding_score)}` : ""].filter(Boolean).join("/");
@@ -750,12 +800,23 @@ const aaEffortLine = (s) => {
   });
   return `<div class="small muted">AA${ratings?.aa_version ? ` ${esc(ratings.aa_version)}` : ""}: ${bits.join(" · ")}</div>`;
 };
-const aaKeyBox = () => `<details class="group-fold"><summary><h3>Optional: Artificial Analysis API key${ratings?.aa_on ? " (connected)" : ""}</h3></summary><div class="stack" style="margin-top:8px">
-  <p class="small muted">Free key (1,000 req/day) adds per-effort reasoning scores and median tokens/sec from <a href="https://artificialanalysis.ai/" target="_blank" rel="noopener">Artificial Analysis</a>.</p>
-  ${ratings?.aa_on
-    ? `<div class="row"><span class="free-tag">Connected</span><span class="small muted">${(ratings.aa_models || []).length} scored entries${ratings.aa_version ? ` (${esc(ratings.aa_version)})` : ""}</span><button type="button" class="plain danger" data-act="aa-forget" style="margin-left:auto">Remove key</button></div>`
-    : `<form data-form="aa-key" class="row" style="flex-wrap:wrap"><input type="password" name="key" ${draftAttr("d-aakey")} placeholder="Paste Artificial Analysis API key" autocomplete="off" style="flex:1;min-width:180px"><button class="primary">Save key</button><a class="btn" href="https://artificialanalysis.ai/insights" target="_blank" rel="noopener">Get free key ↗</a></form>`}
-</div></details>`;
+const aaKeyBox = () => {
+  const s = ratings?.sources || {};
+  const parts = [
+    s.openrouter ? `${Object.keys(ratings?.scores || {}).length} AA v5 models` : "",
+    s.swe_bench ? `${Object.keys(ratings?.swe_scores || {}).length} SWE-bench` : "",
+    s.free_llm ? `${Object.keys(ratings?.free_llm || {}).length} free providers` : "",
+  ].filter(Boolean);
+  return `<div class="stack"><h2>Model scores</h2>
+    <p class="muted">Used to rate and sort models across OpenRouter and Add an API. Cached for 24 hours in <code>Data/model_ratings.json</code>.</p>
+    <div class="row" style="flex-wrap:wrap"><span class="small muted">${parts.length ? parts.join(" · ") : ratings ? "No cached scores yet." : "Loading cached scores..."}</span><button type="button" data-act="api-refresh" style="margin-left:auto">Refresh scores</button></div>
+    <div class="stack"><h3>Artificial Analysis API key (optional)</h3>
+      <p class="small muted">Free key (1,000 req/day) adds per-effort Intelligence Index scores (coding &amp; speed need a paid plan) from <a href="https://artificialanalysis.ai/" target="_blank" rel="noopener">Artificial Analysis</a>'s <code>/free</code> endpoint. Stored locked with Windows DPAPI on Windows.</p>
+      ${ratings?.aa_on
+        ? `<div class="row"><span class="free-tag">Connected</span><span class="small muted">${(ratings.aa_models || []).length} scored entries${ratings.aa_version ? ` (${esc(ratings.aa_version)})` : ""}</span><button type="button" class="plain danger" data-act="aa-forget" style="margin-left:auto">Remove key</button></div>`
+        : `<div class="row" style="flex-wrap:wrap"><input type="password" ${draftAttr("d-aakey")} placeholder="Paste Artificial Analysis API key" autocomplete="off" style="flex:1;min-width:180px"><button type="button" class="primary" data-act="aa-save">Save key</button><a class="btn" href="https://artificialanalysis.ai/api-key-management-redirect" target="_blank" rel="noopener">Get free key ↗</a></div>`}</div>
+  </div>`;
+};
 const LEVELS = [
   ["extreme", "Good for extreme tasks", (m) => hasRating(m) && strengthByMode(m) >= 6],
   ["very_hard", "Good for very hard tasks", (m) => hasRating(m) && strengthByMode(m) === 5],
@@ -768,6 +829,7 @@ const LEVELS = [
 const scoreBits = (m) => [m?.coding_score != null ? `coding ${Math.round(m.coding_score)}` : "",
   m?.score != null ? `${m.coding_score != null ? "intel" : "score"} ${Math.round(m.score)}` : "",
   !hasRating(m) && m?.engineering_score != null ? `eng ${Math.round(m.engineering_score)}` : "",
+  m?.swamp_avg != null && m?.swamp_est ? `avg ~${m.swamp_avg} est.` : "",
   m?.swe ? sweText(m.swe) : ""].filter(Boolean).join(", ");
 const levelOf = (m) => LEVELS.find(([, , is]) => is(m))[1] + (scoreBits(m) ? ` (${scoreBits(m)})` : "");
 const priceOf = (m) => m.free ? "Free" : m.price_in != null && m.price_out != null ? `${dollars(m.price_in)} in, ${dollars(m.price_out)} out per million tokens` : "";
@@ -839,7 +901,8 @@ const ratingFor = (short, pref = "") => {
     const hit = keys.find((k) => sweNorm(k.split("/").pop()) === n);
     if (hit) return s[hit];
   }
-  return null;
+  const aaS = aaScoreFor(cands);
+  return aaS != null ? { score: aaS, coding_score: null, engineering_score: null, aa_fill: true } : null;
 };
 const apiModelMeta = (short, target) => {
   const p = apiProv(target), isSub = !!p.sub;
@@ -873,19 +936,22 @@ function pickModel(o) {
   const find = (drafts["d-find"] || "").toLowerCase().split(/\s+/).filter(Boolean), only = drafts["d-onlyfree"], level = LEVELS.find(([k]) => k === drafts["d-level"]);
   const sort = drafts["d-sort"] ?? localStorage.orSort ?? (level && level[0] !== "unrated" ? "both" : "");
   const price = (m) => (3 * m.price_in + m.price_out) / 4;
-  const list = (offers || []).map((m) => withMode({ ...m, swe: sweFor(m.id) })).filter((m) => (!only || m.free) && find.every((w) => `${m.id} ${m.name}`.toLowerCase().includes(w)) && (!level || level[2](m)));
-  if (sort === "both") list.sort((a, b) => (b.both_score ?? -1) - (a.both_score ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || price(a) - price(b));
-  else if (sort === "coding") list.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.score ?? -1) - (a.score ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || price(a) - price(b));
-  else if (sort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || price(a) - price(b));
-  else if (sort === "swe") list.sort((a, b) => (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || (b.both_score ?? -1) - (a.both_score ?? -1));
-  else if (sort === "value") list.sort((a, b) => (valueOf(b) ?? -1) - (valueOf(a) ?? -1) || (b.both_score ?? -1) - (a.both_score ?? -1));
-  else if (sort === "cost") list.sort((a, b) => price(a) - price(b) || (b.both_score ?? -1) - (a.both_score ?? -1));
-  else if (sort === "cost-desc") list.sort((a, b) => price(b) - price(a) || (b.both_score ?? -1) - (a.both_score ?? -1));
-  else if (sort === "context") list.sort((a, b) => b.context - a.context || (b.both_score ?? -1) - (a.both_score ?? -1));
+  const list = (offers || []).map((m) => {
+    const base = m.score != null ? m : (() => { const aaS = aaScoreFor(m.id); return aaS != null ? { ...m, score: aaS, aa_fill: true } : m; })();
+    return withMode({ ...base, swe: sweFor(m.id) });
+  }).filter((m) => (!only || m.free) && find.every((w) => `${m.id} ${m.name}`.toLowerCase().includes(w)) && (!level || level[2](m)));
+  if (sort === "both") list.sort((a, b) => (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || price(a) - price(b));
+  else if (sort === "coding") list.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || price(a) - price(b));
+  else if (sort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || price(a) - price(b));
+  else if (sort === "swe") list.sort((a, b) => (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
+  else if (sort === "value") list.sort((a, b) => (valueOf(b) ?? -1) - (valueOf(a) ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
+  else if (sort === "cost") list.sort((a, b) => price(a) - price(b) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
+  else if (sort === "cost-desc") list.sort((a, b) => price(b) - price(a) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
+  else if (sort === "context") list.sort((a, b) => b.context - a.context || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
   return `<div class="stack"><h2>Models from OpenRouter</h2>
     <p class="small muted">${o.free_left != null ? `${o.free_left} of ${o.free_limit} free requests left today. One task can take dozens. ` : ""}${o.new ? "OpenRouter says you haven't bought credit yet, so paid models won't answer. " : ""}Some companies behind free models may train on what you send. You choose that in OpenRouter's privacy settings.</p>
-    <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus style="flex:1;min-width:140px"><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k.replace("_", " ")} tasks`])], "")}</select><select ${draftAttr("d-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Free, newest"], ["value", "Sort: Best value"], ["both", "Sort: Both (avg)"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ["cost", "Sort: Cheapest"], ["cost-desc", "Sort: Costliest"], ["context", "Sort: Context"]], sort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
-    <p class="small muted">Scores are Artificial Analysis's v5 coding agent and intelligence indices, compared with the best model. Not rated doesn't mean weak: most models have no score yet, including most free ones. Those start as medium, or easy if they're small. Swampnet also counts how well each one's own tasks go.</p>
+    <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus style="flex:1;min-width:140px"><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k.replace("_", " ")} tasks`])], "")}</select><select ${draftAttr("d-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Free, newest"], ["value", "Sort: Best value"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ["cost", "Sort: Cheapest"], ["cost-desc", "Sort: Costliest"], ["context", "Sort: Context"]], sort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
+    <p class="small muted">Scores are Artificial Analysis's v5 coding agent and intelligence indices, compared with the best model. Real benchmark sorts stay exact; Swampnet avg fills a missing intel or coding score from engineering_index and marks it est. Not rated doesn't mean weak: those start as medium, or easy if small. Swampnet also counts how well each one's own tasks go.</p>
     <div class="offers">${offers ? list.slice(0, 60).map((m) => `<div class="offer"><div><strong>${modelLabel(m.name)}</strong>${m.free ? `<span class="free-tag">Free</span>` : valueText(m) ? `<span class="meta-tag">${valueText(m)}</span>` : ""}<div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div>${aaEffortLine(m.id)}</div>
       <button type="button" data-act="openrouter-add" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">${S.team.some((a) => a.model === `openrouter/${m.id}`) ? "Add another" : "Add"}</button></div>`).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
     <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain danger" data-act="openrouter-forget" style="margin-left:auto">Remove the key</button></div></div>`;
@@ -917,7 +983,7 @@ const DIALOGS = {
     ${closeRow('<button class="primary">Create project</button>')}</form>`,
 
   settings: () => {
-    const p = S.project, tabs = [["project", "This project"], ["team", "Team"], ["prefs", "Preferences"], ...(S.window ? [["window", "Window"]] : []), ...(S.remote ? [["devices", "Other devices"]] : [])];
+    const p = S.project, tabs = [["project", "This project"], ["team", "Team"], ["scores", "Model scores"], ["prefs", "Preferences"], ...(S.window ? [["window", "Window"]] : []), ...(S.remote ? [["devices", "Other devices"]] : [])];
     const page = (k, html) => `<section${settingsTab === k ? "" : " hidden"}>${html}</section>`;
     return `<form data-form="settings" class="settings"><nav class="set-tabs" aria-label="Settings">${tabs.map(([k, l]) => `<button type="button" data-act="settings-tab" data-id="${k}" aria-pressed="${settingsTab === k}">${l}</button>`).join("")}</nav>
     <div class="set-pages">${page("project", `<div><h2>${esc(p.name)}</h2><p class="muted text">${esc(p.folder)}</p></div>
@@ -943,6 +1009,7 @@ const DIALOGS = {
       ${fold("s-handover", "Handover", `<label class="check"><input type="checkbox" name="handover" ${draftAttr("d-handover")}${p.handover ? " checked" : ""}> Write HANDOVER.md when the project is finished or an agent reaches its usage limit</label>
         <div><button type="button" data-act="handover">Write it now</button></div>`)}`)}
     ${page("team", `<h2>Your team</h2><p class="muted">For every project. Changes here apply at once.</p>${teamList()}<div class="row"><button type="button" data-act="add-mate">Add another agent or account</button><button type="button" class="plain" data-act="setup">Setup steps</button></div>`)}
+    ${page("scores", aaKeyBox())}
     ${page("prefs", `<h2>What you prefer</h2>${field("In every project", `<textarea name="preferences" ${draftAttr("d-prefs")} rows="14" placeholder="Simple over clever. Works offline. Ask me before adding a paid service.">${esc(S.preferences)}</textarea>`, "Agents read this before they suggest, plan or vote. Keep it short.")}`)}
     ${S.window ? page("window", `<h2>Window</h2>${windowRow(S.window)}`) : ""}
     ${S.remote ? page("devices", `<h2>Other devices</h2><p>${S.remote.url ? `On, at <code>${esc(S.remote.url)}</code>` : S.remote.problem ? esc(S.remote.problem) : "Off"}</p><p class="muted">Open Swampnet on your phone, or let agents on another computer join.</p><div><button type="button" data-act="remote">${S.remote.url ? "Change..." : "Set it up..."}</button></div>`) : ""}</div>
@@ -1041,11 +1108,11 @@ const DIALOGS = {
         const bp = blendPrice(m);
         return { ...m, bp, val: bp != null && bp > 0 ? (ratingRatio(m) ?? 0) * 100 / bp : bp === 0 ? Infinity : null };
       }).filter((m) => hasRating(m) && m.bp != null && m.strength >= bvMin && m.bp <= bvMax && bvFind.every((w) => m.id.toLowerCase().includes(w)));
-      if (bvSort === "value") items.sort((a, b) => (b.val ?? -1) - (a.val ?? -1) || (b.both_score ?? -1) - (a.both_score ?? -1));
-      else if (bvSort === "both") items.sort((a, b) => (b.both_score ?? -1) - (a.both_score ?? -1) || (a.bp ?? 999) - (b.bp ?? 999));
-      else if (bvSort === "coding") items.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (a.bp ?? 999) - (b.bp ?? 999));
-      else if (bvSort === "score") items.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (a.bp ?? 999) - (b.bp ?? 999));
-      else if (bvSort === "cost") items.sort((a, b) => (a.bp ?? 999) - (b.bp ?? 999) || (b.both_score ?? -1) - (a.both_score ?? -1));
+      if (bvSort === "value") items.sort((a, b) => (b.val ?? -1) - (a.val ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
+      else if (bvSort === "both") items.sort((a, b) => (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (a.bp ?? 999) - (b.bp ?? 999));
+      else if (bvSort === "coding") items.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (a.bp ?? 999) - (b.bp ?? 999));
+      else if (bvSort === "score") items.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (a.bp ?? 999) - (b.bp ?? 999));
+      else if (bvSort === "cost") items.sort((a, b) => (a.bp ?? 999) - (b.bp ?? 999) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
       else if (bvSort === "context") items.sort((a, b) => (b.context || 0) - (a.context || 0) || (b.val ?? -1) - (a.val ?? -1));
       const rows = items.slice(0, 60).map((m) => {
         const pref = m.id.split("/")[0], matchProv = API_PROVIDERS.find((p) => p.scorePrefix === `${pref}/`);
@@ -1057,7 +1124,7 @@ const DIALOGS = {
         return `<div class="offer"><div><strong>${esc(m.id)}</strong>${badge}<div class="small muted"><strong>${levelOf(m)}</strong> · ${dollars(m.bp)}/M blended (${dollars(m.price_in)} in, ${dollars(m.price_out)} out)${m.context ? ` · ${room(m.context)}` : ""}</div></div>${btn}</div>`;
       }).join("");
       return `<div class="stack"><h2>Add an API</h2>${tabs}
-        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-bv-find")} placeholder="deepseek glm gemini" aria-label="Find a model" style="flex:1;min-width:130px"><select ${draftAttr("d-bv-min")} aria-label="Minimum level" style="width:auto;flex:none">${options([["0", "Any level"], ["3", "Medium+"], ["4", "Hard+"], ["5", "Very hard+"], ["6", "Extreme"]], String(bvMin))}</select><select ${draftAttr("d-bv-max")} aria-label="Max price" style="width:auto;flex:none">${options([["", "Any $/M"], ["0.25", "≤ $0.25/M"], ["0.5", "≤ $0.50/M"], ["1", "≤ $1/M"], ["3", "≤ $3/M"], ["5", "≤ $5/M"]], drafts["d-bv-max"] || "")}</select><select ${draftAttr("d-bv-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["value", "Sort: Best value"], ["both", "Sort: Both (avg)"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["cost", "Sort: Cheapest"], ["context", "Sort: Context"]], bvSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select></div>
+        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-bv-find")} placeholder="deepseek glm gemini" aria-label="Find a model" style="flex:1;min-width:130px"><select ${draftAttr("d-bv-min")} aria-label="Minimum level" style="width:auto;flex:none">${options([["0", "Any level"], ["3", "Medium+"], ["4", "Hard+"], ["5", "Very hard+"], ["6", "Extreme"]], String(bvMin))}</select><select ${draftAttr("d-bv-max")} aria-label="Max price" style="width:auto;flex:none">${options([["", "Any $/M"], ["0.25", "≤ $0.25/M"], ["0.5", "≤ $0.50/M"], ["1", "≤ $1/M"], ["3", "≤ $3/M"], ["5", "≤ $5/M"]], drafts["d-bv-max"] || "")}</select><select ${draftAttr("d-bv-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["value", "Sort: Best value"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["cost", "Sort: Cheapest"], ["context", "Sort: Context"]], bvSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select></div>
         <p class="small muted">Value is <strong>score (0–100) ÷ blended $ per 1M tokens</strong> (75% input / 25% output).</p>
         <div class="offers">${ratings?.sources?.openrouter ? (rows || "<p>Nothing matches.</p>") : "<p>Loading scores &amp; pricing...</p>"}</div>
         ${credit}
@@ -1101,12 +1168,12 @@ const DIALOGS = {
         }
       }
       const list = [...grouped.values()].filter((g) => bfFind.every((w) => `${g.name} ${g.key} ${g.providers.map((p) => p.name).join(" ")}`.toLowerCase().includes(w)));
-      if (bfSort === "both") list.sort((a, b) => (b.both_score ?? -1) - (a.both_score ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || b.providers.length - a.providers.length);
-      else if (bfSort === "coding") list.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.score ?? -1) - (a.score ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || b.providers.length - a.providers.length);
-      else if (bfSort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || b.providers.length - a.providers.length);
-      else if (bfSort === "swe") list.sort((a, b) => (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || (b.both_score ?? -1) - (a.both_score ?? -1));
-      else if (bfSort === "providers") list.sort((a, b) => b.providers.length - a.providers.length || (b.both_score ?? -1) - (a.both_score ?? -1));
-      else if (bfSort === "context") list.sort((a, b) => b.context - a.context || (b.both_score ?? -1) - (a.both_score ?? -1));
+      if (bfSort === "both") list.sort((a, b) => (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || b.providers.length - a.providers.length);
+      else if (bfSort === "coding") list.sort((a, b) => (b.coding_score ?? -1) - (a.coding_score ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || b.providers.length - a.providers.length);
+      else if (bfSort === "score") list.sort((a, b) => (b.score ?? -1) - (a.score ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1) || (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || b.providers.length - a.providers.length);
+      else if (bfSort === "swe") list.sort((a, b) => (b.swe?.resolved ?? -1) - (a.swe?.resolved ?? -1) || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
+      else if (bfSort === "providers") list.sort((a, b) => b.providers.length - a.providers.length || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
+      else if (bfSort === "context") list.sort((a, b) => b.context - a.context || (b.swamp_avg ?? -1) - (a.swamp_avg ?? -1));
       const rows = list.slice(0, 60).map((g) => {
         const chips = g.providers.slice(0, 5).map((p) => {
           const isUp = p.status === "ok" || p.status === "up";
@@ -1121,7 +1188,7 @@ const DIALOGS = {
       }).join("");
       const ready = ratings?.sources?.free_llm;
       return `<div class="stack"><h2>Add an API</h2>${tabs}
-        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-bf-find")} placeholder="glm deepseek gemini" aria-label="Find a free model" style="flex:1;min-width:140px"><select ${draftAttr("d-bf-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["both", "Sort: Both (avg)"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ["providers", "Sort: Most providers"], ["context", "Sort: Context"]], bfSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-opencode")}${onlyOC ? " checked" : ""}> In OpenCode</label><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-nocard")}> No card only</label></div>
+        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-bf-find")} placeholder="glm deepseek gemini" aria-label="Find a free model" style="flex:1;min-width:140px"><select ${draftAttr("d-bf-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ["providers", "Sort: Most providers"], ["context", "Sort: Context"]], bfSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-opencode")}${onlyOC ? " checked" : ""}> In OpenCode</label><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-nocard")}> No card only</label></div>
         <div class="offers">${ready ? (rows || "<p>Nothing matches.</p>") : "<p>Loading live free-tier directory from free-llm.com...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
         ${credit}
         <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain" data-act="api-refresh">Refresh data</button></div></div>`;
@@ -1154,7 +1221,6 @@ const DIALOGS = {
       <p>Run this in ${S.windows ? "Command Prompt" : "a terminal"} and paste your <strong>${esc(prov.label)}</strong> key:</p>
       <div class="row" style="flex-wrap:nowrap"><code style="flex:1;overflow-wrap:anywhere">${esc(cmd)}</code><button type="button" data-act="copy-api">Copy</button><button type="button" class="plain" data-act="copy-logout" data-target="${esc(target)}" title="Copy command to remove this login from OpenCode">Log out</button></div>
       <p class="small muted">OpenCode keeps the key. Swampnet never sees it. OpenCode is only needed for APIs or local models — not for Claude Code or Antigravity.</p>
-      ${aaKeyBox()}
       ${credit}
       <div class="row"><button type="button" class="primary" data-act="api-check">I've signed in — Check models</button><button type="button" class="plain" data-act="next">Skip</button></div></div>`;
     if (apiState.checking) return `<div class="stack"><h2>Add an API</h2>${tabs}<p>Checking OpenCode's model list for <strong>${esc(prov.label)}</strong>...</p><div class="row"><button type="button" class="plain" data-act="api-back">Back</button></div></div>`;
@@ -1186,12 +1252,12 @@ const DIALOGS = {
       }) : { score: null, coding_score: null, engineering_score: null, both_score: null, swe: null, strength: 3, context: meta.context };
       return { full, short, meta, m };
     }).filter((x) => (!aOnlyFree || x.meta.free) && aFind.every((w) => x.full.toLowerCase().includes(w)) && (!aLevel || aLevel[2](x.m)));
-    if (aSort === "both") entries.sort((a, b) => (b.m.both_score ?? -1) - (a.m.both_score ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
-    else if (aSort === "coding") entries.sort((a, b) => (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || (b.m.score ?? -1) - (a.m.score ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
-    else if (aSort === "score") entries.sort((a, b) => (b.m.score ?? -1) - (a.m.score ?? -1) || (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
-    else if (aSort === "swe") entries.sort((a, b) => (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || (b.m.both_score ?? -1) - (a.m.both_score ?? -1));
-    else if (aSort === "cost") entries.sort((a, b) => priceVal(a) - priceVal(b) || (b.m.both_score ?? -1) - (a.m.both_score ?? -1));
-    else if (aSort === "context") entries.sort((a, b) => (b.m.context || 0) - (a.m.context || 0) || (b.m.both_score ?? -1) - (a.m.both_score ?? -1));
+    if (aSort === "both") entries.sort((a, b) => (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
+    else if (aSort === "coding") entries.sort((a, b) => (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
+    else if (aSort === "score") entries.sort((a, b) => (b.m.score ?? -1) - (a.m.score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
+    else if (aSort === "swe") entries.sort((a, b) => (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
+    else if (aSort === "cost") entries.sort((a, b) => priceVal(a) - priceVal(b) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
+    else if (aSort === "context") entries.sort((a, b) => (b.m.context || 0) - (a.m.context || 0) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
     else if (aSort === "name") entries.sort((a, b) => a.short.localeCompare(b.short));
     const rows = entries.slice(0, 80).map(({ full, short, meta, m }) => {
       const has = S.team.some((a) => a.model === full);
@@ -1204,7 +1270,7 @@ const DIALOGS = {
     return `<div class="stack"><h2>Pick your ${esc(prov.label)} models</h2>${tabs}
       ${apiState.error ? `<p class="small late">${esc(apiState.error)}</p>` : ""}
       ${list.length ? `${field("Account", `<input ${draftAttr("d-api-account")} value="${esc(account)}" autocomplete="off">`, "All models you add here share this account's usage limits.")}
-        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-api-find")} placeholder="flash" aria-label="Find a model" style="flex:1;min-width:120px"><select ${draftAttr("d-api-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k.replace("_", " ")} tasks`])], "")}</select><select ${draftAttr("d-api-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Default"], ["both", "Sort: Both (avg)"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ...(isSub ? [] : [["cost", "Sort: Cheapest"]]), ["context", "Sort: Context"], ["name", "Sort: Name"]], aSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select>${isSub ? "" : `<label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-api-onlyfree")}> Only free</label>`}</div>
+        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-api-find")} placeholder="flash" aria-label="Find a model" style="flex:1;min-width:120px"><select ${draftAttr("d-api-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k.replace("_", " ")} tasks`])], "")}</select><select ${draftAttr("d-api-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Default"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ...(isSub ? [] : [["cost", "Sort: Cheapest"]]), ["context", "Sort: Context"], ["name", "Sort: Name"]], aSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select>${isSub ? "" : `<label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-api-onlyfree")}> Only free</label>`}</div>
         <div class="offers">${rows || "<p>Nothing matches.</p>"}${entries.length > 80 ? `<p class="small muted">${entries.length - 80} more. Type a name to narrow it down.</p>` : ""}</div>`
         : `<p>No <strong>${esc(prov.label)}</strong> models showed up yet. Make sure you finished <code>auth login ${esc(target)}</code>, then check again.</p>`}
       ${list.length ? `<details class="group-fold"><summary><h3>Add a model manually</h3></summary><div class="stack">${manual}</div></details>` : manual}
@@ -1371,6 +1437,7 @@ const ACTS = {
   openrouter: async () => { show("openrouter"); if (!ratings) loadRatings(); if (S.openrouter.on) loadOffers(); },
   "openrouter-add": async (id) => { const r = await send("openrouter_add", { project: 0, model: id }); if (r) toast(`${r.name} is on your team.`); },
   "openrouter-forget": async () => { if (await send("openrouter_key", { key: "" })) { offers = null; close(); toast("The key is gone from Swampnet."); } },
+  "aa-save": async () => { const key = ($("d-aakey")?.value ?? drafts["d-aakey"] ?? "").trim(); if (!key) return toast("Paste an API key first."); const r = await send("aa_key", { key }); if (r) { delete drafts["d-aakey"]; ratings = r; toast("Artificial Analysis key saved."); drawDialog(); } },
   "aa-forget": async () => { const r = await send("aa_key", { key: "" }); if (r) { ratings = r; toast("Artificial Analysis key removed."); drawDialog(); } },
   "get-window": () => send("get_window"),
   "open-window": () => send("open_window"),
@@ -1398,7 +1465,7 @@ const ACTS = {
   choose: (id) => { tab = "project"; if (innerWidth <= 1080) side = false; choose(+id); draw(); },
   "fold-projects": () => { localStorage["fold-projects"] = folded("projects") ? "0" : "1"; draw(); },
   "fold-agents": () => { localStorage["fold-agents"] = folded("agents") ? "0" : "1"; draw(); },
-  "settings-tab": (id) => { settingsTab = id; drawDialog(); },
+  "settings-tab": (id) => { settingsTab = id; if (id === "scores" && !ratings) loadRatings(); drawDialog(); },
   mode: (id, b) => {
     const auto = !!id, go = async () => { if (auto !== !!S.project.auto && await send("update_project", { project: current, auto })) toast(auto ? "Swampnet starts the agents now." : "You start the agents yourself now."); };
     return !auto && S.agents.some((a) => itself(a) && a.state === "working") ? twice(b, "Ends running agents. Sure?", go) : go();
@@ -1520,7 +1587,6 @@ const FORMS = {
   settings: async (d, f) => { if (!d.name.trim()) return toast("Give the project a name."); if (d.preferences.trim() !== S.preferences && !await send("preferences", { text: d.preferences })) return; if (await send("update_project", { ...d, project: current, lead_id: +d.lead_id || null, share: new FormData(f).getAll("share"), auto: f.auto.checked, ask_me: f.ask_me.checked, ask_usage: f.ask_usage.checked, handover: f.handover.checked, commands: f.commands.checked, ask_other: f.ask_other.checked, retry: f.retry.checked })) close(); },
   remote: async (d, f) => { const r = await send("set_remote", { ...d, agents: f.agents.checked, on: true }); if (r) { delete drafts["d-password"]; $("dialog-body")._html = null; S.remote = r; drawDialog(); if (r.url) toast("Other devices can connect now."); } },
   openrouter: async (d) => { if (await send("openrouter_key", { key: d.key })) { delete drafts["d-orkey"]; S.openrouter.on = true; drawDialog(); loadOffers(); } },
-  "aa-key": async (d) => { const r = await send("aa_key", { key: d.key }); if (r) { delete drafts["d-aakey"]; ratings = r; toast("Artificial Analysis key saved."); drawDialog(); } },
   "add-agent": async (d) => {
     const r = await send("add_agent", { ...d, project: 0 });
     if (!r) return;
@@ -1684,6 +1750,17 @@ $("feed").addEventListener("toggle", (e) => {
   const id = Number(el.dataset.msgId);
   if (el.open) feedOpen.add(id); else feedOpen.delete(id);
 }, true);
+document.addEventListener("keydown", (e) => {
+  if (e.target?.id === "d-aakey" && e.key === "Enter" && !e.isComposing) { e.preventDefault(); ACTS["aa-save"](); }
+});
+document.addEventListener("click", (e) => {
+  const a = e.target.closest?.('a[target="_blank"][href]');
+  if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
+  const href = a.href || "";
+  if (!/^https?:\/\//i.test(href) || !["127.0.0.1", "localhost"].includes(location.hostname)) return;
+  e.preventDefault();
+  send("open_url", { url: href });
+});
 document.addEventListener("toggle", (e) => { const k = e.target.dataset?.fold; if (k) localStorage[`fold-${k}`] = e.target.open ? "1" : "0"; }, true);
 document.addEventListener("submit", (e) => {
   e.preventDefault();

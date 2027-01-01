@@ -162,6 +162,38 @@ class RatingsTests(unittest.TestCase):
                          ("gemini4neon", "xhigh", 61.2, 59.0, 110))
         self.assertEqual((models[1]["key"], models[1]["effort"], models[1]["score"], models[1]["tok_s"]),
                          ("gemini4neon", "medium", 51.0, 115))
+        extra_pages = [{
+            "intelligence_index_version": "5.1",
+            "data": [
+                {"slug": "claude-opus-5-6-xhigh", "name": "Claude Opus 5.6 (Xhigh, Default Fallback)", "evaluations": {"artificial_analysis_intelligence_index": 62.0}},
+                {"slug": "deepseek-v4-1-flash-1214-nr", "name": "DeepSeek V4.1 Flash 1214 (Non-reasoning)", "evaluations": {"artificial_analysis_intelligence_index": 25.0}},
+                {"slug": "gpt-6-3-astra-p", "name": "GPT-6.3 Astra (Persistent)", "evaluations": {"artificial_analysis_intelligence_index": 61.0}},
+                {"slug": "command-a-plus", "name": "Command A+", "evaluations": {"artificial_analysis_intelligence_index": 6.0}},
+                {"slug": "ling-3-3-flash", "name": "Ling 3.3 Flash", "evaluations": {"artificial_analysis_intelligence_index": 41.0}},
+            ],
+        }]
+        extra, ver2 = ratings.parse_aa_free(extra_pages)
+        self.assertEqual(ver2, "5.1")
+        got = {x["slug"]: (x["key"], x["effort"], x["score"]) for x in extra}
+        self.assertEqual(got["claude-opus-5-6-xhigh"], ("claudeopus56", "xhigh", 62.0))
+        self.assertEqual(got["deepseek-v4-1-flash-1214-nr"], ("deepseekv41flash1214", "none", 25.0))
+        self.assertEqual(got["gpt-6-3-astra-p"], ("gpt63astra", "", 61.0))
+        self.assertEqual(got["command-a-plus"], ("commandaplus", "", 6.0))
+        self.assertNotEqual(ratings.swe_norm("Command A+"), ratings.swe_norm("Command A"))
+        # Legacy cached aa_models with un-normalized keys are repaired on _load() and backfill missing scores.
+        with tempfile.TemporaryDirectory() as tmp:
+            import json
+            raw_cache = {
+                "fetched_at": 1, "best_score": 65, "best_coding": 60, "scores": {}, "providers": {},
+                "aa_models": [{"slug": "claude-opus-5-6-xhigh", "key": "claudeopus56xhighdefaultfallback", "name": "Claude Opus 5.6 (Xhigh, Default Fallback)", "effort": "", "score": 62.0},
+                              {"slug": "ling-3-3-flash", "key": "ling33flash", "name": "Ling 3.3 Flash", "effort": "", "score": 41.0}],
+            }
+            with open(os.path.join(tmp, "model_ratings.json"), "w", encoding="utf-8") as f:
+                json.dump(raw_cache, f)
+            reloaded = ratings.ModelRatings(tmp)
+            self.assertEqual((reloaded.data["aa_models"][0]["key"], reloaded.data["aa_models"][0]["effort"]), ("claudeopus56", "xhigh"))
+            self.assertEqual(reloaded.summary_for("inclusionai/ling-3.3-flash"), "intel 41")
+            self.assertGreater(reloaded.rank_score("inclusionai/ling-3.3-flash"), 0)
 
     def test_parse_swe_bench_skips_ensembles_prefers_verified_and_marks_self_reported(self):
         got = ratings.parse_swe_bench(SAMPLE_SWE)
@@ -247,7 +279,11 @@ class RatingsTests(unittest.TestCase):
             self.assertEqual(reloaded.summary_for("zai/glm-5.2"), "SWE Pro 62.1% self-reported")
             self.assertEqual(reloaded.summary_for("openrouter/prime-intellect/intellect-4:free"), "TB 2.1 81.0% self-reported")
             self.assertEqual(reloaded.summary_for("openrouter/google/gemma-4-31b-it:free"), "LCB v6 80.0% self-reported")
-            self.assertEqual(reloaded.rank_score("z-ai/glm-5.3"), 67.0)
+            self.assertEqual(reloaded.data["scores"]["z-ai/glm-5.3"]["swamp_avg"], 55)
+            self.assertTrue(reloaded.data["scores"]["z-ai/glm-5.3"]["swamp_est"])
+            self.assertAlmostEqual(reloaded.data["scores"]["z-ai/glm-5.3"]["est_score"], 28.3, places=1)
+            self.assertFalse(reloaded.data["scores"]["z-ai/glm-5.3-flash"]["swamp_est"])
+            self.assertEqual(reloaded.rank_score("z-ai/glm-5.3"), 55.0)
             self.assertEqual(reloaded.summary_for("unknown/model-x"), "")
 
 

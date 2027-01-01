@@ -38,10 +38,42 @@ class Skills(base.Project):
 
     def test_what_an_agent_can_do(self):
         a = dict(skills="", family="gemini", model="", runs_on="")
-        self.assertEqual(skills.can_do(a), ["make images", "search the web"])
+        self.assertEqual(skills.can_do(a), ["make images", "search the web", "read images"])
         self.assertEqual(skills.can_do(dict(a, model="openrouter/google/gemini")), [])
+        self.assertEqual(skills.can_do(dict(a, model="openrouter/google/gemini"), extra_vision=True), ["read images"])
+        self.assertEqual(skills.can_do(dict(a, model="openrouter/google/gemini"), extra_vision=False), [])
         self.assertEqual(skills.can_do(dict(a, skills="none")), [])
+        self.assertEqual(skills.can_do(dict(a, skills="none"), extra_vision=True), [])
         self.assertEqual(skills.can_do(dict(a, family="qwen", skills="Make Sounds, make sounds")), ["Make Sounds"])
+        self.assertEqual(skills.can_do(dict(skills="", family="claude", model="", runs_on="")), ["search the web", "read images"])
+
+    def test_launchpad_and_external_vision(self):
+        self.hub.launchpad_models = lambda: [
+            {"card": "qwen-vl", "presets": [{"id": "vl-64k", "about": "remembers 64K, reads pictures", "vision": True},
+                                             {"id": "txt-64k", "about": "remembers 64K", "vision": False}]}
+        ]
+        a = self.hub._add_agent(self.pid, "local-vl", "qwen", strength=2, cost="free", wake="watcher", model="launchpad/current")
+        self.hub._set("agents", a["id"], runs_on="launchpad", card="qwen-vl", profile="vl-64k")
+        self.assertEqual(self.hub._can_do(self.hub._agent(a["id"])), ["read images"])
+        self.hub._set("agents", a["id"], profile="txt-64k")
+        self.assertEqual(self.hub._can_do(self.hub._agent(a["id"])), [])
+        self.hub._set("agents", a["id"], skills="none", profile="vl-64k")
+        self.assertEqual(self.hub._can_do(self.hub._agent(a["id"])), [])
+        # Legacy preset saved before "vision" bool existed falls back to "reads pictures" in about.
+        self.hub.launchpad_models = lambda: [{"card": "legacy", "presets": [{"id": "p1", "about": "remembers 64K, reads pictures"}]}]
+        self.hub._set("agents", a["id"], skills="", card="legacy", profile="p1")
+        self.assertEqual(self.hub._can_do(self.hub._agent(a["id"])), ["read images"])
+        # External provider model queries ratings.has_vision() without touching the network.
+        class FakeRatings:
+            def has_vision(self, name):
+                return True if "vl" in name else False if "text" in name else None
+        self.hub.ratings = FakeRatings()
+        ext = self.hub._add_agent(self.pid, "ext-vl", "qwen", strength=3, cost="free", wake="watcher", model="openrouter/qwen/qwen-vl")
+        self.assertEqual(self.hub._can_do(self.hub._agent(ext["id"])), ["read images"])
+        self.hub._set("agents", ext["id"], model="openrouter/qwen/qwen-text")
+        self.assertEqual(self.hub._can_do(self.hub._agent(ext["id"])), [])
+        self.hub._set("agents", ext["id"], model="openrouter/unknown/model")
+        self.assertEqual(self.hub._can_do(self.hub._agent(ext["id"])), [])
 
     def test_picture_facts(self):
         self.assertRegex(skills.about("a.PNG", png(40, 30)), r"^PNG picture, 40 x 30, 1 KB$")

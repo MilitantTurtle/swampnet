@@ -21,7 +21,8 @@ FREE_LLM_CATALOG = "https://free-llm.com/catalog.json"
 FREE_LLM_STATUS = "https://free-llm.com/status.json"
 SWE_BENCH_URL = "https://raw.githubusercontent.com/SWE-bench/swe-bench.github.io/master/data/leaderboards.json"
 AA_FREE_URL = "https://artificialanalysis.ai/api/v2/language/models/free"
-EFFORT_RE = re.compile(r"\s*\((extra[\s-]?high|xhigh|max|high|medium|low|minimal|non[\s-]?reasoning)(?:\s+effort)?\)\s*$", re.I)
+EFFORT_RE = re.compile(r"\s*\((extra[\s-]?high|xhigh|max|high|medium|low|minimal|non[\s-]?reasoning)(?:\s+effort)?(?:\s*,[^)]*)?\)\s*$", re.I)
+AA_MODE_RE = re.compile(r"\s*\((?:persistent|default fallback)\)\s*$", re.I)
 KEEP_RATINGS = 86400                                # refresh once a day
 LEVELS = (.20, .35, .55, .72, .88)                  # share of the best score where strengths 2 to 6 start
 SMALL = re.compile(r"nano|tiny|\bmini\b|\b[1-9](\.\d+)?b\b")
@@ -59,9 +60,23 @@ SWE_SELF_REPORTED = {
 
 def swe_norm(text):
     """Canonical alphanumeric key for matching model names across SWE-bench and API slugs."""
-    s = str(text or "").strip().split("/")[-1].split(":")[0].lower()
+    s = str(text or "").strip().split("/")[-1].split(":")[0].lower().replace("+", "plus")
     s = re.sub(r"(\d)p(\d)", r"\1\2", s)       # Fireworks style: glm-5p3 -> glm-53, v4p1 -> v41
     return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _aa_name_key(name):
+    """Return (normalized_base_key, normalized_effort) from an Artificial Analysis display name."""
+    raw = str(name or "").strip()
+    m = EFFORT_RE.search(raw)
+    if m:
+        effort = re.sub(r"[\s-]+", "", m.group(1).lower()).replace("extrahigh", "xhigh").replace("nonreasoning", "none")
+        base_name = raw[:m.start()].strip()
+    else:
+        effort = ""
+        base_name = raw
+    base_name = AA_MODE_RE.sub("", base_name).strip()
+    return swe_norm(base_name), effort
 
 
 def base_slug(model_id):
@@ -83,6 +98,62 @@ def combined_ratio(score, coding, best_score, best_coding):
     if coding is not None and best_coding and best_coding > 0:
         parts.append(coding / best_coding)
     return sum(parts) / len(parts) if parts else None
+
+
+def eng_offsets(entries, min_pairs=3):
+    """Mean (intel - eng) and (coding - eng) offsets from models that have both real scores."""
+    intel_d, code_d = [], []
+    for v in entries:
+        e = _num(v.get("engineering_score"))
+        if e is None:
+            continue
+        s, c = _num(v.get("score")), _num(v.get("coding_score"))
+        if s is not None:
+            intel_d.append(s - e)
+        if c is not None:
+            code_d.append(c - e)
+    return {
+        "intel": round(sum(intel_d) / len(intel_d), 2) if len(intel_d) >= min_pairs else None,
+        "coding": round(sum(code_d) / len(code_d), 2) if len(code_d) >= min_pairs else None,
+        "intel_n": len(intel_d),
+        "coding_n": len(code_d),
+    }
+
+
+def swampnet_avg(score, coding, eng, best_score, best_coding, offsets=None):
+    """(avg_0_100, estimated, est_score, est_coding) using real scores first and engineering_index only to fill a gap."""
+    s, c, e = _num(score), _num(coding), _num(eng)
+    if s is not None and c is not None:
+        r = combined_ratio(s, c, best_score, best_coding)
+        return (round(r * 100), False, None, None) if r is not None else (None, False, None, None)
+    offsets = offsets or {}
+    est_s = est_c = None
+    if s is None and e is not None and offsets.get("intel") is not None and best_score:
+        est_s = round(max(0.0, min(float(best_score), e + offsets["intel"])), 1)
+    if c is None and e is not None and offsets.get("coding") is not None and best_coding:
+        est_c = round(max(0.0, min(float(best_coding), e + offsets["coding"])), 1)
+    r = combined_ratio(s if s is not None else est_s, c if c is not None else est_c, best_score, best_coding)
+    if r is None:
+        return (None, False, None, None)
+    return (round(r * 100), True, est_s, est_c)
+
+
+def _apply_swampnet_avg(scores, best_score, best_coding):
+    offsets = eng_offsets(scores.values())
+    for v in scores.values():
+        avg, est, est_s, est_c = swampnet_avg(v.get("score"), v.get("coding_score"), v.get("engineering_score"), best_score, best_coding, offsets)
+        if avg is not None:
+            v["swamp_avg"] = avg
+            v["swamp_est"] = est
+        if est_s is not None:
+            v["est_score"] = est_s
+        else:
+            v.pop("est_score", None)
+        if est_c is not None:
+            v["est_coding"] = est_c
+        else:
+            v.pop("est_coding", None)
+    return offsets
 
 
 def _num(val):
@@ -135,6 +206,7 @@ def parse_openrouter(raw_list):
                 v["strength"] = strength_from(ratio, 1.0)
                 v["both_score"] = round(ratio * 100)
             out[slug] = v
+    _apply_swampnet_avg(out, best_score, best_coding)
     return out, best_score, best_coding
 
 
@@ -262,16 +334,14 @@ def parse_aa_free(pages):
             if score is None and coding is None and agentic is None:
                 continue
             name = str(item.get("name") or item.get("slug") or "")
-            m = EFFORT_RE.search(name)
-            effort = m.group(1).lower().replace(" ", "").replace("extrahigh", "xhigh").replace("nonreasoning", "none") if m else ""
-            base_name = name[:m.start()].strip() if m else name
+            key, effort = _aa_name_key(name)
             pr = item.get("pricing") or {}
             perf = item.get("performance") or {}
             tok_s = _num(perf.get("median_output_tokens_per_second"))
             pin, pout = _num(pr.get("price_1m_input_tokens")), _num(pr.get("price_1m_output_tokens"))
             out.append({
                 "slug": str(item.get("slug") or ""),
-                "key": swe_norm(base_name),
+                "key": key,
                 "name": name,
                 "effort": effort,
                 "score": round(score, 1) if score is not None else None,
@@ -356,6 +426,14 @@ class ModelRatings:
                 for key, val in SWE_SELF_REPORTED.items():
                     swe.setdefault(key, dict(val))
                 merged["swe_scores"] = swe
+                if merged.get("aa_models"):
+                    fixed = []
+                    for x in merged["aa_models"]:
+                        if isinstance(x, dict):
+                            k, eff = _aa_name_key(x.get("name") or x.get("slug") or "")
+                            fixed.append(dict(x, key=k or x.get("key", ""), effort=eff))
+                    merged["aa_models"] = fixed
+                merged["eng_offsets"] = _apply_swampnet_avg(merged["scores"], merged.get("best_score") or 0, merged.get("best_coding") or 0)
                 return merged
         except (OSError, ValueError, TypeError):
             pass
@@ -395,6 +473,7 @@ class ModelRatings:
                 new["scores"] = scores
                 new["best_score"] = best_s
                 new["best_coding"] = best_c
+                new["eng_offsets"] = eng_offsets(scores.values())
                 sources["openrouter"] = True
                 changed = True
         except (OSError, ValueError, TypeError):
@@ -454,6 +533,21 @@ class ModelRatings:
             self.data = new
         return self.data
 
+    def _aa_score_for(self, cleaned, tail):
+        """Cache-only max Intelligence Index score from AA API v2 rows for a model."""
+        rows = self.data.get("aa_models") or []
+        if not rows:
+            return None
+        vend = cleaned.split("/", 1)[0] if "/" in cleaned else ""
+        keys = [swe_norm(tail), swe_norm(re.sub(r"[-.]0$", "", tail))]
+        if vend:
+            keys += [swe_norm(vend + tail), swe_norm(vend + re.sub(r"[-.]0$", "", tail))]
+        for k in keys:
+            hits = [r["score"] for r in rows if r.get("key") == k and r.get("score") is not None]
+            if hits:
+                return max(hits)
+        return None
+
     def _lookup_score(self, model_name):
         raw = str(model_name or "").strip()
         if not raw:
@@ -462,13 +556,20 @@ class ModelRatings:
         tail = cleaned.split("/")[-1]
         scores = self.data.get("scores") or {}
         rt = scores.get(cleaned) or next((v for k, v in scores.items() if k.endswith("/" + tail)), None)
+        if rt is not None and rt.get("score") is not None:
+            return rt, tail
+        aa_s = self._aa_score_for(cleaned, tail)
+        if aa_s is not None:
+            return dict(rt or {}, score=aa_s, aa_fill=True), tail
         return rt, tail
 
     def rank_score(self, model_name):
-        """Cache-only 0..100 score for breaking lead ties (AA v5 combined_ratio first, else 0)."""
+        """Cache-only 0..100 score for breaking lead ties (Swampnet avg first, else combined_ratio)."""
         rt, _ = self._lookup_score(model_name)
         if not rt:
             return 0
+        if rt.get("swamp_avg") is not None:
+            return float(rt["swamp_avg"])
         if rt.get("both_score") is not None:
             return float(rt["both_score"])
         bs, bc = self.data.get("best_score") or 0, self.data.get("best_coding") or 0
@@ -494,6 +595,31 @@ class ModelRatings:
             note = " self-reported" if swe.get("self_reported") else ""
             bits.append(f"{board} {swe['resolved']}%{note}")
         return ", ".join(bits)
+
+    def has_vision(self, model_name):
+        """Cache-only vision capability lookup from models.dev / free-llm.com (True, False, or None if unknown)."""
+        raw = str(model_name or "").strip()
+        if not raw:
+            return None
+        cleaned = raw.removeprefix("openrouter/").removeprefix("local/").split(":")[0].lower()
+        parts = cleaned.split("/", 1)
+        prov, short = (parts[0], parts[1]) if len(parts) == 2 else ("", parts[0])
+        tail = short.split("/")[-1]
+        provs = self.data.get("providers") or {}
+        if prov and prov in provs:
+            hit = provs[prov].get(short) or provs[prov].get(tail)
+            if hit is not None and "vision" in hit:
+                return bool(hit["vision"])
+        for models in provs.values():
+            hit = models.get(short) or models.get(tail)
+            if hit is not None and "vision" in hit:
+                return bool(hit["vision"])
+        norm = swe_norm(tail)
+        for p in (self.data.get("free_llm") or {}).values():
+            for m in p.get("models") or []:
+                if swe_norm(m.get("key")) == norm or swe_norm(m.get("id")) == norm:
+                    return bool(m.get("vision"))
+        return None
 
     def get(self, refresh=False, aa_key=""):
         with self.lock:

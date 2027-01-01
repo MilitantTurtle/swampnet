@@ -213,7 +213,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(403, {"error": "Reload this page."})
                     if data["action"] in ("pick_folder", "remote_choices", "set_remote", "get_window", "open_window", "use_browser", "quit",
                                           "openrouter_key", "openrouter_daily", "openrouter_models", "openrouter_add",
-                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key") and door:
+                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key", "open_url") and door:
                         raise Oops("Do this on the computer that runs Swampnet.")
                     if data["action"] in ("model_choices", "model_save", "model_start", "model_stop"):
                         return self._send(200, app.model(data["action"], data) or {})
@@ -243,6 +243,14 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(200, hub.about_project(data["project"], app.ours))
                     if data["action"] in ("delete_project", "recycle_project"):
                         return self._send(200, app.delete_project(data["project"], data["action"] == "recycle_project", data.get("folder")))
+                    if data["action"] == "open_url":
+                        url = str(data.get("url") or "").strip()
+                        parsed = urllib.parse.urlparse(url)
+                        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                            raise Oops("That link can't be opened.")
+                        import webbrowser
+                        webbrowser.open(url)
+                        return self._send(200, {})
                     if data["action"] == "opencode_models":
                         return self._send(200, app.local.opencode_models(str(data.get("prefix") or "")))
                     if data["action"] == "model_ratings":
@@ -260,7 +268,6 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         with app.ratings.lock:
                             new = dict(app.ratings.data, aa_models=aa_models, aa_version=aa_ver)
                             new["sources"] = dict(new.get("sources") or {}, aa_api=True)
-                            new["fetched_at"] = int(time.time())
                             try:
                                 app.ratings._save(new)
                             except OSError:
@@ -561,6 +568,7 @@ def main():
         app.save(called=human)
     hub.openrouter_key = lambda: app.openrouter.settings["key"]
     hub.ratings = app.ratings
+    hub.launchpad_models = lambda: app.launchpad.settings.get("models") or []
     hub.start_model, hub.agents_may_start = app.launchpad.start, app.launchpad.settings["agents"]
     try:
         server = Server(("127.0.0.1", opts.port), make_handler(hub, opts.port, app.key, app))
@@ -573,7 +581,11 @@ def main():
     threading.Thread(target=app.auto.keep_going, daemon=True).start()
     threading.Thread(target=app.openrouter.follow, daemon=True).start()
     threading.Thread(target=app.launchpad.keep_looking, daemon=True).start()
-    app.desktop.hub, app.desktop.on_quit = hub, lambda: quit_later(server)
+    restarting = [False]
+    def request_restart():
+        restarting[0] = True
+        quit_later(server)
+    app.desktop.hub, app.desktop.on_quit, app.desktop.on_restart = hub, lambda: quit_later(server), request_restart
     print(f"Swampnet is running at {url}\nKeep it running while your agents work. Press Ctrl+C to stop.", flush=True)
     if not opts.no_window:
         threading.Thread(target=app.desktop.open, daemon=True).start()
@@ -585,6 +597,18 @@ def main():
     finally:
         app.auto.close()
         app.desktop.close()
+        server.server_close()
+        if restarting[0]:
+            cmd = [sys.executable, "-m", "app.server", *sys.argv[1:]]
+            kw = {"cwd": os.path.dirname(HERE), "close_fds": True}
+            if os.name == "nt":
+                if os.path.basename(sys.executable).lower() == "pythonw.exe":
+                    kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                else:
+                    kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NEW_CONSOLE
+            else:
+                kw["start_new_session"] = True
+            subprocess.Popen(cmd, **kw)
 
 
 if __name__ == "__main__":

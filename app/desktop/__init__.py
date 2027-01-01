@@ -18,7 +18,7 @@ WEB = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 ICON = os.path.join(WEB, "icon.ico")
 OWN_SECS = 25                             # its page asks at least every 20 seconds
 WAKE_SECS = 6                             # a page that lost Swampnet looks for it every 2 seconds
-OPEN, BROWSER, STOP = 101, 102, 103       # small numbers are the menu lines in lindbus.py
+OPEN, BROWSER, STOP, RESTART = 101, 102, 103, 104  # small numbers are the menu lines in lindbus.py
 
 
 def browsers():
@@ -38,9 +38,9 @@ def open_page(url):
 
 
 class Desktop:
-    def __init__(self, home, url, hub=None, on_quit=None, choice=lambda: None, choose=lambda c: None):
+    def __init__(self, home, url, hub=None, on_quit=None, choice=lambda: None, choose=lambda c: None, on_restart=None):
         """choice() is the kind of window that was picked in Settings, and choose() saves it."""
-        self.url, self.hub, self.on_quit = url, hub, on_quit
+        self.url, self.hub, self.on_quit, self.on_restart = url, hub, on_quit, on_restart
         self.choice, self.choose = choice, choose
         self.window = ownwindow.OwnWindow(home)
         self.tray = None
@@ -142,8 +142,17 @@ class Desktop:
         kind = wintray if sys.platform == "win32" else lintray
         actions = [(OPEN, "Open Swampnet", self.open), (BROWSER, "Open in browser", lambda _: webbrowser.open(self.url)),
                    (STOP, "Stop all agents", self.stop_agents)]
+        if self.on_restart:
+            actions.append((RESTART, "Restart Swampnet", self.restart))
         self.tray = kind.Tray(ICON, actions, self.quit, lambda: self.busy() and self.busy() + "\n\nQuit anyway?")
         return self.tray.start()
+
+    def restart(self, *_):
+        """Close the window and restart Swampnet in place after releasing the port."""
+        self.window.close()
+        ownwindow.close_browser()
+        if self.on_restart:
+            self.on_restart()
 
     def quit(self):
         """The window goes first: when Windows closes the log window, it ends the program right after this."""

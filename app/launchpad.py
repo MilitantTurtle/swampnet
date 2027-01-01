@@ -129,7 +129,7 @@ class Launchpad:
             profiles.sort(key=lambda x: x["id"] != best)
             out.append(dict(card=card, name=name, family=p.get("family") or name, profile=best, context=max(x["context"] for x in profiles),
                             why=self._why(profiles[0], len(profiles) > 1), tight=0 < profiles[0]["context"] < ROOMY,
-                            presets=[{k: x[k] for k in ("id", "short", "about")} for x in profiles]))
+                            presets=[{k: x[k] for k in ("id", "short", "about", "vision")} for x in profiles]))
         if out != self.settings["models"]:
             self.app.save(launchpad=dict(self.settings, models=out))
         return dict(on=on, models=out)

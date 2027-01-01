@@ -207,6 +207,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self.start_model, self.agents_may_start = None, False     # set by the server; see launchpad.py
         self.openrouter_key = lambda: ""           # set by the server
         self.ratings = None                        # optional ModelRatings cache, set by the server
+        self.launchpad_models = None               # optional callable returning saved Launchpad model dicts, set by the server
         self.loaded = None                         # the model Launchpad is running: {card, name, family, context, port, ready}
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
@@ -558,11 +559,44 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             self._post(a["project_id"], a["name"], f"{a['name']} joined.", kind="event")
         return first
 
+    def vision_for(self, a):
+        """Cache-only vision capability lookup (True, False, or None) for Launchpad presets and external provider models."""
+        if is_local(a):
+            models = self.launchpad_models() if self.launchpad_models else ()
+            card, prof = a["card"] or "", a["profile"] or ""
+            for m in models:
+                if card and m.get("card") != card:
+                    continue
+                for pr in m.get("presets") or ():
+                    if prof and pr.get("id") == prof:
+                        return bool(pr.get("vision") or "reads pictures" in (pr.get("about") or ""))
+                if card and m.get("card") == card and not prof:
+                    return any(pr.get("vision") or "reads pictures" in (pr.get("about") or "") for pr in m.get("presets") or ())
+            return None
+        model = a["model"] or ""
+        if "/" in model and self.ratings:
+            return self.ratings.has_vision(model)
+        return None
+
     def _join(self, code, args):
-        """The shared start message: the agent says who it is and gets a badge."""
-        name = (args[0] if args else "").strip().lower()
-        if not name.replace("-", "").isalnum() or name == "all":
+        """The shared start message: the agent says who it is (and optionally its model and effort) and gets a badge."""
+        app_word = (args[0] if args else "").strip().lower()
+        if not app_word.replace("-", "").isalnum() or app_word == "all":
             raise Oops('Add your app\'s name after join, for example: join claude')
+        raw_model, raw_effort = "", ""
+        if len(args) >= 3:
+            raw_model, raw_effort = args[1].strip(), args[2].strip()
+        elif len(args) == 2:
+            second = args[1].strip()
+            if second.lower() in who.EFFORTS:
+                raw_effort = second
+            else:
+                raw_model = second
+                raw_effort = who.effort_in(second)
+        if raw_model.lower() in who.UNKNOWN:
+            raw_model = ""
+        model_slug = re.sub(r"[^a-z0-9]+", "-", raw_model.lower()).strip("-")[:24].rstrip("-") if raw_model else ""
+        name = f"{app_word}-{model_slug}" if model_slug else app_word
         with self.lock:
             p = self._one("SELECT * FROM projects WHERE code=?", code)
             if not p:
@@ -571,8 +605,13 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             if a and self._awake(a):
                 raise Oops(f'Another agent is already using the name "{name}". Join with a different one, like {name}-2.')
             if not a:
-                fam = guess_family(name)
+                fam = guess_family(app_word)
+                if fam == "other" and raw_model:
+                    fam = guess_family(raw_model)
                 a = self._add_agent(p["id"], name, fam, **dict(FAMILIES[fam], wake="self"))
+            if raw_model or raw_effort:
+                self._is_now(a, raw_model, raw_effort or who.effort_in(raw_model), "says")
+                a = self._agent(a["id"])
             self._touch(a)
             self.db.commit()
             self._bump()
@@ -887,6 +926,19 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             return "has reached its usage limit" + (f", which resets {time.strftime('%A %H:%M', time.localtime(at))}" if at else "")
         return f"is close to its 5-hour limit, so it is paused until {time.strftime('%H:%M', time.localtime(at))}"
 
+    def _recent_log(self, pid, sender, limit=4, each=300):
+        rows = self._all("SELECT at, body FROM messages WHERE project_id=? AND sender=? AND kind='output' ORDER BY id DESC LIMIT ?",
+                         pid, sender, limit)
+        if not rows:
+            return ""
+        lines = []
+        for r in reversed(rows):
+            body = " ".join(str(r["body"] or "").split())
+            if len(body) > each:
+                body = body[:each - 1].rstrip() + "…"
+            lines.append(f"[{time.strftime('%H:%M', time.localtime(r['at']))}] {body}")
+        return "\n".join(lines)
+
     def _pass_on(self, p, t, a, why=""):
         """Give a task to someone else who is up to it. With `why`, only to someone who has room for it."""
         need = routing.STRENGTH_FOR[t["difficulty"]]
@@ -897,8 +949,17 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         _, g, good = ranked[0]
         cols = {}
         if t["status"] != "todo":
-            cols = dict(status="changes", busy=None, tick_at=None, note=f"You are taking this over from {a['name']} part way through. Check what is already there."
-                        + (f"\n{t['note']}" if t["note"] else ""))
+            recent = self._recent_log(p["id"], a["name"], limit=4, each=300)
+            note = f"You are taking this over from {a['name']} part way through. Check what is already there."
+            if recent:
+                note += f"\n\nRECENT LOG FROM {a['name'].upper()}:\n{recent}"
+            note += f"\n(For more output from {a['name']}, run: {self._cmd(g, 'logs ' + a['name'])})"
+            old_note = re.sub(r"^You are taking this over from .*?(?=\n\n|\Z)", "", t["note"] or "", flags=re.S)
+            old_note = re.sub(r"\n*RECENT LOG FROM [^\n]+:\n.*?(?=\n\n|\Z)", "", old_note, flags=re.S).strip()
+            old_note = re.sub(r"^\(For more output from [^\n]+\)\s*", "", old_note).strip()
+            if old_note:
+                note += f"\n\n{old_note[:1200]}"
+            cols = dict(status="changes", busy=None, tick_at=None, note=note)
         self._set("tasks", t["id"], owner_id=g["id"], why=", ".join([f"{a['name']} {why or self._why_out(a)}"] + good), **cols)
         self._post(p["id"], "Swampnet", f"{g['name']} takes over task {t['num']} from {a['name']}: {t['title']}", kind="event")
         self._bump()
@@ -1316,6 +1377,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 + self._cmd(a, f'note {n} "what is done and what is left"') + "\nWhen it is finished, run:\n"
                 + self._cmd(a, f'done {n} "what you changed"' + self._who_flags(a)) + self._who_hint(a)
                 + "\nIf you need another file, run:\n" + self._cmd(a, f"grow {n} path/to/file")
+                + "\nTo read recent log output from an agent or task in this project, run:\n" + self._cmd(a, "logs [agent|task]")
                 + "\nIf a design choice affects the others, run:\n" + self._cmd(a, 'suggest "what you want to do and why"')
                 + "\nIf something stops you, run:\n" + self._cmd(a, f'stuck {n} "why"')
                 + "\nIf you won't do it because you think it's wrong or unsafe, run:\n" + self._cmd(a, f'refuse {n} "why"'))
@@ -1647,6 +1709,47 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             o = self._agent(t["owner_id"])
             rows.append(f"- {t['num']}. {t['title']} [{t['status']}] {o['name'] if o else 'nobody'}: {', '.join(json.loads(t['files']))}")
         return self._then_next(a, "\n".join(rows))
+
+    def _do_logs(self, a, p, args):
+        """Read-only view of recent log output (kind='output') strictly inside the caller's project."""
+        target = (args[0] if args else "").strip()
+        label = "this project"
+        if not target:
+            rows = self._all("SELECT sender, at, body FROM messages WHERE project_id=? AND kind='output' ORDER BY id DESC LIMIT 20", p["id"])
+        elif target.isdigit():
+            t = self._one("SELECT * FROM tasks WHERE project_id=? AND num=?", p["id"], int(target))
+            if not t:
+                raise Oops(f"There is no task {target} in this project.")
+            owner = self._agent(t["owner_id"])
+            if not owner:
+                return self._then_next(a, f"Task {t['num']} has no agent assigned yet, so there are no logs for it.")
+            if not t["started_at"]:
+                return self._then_next(a, f"Task {t['num']} has not started yet, so there are no logs for it.")
+            label = f"task {t['num']} ({owner['name']})"
+            if t["done_at"]:
+                rows = self._all("SELECT sender, at, body FROM messages WHERE project_id=? AND sender=? AND kind='output' AND at>=? AND at<=? ORDER BY id DESC LIMIT 20",
+                                 p["id"], owner["name"], t["started_at"], t["done_at"] + 60)
+            else:
+                rows = self._all("SELECT sender, at, body FROM messages WHERE project_id=? AND sender=? AND kind='output' AND at>=? ORDER BY id DESC LIMIT 20",
+                                 p["id"], owner["name"], t["started_at"])
+        else:
+            g = self._one("SELECT * FROM agents WHERE project_id=? AND LOWER(name)=LOWER(?)", p["id"], target)
+            if not g:
+                raise Oops(f'There is no agent called "{target}" in this project.')
+            label = g["name"]
+            rows = self._all("SELECT sender, at, body FROM messages WHERE project_id=? AND sender=? AND kind='output' ORDER BY id DESC LIMIT 20",
+                             p["id"], g["name"])
+        if not rows:
+            return self._then_next(a, f"No log output for {label} yet.")
+        lines = []
+        for r in reversed(rows):
+            body = " ".join(str(r["body"] or "").split())
+            if len(body) > 600:
+                body = body[:599].rstrip() + "…"
+            lines.append(f"[{time.strftime('%H:%M', time.localtime(r['at']))}] {r['sender']}: {body}")
+        while len(lines) > 1 and sum(len(x) + 1 for x in lines) > 8000:
+            lines.pop(0)
+        return self._then_next(a, f"LOG OUTPUT ({label}, newest last)\n" + "\n".join(lines))
 
     def _do_propose(self, a, p, args):
         if p["phase"] != "proposing":
@@ -2377,8 +2480,10 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
 
     def shared_message(self, p):
         return ("You are one of several AI agents working together on a project through an app called Swampnet.\n\n"
-                "Run this command in the terminal. Replace NAME with the name of your app in one lowercase word, like claude, antigravity or codex:\n\n"
-                f"{self.command} {p['code']} join NAME\n\n"
+                "Run this command in the terminal. Replace APP with the name of your app in one lowercase word, like claude, antigravity or codex. "
+                "If you know your model and thinking effort, add them after it:\n\n"
+                f"{self.command} {p['code']} join APP [MODEL] [EFFORT]\n\n"
+                "For example: join claude, or join antigravity helium high.\n"
                 "It gives you the command to run next. Each time, do what it prints, then run the next command, and keep going.\n\n" + self._rules())
 
     @staticmethod
@@ -2434,7 +2539,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 a["hung_task"] = hung[1]["id"] if hung else None
             speeds = self._speeds()
             for a in agents:
-                a["can"] = skills.can_do(a)
+                a["can"] = self._can_do(a)
                 a["speed"] = speeds.get(model_of(a).lower())
             planning = [a["id"] for a in self._planners(p)]
             tasks = self._tasks(p)
