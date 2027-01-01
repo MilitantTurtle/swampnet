@@ -47,6 +47,7 @@ let settingsTab = "team", addStep = "pick", addApp = "claude", ocModelsCache = {
 let winMaxed = false;            // tracked for Swampnet's own frameless window
 let side = localStorage.side ? localStorage.side === "1" : innerWidth > 1080;      // is the left column open
 let mateBack = "team";           // where the page of someone on the team goes back to
+let appModels = {};              // what Claude Code and Antigravity offer to tick; see appmodels.py
 let offers = null;               // the models OpenRouter offers
 let ratings = null;              // public ratings & provider pricing (no key needed)
 let deleting = null;            // the project that may be deleted, as the server described it
@@ -148,6 +149,7 @@ const account = (a) => S.accounts.find((x) => x.id === a.account_id);
 const option = (name, label, note) => `<label class="check"><input type="checkbox" data-option="${name}"${S.options?.[name] ? " checked" : ""}> ${label}</label><p class="small muted">${note}</p>`;
 const countsOn = (a) => S.accounts.find((x) => x.id === a.counts_on) || account(a);      // Claude and GPT in Antigravity have limits of their own
 const signedOut = "Waiting for you to switch Antigravity to its account";
+const noModel = (a) => `Waiting: ${account(a)?.name || "its account"} doesn't have ${a.model}. ${a.has_model.length ? `Switch Antigravity to ${a.has_model.join(" or ")}` : "No account that Swampnet knows has it"}`;
 const checkLogin = (a) => `<button data-act="check-login" data-id="${a.id}">I switched, check now</button>`;
 const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 function ago(t) {
@@ -295,7 +297,8 @@ function drawAlert() {
     const left = paste.filter(([, k]) => !hidden().includes(k));
     if (left.length) rows.push(`<div>Waiting for you to paste ${left.length === 1 ? "a start message" : "start messages"}: ${left.map(([a]) => `<button data-act="copy-start" data-id="${a.id}">Copy ${esc(a.name)}'s</button>`).join(" ")} ${hideButton(left.map(([, k]) => k))}</div>`);
     for (const a of S.agents.filter((a) => a.out === "login")) remind(`login-${a.id}`, `${esc(a.name)} waits, because Antigravity is signed in with another account than ${esc(account(a)?.name || "its own")}${account(a)?.login ? ` (${esc(account(a).login)})` : ""}. Switch in Antigravity if you want it to work. ${checkLogin(a)}`);
-    for (const a of S.agents.filter((a) => a.out && a.out !== "login")) {
+    for (const a of S.agents.filter((a) => a.out === "model")) remind(`model-${a.id}-${a.account_id}`, `${esc(a.name)} waits, because ${esc(account(a)?.name || "the account")}, which Antigravity is signed in with, doesn't have ${esc(a.model)}. ${a.has_model.length ? `${esc(a.has_model.join(" and "))} ${a.has_model.length > 1 ? "have" : "has"} it, so switch Antigravity to that account if you want it to work.` : "No account that Swampnet knows has it. Switch to one that does, or choose another model."} ${a.has_model.length ? "" : `<button data-act="agent" data-id="${a.id}">Edit</button> `}${checkLogin(a)}`);
+    for (const a of S.agents.filter((a) => a.out && !["login", "model"].includes(a.out))) {
       const tasks = S.tasks.filter((t) => t.owner_id === a.id && ["todo", "doing", "changes"].includes(t.status)).map((t) => t.num);
       const waits = tasks.length && a.state !== "working" ? ` ${tasks.length > 1 ? `Tasks ${tasks.join(", ")} wait` : `Task ${tasks[0]} waits`} for it. To give ${tasks.length > 1 ? "one" : "it"} to someone else, open the task.` : "";
       if (a.out === "short" ? waits || a.another : true) remind(`out-${a.id}-${a.out}-${tasks.join()}`, `${esc(a.name)} ${a.out === "short" ? `is paused until ${clockAt(a.back)}, because it's close to its 5-hour limit.` : "is at its usage limit."}${waits}${a.another ? ` ${esc(a.another)} should have usage left, so you can switch Antigravity to that account.` : ""} <button data-act="tab" data-id="usage">Usage</button>${a.follows ? ` ${checkLogin(a)}` : ""}`);
@@ -352,7 +355,7 @@ function drawAgents() {
   const cards = S.agents.map((a) => {
     const acc = countsOn(a), t = S.tasks.find((t) => t.owner_id === a.id && ["doing", "testing", "changes"].includes(t.status));
     const r = S.tasks.find((t) => t.reviewer_id === a.id && t.status === "review");
-    const state = a.hold === "now" && !a.aside ? "Paused" : a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? (a.state === "working" && !a.retry_at ? "Retrying..." : `Failed.${nextTry(a)}`) : a.out && a.state !== "working" ? (a.out === "login" ? signedOut : a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
+    const state = a.hold === "now" && !a.aside ? "Paused" : a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? (a.state === "working" && !a.retry_at ? "Retrying..." : `Failed.${nextTry(a)}`) : a.out && a.state !== "working" ? (a.out === "login" ? signedOut : a.out === "model" ? esc(noModel(a)) : a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
     const all = S.passes.find((x) => x.reviewer_id === a.id && x.status === "open");
     const doing = r ? `Reviewing task ${r.num}` : all ? `Reviewing tasks ${all.tasks.join(", ")}` : t ? `Task ${t.num}: ${esc(t.title)}` : "";
     return `<div class="agent" style="${agentColor(a)}">
@@ -470,7 +473,7 @@ function doing(a) {
   if (a.hold === "now") return { text: "paused" };
   if (a.aside) return { text: "set aside", stuck: true };
   if (a.trouble) return { text: `failed. ${a.trouble}${a.retry_at > S.now ? ` Next try at ${clockAt(a.retry_at)}.` : ""}`, stuck: true };
-  if (a.out) return { text: a.out === "login" ? "waiting for you to switch Antigravity to its account" : a.out === "short" ? `paused until ${clockAt(a.back)}` : "at its usage limit" };
+  if (a.out) return { text: a.out === "login" ? "waiting for you to switch Antigravity to its account" : a.out === "model" ? "waiting for an account that has its model" : a.out === "short" ? `paused until ${clockAt(a.back)}` : "at its usage limit" };
   if (a.parked) return { text: "its model isn't loaded" };
   if (a.state === "waiting") return { text: "about to start" };
   if (a.state !== "working") return { text: a.wake === "watcher" && !itself(a) && !a.machine ? "watcher not running" : "not running", stuck: true };
@@ -716,7 +719,8 @@ function pickChoices() {
   const last = JSON.parse(localStorage.picked || "null");
   return S.team.map((m) => `<label class="check"><input type="checkbox" name="member" value="${m.id}" ${draftAttr(`d-m-${m.id}`)}${!last || last.includes(m.id) ? " checked" : ""}> <span>${who(m)} <span class="small muted">${aboutMate(m)}</span></span></label>${m.machine ? thereField(m) : ""}`).join("");
 }
-const aboutMate = (m) => [esc(modelName(m)), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : "on this computer"].filter(Boolean).join(", ");
+const modelAndLevel = (m) => esc(modelName(m)) + (m.effort ? ` (${(EFFORTS[m.effort] || m.effort).toLowerCase()} thinking)` : "");
+const aboutMate = (m) => [modelAndLevel(m), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : "on this computer"].filter(Boolean).join(", ");
 const whereField = (m) => S.remote ? field("Where it runs", `<select name="elsewhere" ${draftAttr("d-elsewhere")}>${options([["", "On this computer"], ["1", "On another computer, with the account that is signed in there"]], m?.machine ? "1" : "")}</select>`) : "";
 const wakeChoice = (a) => a ? (a.wake_mode || a.wake) : "follow";
 const modelSource = (m) => {
@@ -738,7 +742,7 @@ const modelSource = (m) => {
   return "Apps on this computer";
 };
 const sourceOrder = (k) => k === "Apps on this computer" ? 0 : k === "OpenRouter" ? 1 : k === "Local (Launchpad)" ? 3 : k.startsWith("Local ") ? 4 : k === "Other computers" ? 5 : 2;
-const teamRow = (m) => `<div class="offer team-row" style="${color(m.family)}"><div class="team-info">${who(m)}<div class="small muted">${[esc(modelName(m)), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : ""].filter(Boolean).join(", ")}</div></div>
+const teamRow = (m) => `<div class="offer team-row" style="${color(m.family)}"><div class="team-info">${who(m)}<div class="small muted">${[modelAndLevel(m), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : ""].filter(Boolean).join(", ")}</div></div>
       <div class="team-acts"><select class="team-wake" data-mate-wake="${m.id}" id="wake-${m.id}" aria-label="How ${esc(m.name)} starts">${options([["follow", "Follow setting"], ["watcher", "Always auto"], ["self", "Always paste"]], wakeChoice(m))}</select>
       ${m.machine && !m.connected ? `<button type="button" data-act="mate" data-id="${m.id}">Set it up</button>` : ""}<button type="button" data-act="mate" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button></div></div>`;
 const teamList = (flat = false) => {
@@ -771,8 +775,8 @@ const followsField = (a) => (drafts["d-family"] ?? a.family) !== "gemini" || (dr
 function agentFields(a, auto = true) {
   const f = a || { family: "claude", ...S.families.claude };
   return `<div class="two">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options([...Object.entries(NAMES).filter(([k]) => k !== "you"), ...(NAMES[f.family] ? [] : [[f.family, famName(f.family)]])], f.family)}</select>`)}
-      ${isOffer(f) && offers?.length ? field("Model", modelSelect(f)) : field("Model", `<input name="model" ${draftAttr("d-model")} value="${esc(f.model)}" placeholder="Opus, Sonnet, Haiku...">`)}</div>
-    ${isOffer(f) ? `${offers?.length ? `<p class="small muted">With another model, ${esc(f.name)} keeps its name.</p>` : ""}${effortField(f)}` : ""}
+      ${isOffer(f) && offers?.length ? field("Model", modelSelect(f)) : field("Model", `<input name="model" ${draftAttr("d-model")} value="${esc(f.model)}" placeholder="${f.family === "gemini" ? "Gemini Neon, Gemini Helium..." : "Opus, Sonnet, Haiku..."}">`)}</div>
+    ${isOffer(f) ? `${offers?.length ? `<p class="small muted">With another model, ${esc(f.name)} keeps its name.</p>` : ""}${effortField(f)}` : a ? effortField(f) : ""}
     <div class="three">${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, f.strength)}</select>`)}
       ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), f.cost)}</select>`)}
       ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(a ? account(a)?.name : "")}" placeholder="Any name" autocomplete="off">`)}</div>
@@ -1109,7 +1113,9 @@ const isOffer = (a) => (a?.model || "").startsWith("openrouter/");
 const offerOf = (model) => (offers || []).find((m) => `openrouter/${m.id}` === model);
 const withOffer = (d) => offerOf(d.model) ? { ...d, context: offerOf(d.model).context } : d;
 const EFFORTS = { none: "Not at all", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Very high", max: "The most it can" };
+const inOwnApp = (a) => ["claude", "gemini"].includes(drafts["d-family"] ?? a.family) && !a.runs_on && !(drafts["d-model"] ?? a.model ?? "").includes("/");
 const effortField = (a) => {
+  if (inOwnApp(a)) return field("How hard it thinks", `<select name="effort" ${draftAttr("d-effort")}>${options([["", "As the app does by itself"], ...["low", "medium", "high", "xhigh", "max"].map((e) => [e, EFFORTS[e]])], drafts["d-effort"] ?? a.effort ?? "")}</select>`, "Counts when Swampnet starts it. If the model doesn't have this level, it gets the next lower one. More thinking uses more of your limit.");
   const m = offerOf(drafts["d-model"] ?? a.model), now = drafts["d-effort"] ?? a.effort ?? "", can = [...new Set([...(m?.efforts || []), ...(now ? [now] : [])])];
   return can.length ? field("How hard it thinks", `<select name="effort" ${draftAttr("d-effort")}>${options([["", `As the model does by itself${m?.effort ? ` (${(EFFORTS[m.effort] || m.effort).toLowerCase()})` : ""}`], ...can.map((e) => [e, EFFORTS[e] || e])], now)}</select>`, "More thinking gives better answers on hard tasks. It is slower, and costs more with paid models.") : "";
 };
@@ -1157,12 +1163,12 @@ const rulesField = (p, id = "d-rules") => `${p.guides.map((g) => `<details><summ
   ${field("Rules for every agent", `<textarea name="rules" ${draftAttr(id)} rows="4" maxlength="4000" placeholder="One on each line">${esc(p.rules)}</textarea>`, `Every agent gets these word for word with each task and review.${p.guides.length ? " To change the ones from a file, edit that file." : ""}`)}`;
 
 const APP_PRESETS = {
-  claude: { label: "Claude Code", base: "claude", family: "claude", strength: 5, cost: "high", account: "Claude", wake: "follow", modelHint: "Opus, Sonnet, Haiku..." },
-  gemini: { label: "Antigravity", base: "antigravity", family: "gemini", strength: 4, cost: "medium", account: "Google", wake: "self", modelHint: "Gemini, Sonnet, Opus..." },
+  claude: { label: "Claude Code", base: "claude", family: "claude", strength: 5, cost: "high", account: "Claude", wake: "follow", modelHint: "Opus 5.5" },
+  gemini: { label: "Antigravity", base: "antigravity", family: "gemini", strength: 4, cost: "medium", account: "Google", wake: "follow", modelHint: "Gemini Neon" },
   other: { label: "Other (paste only)", base: "agent", family: "other", strength: 3, cost: "medium", account: "", wake: "self", modelHint: "Model name" },
 };
-const nextFreeName = (base) => {
-  const used = new Set(S.team.map((m) => m.name.toLowerCase()));
+const nextFreeName = (base, taken = []) => {
+  const used = new Set([...S.team.map((m) => m.name.toLowerCase()), ...taken]);
   if (!used.has(base)) return base;
   for (let i = 2; i < 100; i++) if (!used.has(`${base}-${i}`)) return `${base}-${i}`;
   return base;
@@ -1178,7 +1184,32 @@ const applyAppPreset = (k) => {
   drafts["d-wake"] = p.wake;
   drafts["d-model"] = "";
   drafts["d-skills"] = "";
+  for (const k of Object.keys(drafts)) if (k.startsWith("d-am")) delete drafts[k];
+  if (addApp !== "other") loadAppModels(addApp);
 };
+/* The models of Claude Code or Antigravity. Each one that is ticked becomes an agent of its own. */
+async function loadAppModels(k) {
+  if (!S.openrouter) { appModels[k] = { models: [], problem: "Open Swampnet on its own computer to see the models here. You can also type a name." }; return; }
+  const r = await send("app_models", { app: k === "gemini" ? "antigravity" : k });
+  appModels[k] = r || { models: [], problem: "The models couldn't be read." };
+  if (r?.signed_in && addApp === k && drafts["d-account"] === APP_PRESETS[k].account) drafts["d-account"] = r.signed_in;
+  if (open?.kind === "add-agent") drawDialog();
+}
+const appRows = (k) => [...(appModels[k]?.models || []), { model: "", name: APP_PRESETS[k].base, usual: true, strength: APP_PRESETS[k].strength, cost: APP_PRESETS[k].cost, levels: [], effort: "", about: `Whatever ${APP_PRESETS[k].label} is set to` }]
+  .map((m) => ({ ...m, key: m.model.replace(/[^\w.]+/g, "-") || "usual" }));
+const picked = (m) => ({ ...m, strength: drafts[`d-ams-${m.key}`] ?? m.strength, cost: drafts[`d-amc-${m.key}`] ?? m.cost, effort: drafts[`d-ame-${m.key}`] ?? m.effort });
+const tickedRows = (k) => [...appRows(k).filter((m) => drafts[`d-am-${m.key}`]).map(picked),
+  ...((drafts["d-model"] || "").trim() ? [{ model: drafts["d-model"].trim(), name: drafts["d-model"].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^(gemini|claude)-(?=.)|^-|-$/g, "") || APP_PRESETS[k].base, strength: drafts["d-strength"], cost: drafts["d-cost"], effort: "" }] : [])];
+function appModelRow(k, m) {
+  const on = !!drafts[`d-am-${m.key}`], now = picked(m), fam = APP_PRESETS[k].family, known = appModels[k]?.accounts || [];
+  const have = S.team.some((t) => t.family === fam && !t.runs_on && t.model.toLowerCase() === m.model.toLowerCase());
+  const level = (v) => (STRENGTHS.find(([n]) => n === +v)?.[1] || "").replace(/^\d, /, "").replace(/ \(.*/, "").replace(/^(basic|extreme)$/, "$1 tasks");
+  const where = known.length > 1 && m.accounts ? (m.accounts.length === known.length ? "On all your accounts" : `Only on ${m.accounts.join(" and ")}`) : "";
+  return `<div class="app-model${on ? " on" : ""}"><label class="check"><input type="checkbox" ${draftAttr(`d-am-${m.key}`)}> <span><strong>${m.usual ? "Its usual model" : esc(m.model)}</strong>${have ? '<span class="meta-tag">On your team</span>' : ""}${where ? `<span class="meta-tag">${esc(where)}</span>` : ""}
+      <span class="small muted app-model-about">${[m.about ? esc(m.about) + (/[.?]$/.test(m.about) ? "" : ".") : "", on ? "" : `Suggested for ${level(m.strength)}, ${costLabel(m.cost)} cost${m.effort ? `, ${EFFORTS[m.effort].toLowerCase()} thinking` : ""}.`, m.small ? "Uses a small limit of its own, so it gets easy tasks unless you allow more on the Usage page." : ""].filter(Boolean).join(" ")}</span></span></label>
+    ${on ? `<div class="three">${field("Strength", `<select ${draftAttr(`d-ams-${m.key}`)}>${options(STRENGTHS, now.strength)}</select>`)}${field("Cost to run", `<select ${draftAttr(`d-amc-${m.key}`)}>${options(Object.entries(COST_NAMES).filter(([c]) => c !== "free"), now.cost)}</select>`)}
+      ${m.levels.length ? field("How hard it thinks", `<select ${draftAttr(`d-ame-${m.key}`)}>${options([...(k === "claude" ? [["", "As it does by itself"]] : []), ...m.levels.map((e) => [e, EFFORTS[e] || e])], now.effort)}</select>`) : ""}</div>` : ""}</div>`;
+}
 
 const DIALOGS = {
   pause: () => {
@@ -1304,22 +1335,36 @@ const DIALOGS = {
     const p = APP_PRESETS[addApp] || APP_PRESETS.claude;
     const fam = drafts["d-family"] ?? p.family;
     const nameVal = drafts["d-name"] ?? nextFreeName(p.base);
-    return `<form data-form="add-agent" class="stack"><h2>Add an app</h2>
-      <div class="wiz-pills" role="group" aria-label="App">${Object.entries(APP_PRESETS).map(([k, x]) => `<button type="button" data-act="add-preset" data-id="${k}" aria-pressed="${addApp === k}">${esc(x.label)}</button>`).join("")}</div>
+    const tabs = `<div class="wiz-pills" role="group" aria-label="App">${Object.entries(APP_PRESETS).map(([k, x]) => `<button type="button" data-act="add-preset" data-id="${k}" aria-pressed="${addApp === k}">${esc(x.label)}</button>`).join("")}</div>`;
+    const starts = field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(HOW, drafts["d-wake"] ?? p.wake)}</select>`);
+    const acc = field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(drafts["d-account"] ?? p.account)}" placeholder="Any name" autocomplete="off">`, "Same name shares usage.");
+    const skills = field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(drafts["d-skills"] || "")}" placeholder="${esc(S.usual[fam] || "Nothing special")}">`, "Comma-separated, empty for defaults, or none.");
+    const foot = (label, off = false) => `<div class="row dialog-foot">${S.openrouter ? '<button type="button" class="plain" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Cancel</button><button class="primary" style="margin-left:auto"${off ? " disabled" : ""}>${label}</button></div>`;
+    const more = (html) => `<details class="group-fold" data-fold="add-app-more"${folded("add-app-more", false) ? " open" : ""}><summary><h3>More options</h3></summary><div class="stack">${html}</div></details>`;
+    if (addApp !== "other") {
+      const r = appModels[addApp], n = tickedRows(addApp).length, other = field(r?.models.length ? "Another model" : "Model", `<input name="model" ${draftAttr("d-model")} value="${esc(drafts["d-model"] || "")}" placeholder="${esc(p.modelHint)}">`, "Its name, if it isn't in the list.");
+      return `<form data-form="add-agent" class="stack"><h2>Add an app</h2>${tabs}
+        <p class="muted">Tick the models you want. Each becomes an agent of its own, and they share your account's usage.</p>
+        ${!r ? "<p>Looking up the models...</p>" : ""}${r?.problem ? `<p class="small late">${esc(r.problem)}</p>` : ""}
+        ${addApp === "gemini" && r?.accounts?.length ? `<p class="small muted">${r.signed_in ? `Antigravity is signed in with ${esc(r.signed_in)} now. ` : ""}An agent waits while you're signed in with an account that doesn't have its model. To see the models of another account, switch to it in Antigravity and <button type="button" class="link" data-act="add-look">look again</button>.</p>` : ""}
+        <div class="app-models">${appRows(addApp).map((m) => appModelRow(addApp, m)).join("")}</div>
+        ${r && !r.models.length ? other : ""}
+        ${addApp === "gemini" ? starts : `<div class="two">${starts}${acc}</div>`}
+        ${drafts["d-wake"] === "self" ? `<p class="small late">When you paste, Swampnet can't choose the model. Pick it in ${esc(p.label)} yourself.</p>` : ""}
+        ${fam === "gemini" ? `<p class="small muted">${AGY}</p>` : ""}
+        ${more(`${r?.models.length ? other : ""}${addApp === "gemini" ? `${followsField({ family: fam })}${acc}` : ""}${skills}${whereField()}`)}
+        ${foot(n > 1 ? `Add ${n} agents` : "Add agent", !n)}</form>`;
+    }
+    return `<form data-form="add-agent" class="stack"><h2>Add an app</h2>${tabs}
       <div class="two">${field("Name", `<input name="name" ${draftAttr("d-name")} value="${esc(nameVal)}" required autofocus>`)}
         ${field("Model (optional)", `<input name="model" ${draftAttr("d-model")} value="${esc(drafts["d-model"] || "")}" placeholder="${esc(p.modelHint)}">`)}</div>
-      <div class="two">${field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(HOW, drafts["d-wake"] ?? p.wake)}</select>`)}
-        ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(drafts["d-account"] ?? p.account)}" placeholder="Any name" autocomplete="off">`, "Same name shares usage.")}</div>
-      ${fam === "gemini" ? `<p class="small muted">${AGY}</p>` : addApp === "other" ? `<p class="small muted">Paste the start message into any app with a terminal. Auto-start supports Claude Code, Antigravity, and OpenCode (plus custom CLIs via <code>watch --run</code>).</p>` : ""}
-      <details class="group-fold" data-fold="add-app-more"${folded("add-app-more", false) ? " open" : ""}><summary><h3>More options</h3></summary><div class="stack">
-        <div class="three">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options(Object.entries(NAMES).filter(([k]) => k !== "you"), fam)}</select>`)}
+      <div class="two">${starts}${acc}</div>
+      <p class="small muted">Paste the start message into any app with a terminal. Auto-start supports Claude Code, Antigravity, and OpenCode (plus custom CLIs via <code>watch --run</code>).</p>
+      ${more(`<div class="three">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options(Object.entries(NAMES).filter(([k]) => k !== "you"), fam)}</select>`)}
           ${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, drafts["d-strength"] ?? p.strength)}</select>`)}
           ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), drafts["d-cost"] ?? p.cost)}</select>`)}</div>
-        ${followsField({ family: fam })}
-        ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(drafts["d-skills"] || "")}" placeholder="${esc(S.usual[fam] || "Nothing special")}">`, "Comma-separated, empty for defaults, or none.")}
-        ${whereField()}
-      </div></details>
-      <div class="row">${S.openrouter ? '<button type="button" class="plain" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Cancel</button><button class="primary" style="margin-left:auto">Add agent</button></div></form>`;
+        ${followsField({ family: fam })}${skills}${whereField()}`)}
+      ${foot("Add agent")}</form>`;
   },
 
   planners: () => `<form data-form="planners" class="stack"><h2>Who plans</h2>
@@ -1770,11 +1815,13 @@ function drawDialog() {
   const html = DIALOGS[open.kind](open.id);
   if (!html) return close();
   const box = open.kind === "log" ? logBox() : null;
+  const list = () => $("dialog-body").querySelector(".app-models"), listAt = list()?.scrollTop || 0;
   const at = box?.scrollTop || 0, end = !box || at + box.clientHeight > box.scrollHeight - 30;
   if (put($("dialog-body"), html) && open.kind === "log" && box) {
     const now = logBox();
     if (now) now.scrollTop = end ? now.scrollHeight : at;
   }
+  if (list()) list().scrollTop = listAt;
 }
 $("dialog").addEventListener("close", () => {
   open = null; next = [];
@@ -1820,6 +1867,8 @@ const ACTS = {
   "add-app-step": () => { addStep = "app"; applyAppPreset(addApp); drawDialog(); },
   "add-back": () => { addStep = S.openrouter ? "pick" : "app"; show("add-agent"); },
   "add-preset": (id) => { applyAppPreset(id); drawDialog(); },
+  "add-look": () => { delete appModels[addApp]; drawDialog(); loadAppModels(addApp); },
+  ...Object.fromEntries(["claude", "gemini"].map((k) => [`models-${k}`, () => { addStep = "app"; show("add-agent"); applyAppPreset(k); drafts["d-wake"] = "watcher"; drawDialog(); }])),
   "pick-one": async (id) => { const m = mate(+id); if (await send("pick", { project: current, members: [m.id], folders: { [id]: drafts[`d-there-${id}`] || "" } })) toast(`${m.name} is on this project.`); },
   "remove-mate": (id, b) => twice(b, "Press again to remove", async () => { if (await send("remove_agent", { id: +id })) show("team"); }),
   settings: () => { settingsTab = "team"; show("settings"); }, "add-agent": () => { next = ["team"]; addStep = S.openrouter ? "pick" : "app"; show("add-agent"); applyAppPreset("claude"); drawDialog(); }, "add-task": () => show("add-task"),
@@ -2088,13 +2137,9 @@ const FORMS = {
     close(); toast(files ? `${p.name} is deleted, and its folder is in the Recycle Bin.` : `${p.name} is deleted from Swampnet. Its files are still there.`);
   },
   setup: async (_, f) => {
-    const presets = { claude: { name: "claude", family: "claude", account: "Claude" }, antigravity: { name: "antigravity", family: "gemini", account: "Google" } };
     const picked = new FormData(f).getAll("agent");
-    for (const k of picked) {
-      if (presets[k] && !await send("add_agent", { ...presets[k], project: 0, wake: "watcher" })) return;
-      if (k.startsWith("pad:")) await send("local_add", { project: 0, card: k.slice(4) });
-    }
-    next = [...["local", "openrouter", "api"].filter((k) => picked.includes(k)), "team", ...next];
+    for (const k of picked) if (k.startsWith("pad:")) await send("local_add", { project: 0, card: k.slice(4) });
+    next = [...["claude", "antigravity"].filter((k) => picked.includes(k) && !onTeam[k]()).map((k) => `models-${k === "claude" ? k : "gemini"}`), ...["local", "openrouter", "api"].filter((k) => picked.includes(k)), "team", ...next];
     ACTS.next();
   },
   mate: async (d, f) => { if (d.preset && d.preset !== mate(+f.dataset.id).profile && !await send("local_preset", { id: +f.dataset.id, profile: d.preset })) return; if (await send("update_agent", { ...withOffer(d), id: +f.dataset.id })) { d.elsewhere && !mate(+f.dataset.id).connected ? (await heard(() => mate(+f.dataset.id).machine), show("mate", +f.dataset.id)) : ACTS[mateBack](); } },
@@ -2126,8 +2171,23 @@ const FORMS = {
     const r = await send("custom_add", { project: 0, slug: d.slug, model: d.model, strength: 3, context: 0, cost: /:free$/i.test(d.model) ? "free" : "low" });
     if (r) { delete drafts[`d-custom-model-${d.slug}`]; toast(`${r.name} is on your team.`); drawDialog(); }
   },
-  "add-agent": async (d) => {
-    const r = await send("add_agent", { ...d, project: 0 });
+  "add-agent": async (d, f) => {
+    let r = null;
+    if (addApp !== "other") {
+      const names = [], b = f.querySelector(".primary");
+      b.disabled = true;
+      for (const m of tickedRows(addApp)) {
+        const name = nextFreeName(m.name, names);
+        r = await send("add_agent", { ...d, project: 0, name, family: APP_PRESETS[addApp].family, model: m.model, strength: m.strength, cost: m.cost, effort: m.effort });
+        if (!r) break;
+        names.push(name);
+        for (const k of ["d-am-", "d-ams-", "d-amc-", "d-ame-"]) delete drafts[k + m.key];      // after an error, only the rest are still ticked
+        if (!m.key) delete drafts["d-model"];
+      }
+      if (names.length) toast(`${names.join(" and ")} ${names.length > 1 ? "are" : "is"} on your team.`);
+      if (!r || !names.length) { $("dialog-body")._html = null; return drawDialog(); }
+      if (names.length > 1) return ACTS.next();
+    } else r = await send("add_agent", { ...d, project: 0 });
     if (!r) return;
     if (!d.elsewhere) return ACTS.next();
     await heard(() => mate(r.id));
@@ -2332,6 +2392,7 @@ document.addEventListener("submit", (e) => {
 document.addEventListener("input", (e) => {
   const k = e.target.dataset?.draft;
   if (k) drafts[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+  if (/^d-am-/.test(k || "") || open?.kind === "add-agent" && ["d-model", "d-wake"].includes(k)) drawDialog();
   if (k === "d-rateby") localStorage.rateBy = drafts[k];
   if (k === "d-sort") localStorage.orSort = drafts[k];
   if (k === "d-api-sort" || /^d-oc-sort-/.test(k || "")) localStorage.apiSort = drafts[k];

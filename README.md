@@ -165,7 +165,15 @@ Swampnet has to be running on the PC for this to work.
 
 ## Several agents from one family, or on other computers
 
-Press **Team**, then **Add a model or account**, as often as you like. Give each its own name, and give a second account its own account name, such as `Google 2`, so its usage is counted separately. The account is only a name. Capitals and spaces make no difference. Which sign-in an agent uses is the one in its app, on the computer where it runs. Antigravity needs only one agent, [which follows the account you're signed in with](#antigravity-with-more-than-one-account). Reviews still go to a different model family first. Check that each provider's terms allow the accounts you use.
+Press **Team**, then **Add a model or account**, as often as you like. Give each its own name, and give a second account its own account name, such as `Google 2`, so its usage is counted separately. The account is only a name. Capitals and spaces make no difference. Which sign-in an agent uses is the one in its app, on the computer where it runs. Antigravity agents [follow the account you're signed in with](#antigravity-with-more-than-one-account). Reviews still go to a different model family first. Check that each provider's terms allow the accounts you use.
+
+**Each model can be its own agent.** Under **An app on this computer**, choose Claude Code or Antigravity and tick the models you want, such as Opus and Sonnet, or Neon and Helium. Each one becomes an agent with its own strength, cost and thinking level, and they share the account's usage. Easy tasks then go to the cheaper ones, and the strong ones are kept for hard work. The suggestions are only a start. Change them there, or later with **Edit**.
+
+- **Swampnet starts each agent with its own model and thinking level.** This doesn't count for agents you paste into: pick the model in the app yourself there.
+- **Claude Code** has no list to read, so Swampnet offers Opus, Sonnet, Haiku and Fable. Each name means the newest one. For a certain version, type it under **More options**, such as "Opus 5.5". If your account doesn't have the model, the agent is set aside with the reason, and no other model is used in its place. On some plans [Fable is billed to usage credits](https://code.claude.com/docs/en/model-config), and Claude Code doesn't ask first when Swampnet starts it.
+- **Antigravity** lists the models of the account that is signed in, and Swampnet remembers them for each account. Orchestrator isn't offered, because it is a pair of models that share work out between them, which Swampnet does already. You can still type its name.
+- **Agents that you already have stay as they are.** One that has a model typed in is now started with it in Claude Code too. Without one, the app uses its usual model.
+- **Every agent with strength 4 or more helps to plan.** With several strong models that costs more, so choose **Who plans** in the project's settings if a few are enough.
 
 To run an agent on a Linux or Mac computer:
 
@@ -204,14 +212,15 @@ It is off at first, because Google's rules about it aren't clear:
 
 ### Antigravity with more than one account
 
-Antigravity has one sign-in at a time, and Swampnet never changes it. One agent is enough for all your accounts: it follows whichever one is signed in. This is for agents that a watcher starts, and versions of `agy` that have `login --status` and `usage`.
+Antigravity has one sign-in at a time, and Swampnet never changes it. One agent for each model is enough for all your accounts: it follows whichever one is signed in. This is for agents that a watcher starts, and versions of `agy` that have `login --status` and `usage`.
 
 - **Swampnet sees which account is signed in** before and after each run, and counts the work and usage for that one. An account it hasn't seen before is added to the **Usage** page by itself, as "Google", "Google 2" and so on, with its address.
 - **When you switch in Antigravity, the agent goes on with the new account.** It starts a new conversation from its task and its notes, because the other account may not be able to open the old one.
 - **When an account runs out,** the agent waits like any other at its limit, and its waiting tasks go to agents that are strong enough. If another of your accounts should have usage left, the top of the page says so. Swampnet looks every 10 minutes whether you have switched. **I switched, check now** does it at once.
 - **An agent can also keep to one account.** Choose **Only the account named here** on its **Edit** page, for example to give each account its own agent with another model or strength. It gets no work while another account is signed in.
-- **Claude and GPT models have their own line**, because Antigravity gives them limits of their own, and small ones. To use one, type its name as the agent's model, such as "Claude Opus 5.5". It gets easy tasks at most, however much is left, and doesn't plan unless nobody else can. Change that with **Hardest work** on the Usage page. A task that you give it yourself always goes through.
-- **The model you typed is the one that is started**, if Antigravity has it. Without one, Antigravity uses its usual model.
+- **Claude and GPT models have their own line**, because Antigravity gives them limits of their own, and small ones. To use one, tick it when you add an agent. It gets easy tasks at most, however much is left, and doesn't plan unless nobody else can. Change that with **Hardest work** on the Usage page. A task that you give it yourself always goes through.
+- **Accounts can have different models.** Swampnet remembers what `agy models` lists for each account, and looks again every 6 hours when it starts an agent. An agent whose model isn't on the account you're signed in with waits, and its waiting tasks go to others that are strong enough. Its card says which of your accounts has the model. If you changed your plan, press **I switched, check now**.
+- **Antigravity is never started with another model than the agent's own.** An agent without a model uses Antigravity's usual one.
 
 ### When usage runs low
 

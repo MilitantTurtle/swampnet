@@ -441,7 +441,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         return routing.rank([(a, self._account(a), self._load(a)) for a in agents], need, avoid_family, job=job)
 
     def _is_out(self, a):
-        return bool(a["aside"]) or self._elsewhere(a) or routing.is_out(a, self._account(a))
+        return bool(a["aside"]) or self._elsewhere(a) or self._lacks(a) or routing.is_out(a, self._account(a))
 
     def _team(self, p):
         """Everyone who has joined and may use credits now."""
@@ -511,7 +511,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
             if others:
                 new = self._best_lead(others)
                 self._set("projects", p["id"], lead_id=new["id"], lead_by_you=0)
-                why = "was set aside." if lead["aside"] else "reached its limit." if self._is_out(lead) else "isn't answering."
+                why = "was set aside." if lead["aside"] else "waits for another Antigravity account." if self._elsewhere(lead) or self._lacks(lead) else "reached its limit." if self._is_out(lead) else "isn't answering."
                 self._post(p["id"], "Swampnet", f"{new['name']} now leads the plan, because {lead['name']} {why}", kind="event")
                 p.update(self._project(p["id"]))
         if p["phase"] == "proposing":
@@ -852,7 +852,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
                     look = not p["paused"] and self._look_again(a)
                     left = deadline - time.time()
                     if what or look or left <= 0:
-                        return dict(self._ok(what), look=look, model=a["model"] if self._in_antigravity(a) else "", effort=a["effort"],
+                        return dict(self._ok(what), look=look, model=a["model"] if self._watch_app(a) in ("antigravity", "claude") else "", effort=a["effort"],
                                     usage=self._reads_usage(a), any=bool(p["commands"] and self.options().get("any_command")), folder=p["folder"], title=self._run_title(a, p), resume=self._unfinished_talk(a, p, what) if what else "")
                     self.changed.wait(min(left, 2))
                     if gone and gone():      # its window was closed, or it was stopped
@@ -983,7 +983,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
             if out != bool(a["out"]):
                 self._set("agents", a["id"], out=int(out))
                 if out and not a["aside"]:
-                    self._post(p["id"], "Swampnet", f"{a['name']} {self._why_out(a)}. It finishes the task it is on and gets nothing new until {'you switch back' if self._elsewhere(a) else 'it has usage again' + (', or you switch Antigravity to another account' if self._follows(a) and not a['aside'] else '')}.", kind="event")
+                    self._post(p["id"], "Swampnet", f"{a['name']} {self._why_out(a)}. It finishes the task it is on and gets nothing new until {'you switch back' if self._elsewhere(a) else 'you switch to one that does' if self._lacks(a) else 'it has usage again' + (', or you switch Antigravity to another account' if self._follows(a) and not a['aside'] else '')}.", kind="event")
                 elif not out:
                     self._post(p["id"], "Swampnet", f"{a['name']} can work again.", kind="event")
                 self._bump()
@@ -1016,6 +1016,8 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
             return "is set aside"
         if self._elsewhere(a):
             return "waits, because Antigravity is signed in with another account"
+        if self._lacks(a):
+            return f"waits, because the account that Antigravity is signed in with doesn't have {a['model']}"
         acc = self._account(a)
         at = self._back_at(acc)
         if routing.limited(acc) == "week":
@@ -1076,7 +1078,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
         if not p["handover"] and not asked:
             return ""
         agents = self._agents(p["id"])
-        team = [f"- {a['name']}: {model_of(a)}" + (", set aside" if a["aside"] else ", waiting for its account to be signed in" if self._elsewhere(a) else ", at its usage limit" if self._is_out(a) else "") for a in agents if a["joined_at"]]
+        team = [f"- {a['name']}: {model_of(a)}" + (", set aside" if a["aside"] else ", waiting for its account to be signed in" if self._elsewhere(a) or self._lacks(a) else ", at its usage limit" if self._is_out(a) else "") for a in agents if a["joined_at"]]
         text = handover.build(p, why, self._tasks(p), {a["id"]: a["name"] for a in agents},
                               self._all("SELECT * FROM questions WHERE project_id=? ORDER BY num", p["id"]), team)
         try:
@@ -2707,7 +2709,7 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
             self.db.commit()
             out = {"rev": self.rev, "human": self.human, "preferences": self.preferences(), "now": time.time(), "families": FAMILIES, "usual": skills.USUAL, "team": self.team(),
                    "projects": self._all("SELECT id,name,phase,paused,archived FROM projects ORDER BY id DESC"),
-                   "accounts": self._all("SELECT * FROM accounts ORDER BY name"), "project": None, "loaded": self.loaded["name"] if self.loaded else ""}
+                   "accounts": [{k: v for k, v in x.items() if k not in ("models", "models_at")} for x in self._all("SELECT * FROM accounts ORDER BY name")], "project": None, "loaded": self.loaded["name"] if self.loaded else ""}
             p = self._one("SELECT * FROM projects WHERE id=?", pid) if pid else None
             if not p:
                 return out
@@ -2723,7 +2725,8 @@ class Hub(Undo, Checks, Recheck, Pause, SignIn, Usage, Team, Sync, Projects, Spe
                 a["there"] = bool(self.polling.get(a["id"]))
                 acc = self._account(a)
                 a["counts_on"] = acc["id"] if acc else None
-                a["out"] = "login" if self._elsewhere(a) else routing.limited(acc)
+                a["out"] = "login" if self._elsewhere(a) else "model" if self._lacks(a) else routing.limited(acc)
+                a["has_model"] = self._who_has(a["model"]) if a["out"] == "model" else []
                 a["another"] = self._another(a) if a["out"] in ("week", "short") else ""
                 a["follows"] = self._follows(a)
                 a["back"] = self._back_at(acc) if a["out"] in ("week", "short") else None

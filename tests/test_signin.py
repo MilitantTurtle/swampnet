@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stand_ins  # noqa: E402
 import test_swampnet as base  # noqa: E402
 import test_watcher  # noqa: E402
-from app import signin, swamp  # noqa: E402
+from app import appmodels, signin, swamp  # noqa: E402
 
 ONE, TWO = "one@example.com", "two@example.com"
 
@@ -61,8 +61,12 @@ class Reading(unittest.TestCase):
         listed = ("Fetching available models...\ngemini-helium-high\tGemini Helium (High)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n"
                   "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n")
         for model, effort, name in (("Claude Opus 5.5", "", "claude-opus-5-5-medium"), ("opus 5.5", "high", "claude-opus-5-5-high"), ("Claude Opus 5.5 (Low)", "", "claude-opus-5-5-low"),
-                                    ("claude-opus-5-5-low", "", "claude-opus-5-5-low"), ("Gemini Helium", "low", "gemini-helium-high"), ("Claude Opus 4", "", ""), ("", "", "")):
-            self.assertEqual(swamp.antigravity_model(listed, model, effort), name, model)
+                                    ("claude-opus-5-5-low", "", "claude-opus-5-5-low"), ("Gemini Helium", "low", "gemini-helium-high"), ("Opus", "xhigh", "claude-opus-5-5-high"),
+                                    ("Helium", "", "gemini-helium-high"), ("Claude Opus 4", "", ""), ("Claude Opus 5", "", ""), ("Carbon", "", ""), ("Gemini", "", ""), ("", "", "")):
+            self.assertEqual((swamp.antigravity_model(listed, model, effort) or ("",))[0], name, model)
+        self.assertEqual(swamp.antigravity_model("gemini-4-neon-xhigh\tGemini Neon (XHigh)\ngemini-4-neon-low\tGemini Neon (Low)", "Gemini 4 Neon", "high"),
+                         ("gemini-4-neon-low", "Gemini Neon", "low"))
+        self.assertEqual(swamp.antigravity_models("claude-sonnet-5-5  Claude Sonnet 5.5 (Thinking)\nnot a model"), [("Claude Sonnet 5.5", {"": "claude-sonnet-5-5"})])
 
     def test_an_older_version_is_not_asked(self):
         self.assertFalse(swamp.has_commands("Usage of agy:\n  --login  Sign in\n  --usage  Show usage\n", "login", "usage"))
@@ -247,6 +251,69 @@ class Following(base.Project):
         self.assertEqual(self.out("tied"), "")
 
 
+HELIUM = "gemini-helium-medium\tGemini Helium (Medium)\ngemini-helium-high\tGemini Helium (High)\n"
+NEON = HELIUM + "gemini-4-neon-high\tGemini Neon (High)\n"
+
+
+class ModelsOfAccounts(base.Project):
+    """Not every account has every model."""
+    acc, out = Accounts.acc, Accounts.out
+
+    def setUp(self):
+        super().setUp()
+        for name, model in (("neon", "Gemini Neon"), ("helium", "Gemini Helium"), ("anti", "")):
+            self.hub.human_call("add_agent", dict(project=self.pid, name=name, family="gemini", account="Google", model=model, wake="watcher", strength=5))
+        self.badges = {a["name"]: a["badge"] for a in self.state()["agents"]}
+
+    def sees(self, who, login, listed):
+        """Its watcher looks who is signed in, and which models there are if it's asked to."""
+        first = self.run_as(who, "signed", login, "{}", "?").split()
+        return (first, self.run_as(who, "signed", login, "{}", listed)) if "models" in first else (first, None)
+
+    def test_it_waits_for_an_account_that_has_its_model(self):
+        self.assertEqual(self.sees("neon", ONE, NEON), (["models"], ""))
+        self.assertEqual(self.sees("helium", ONE, ""), ([], None))               # not asked again so soon
+        self.assertEqual(self.sees("neon", TWO, HELIUM), (["new", "models"], "wait"))
+        self.assertEqual([self.out(n) for n in ("neon", "helium", "anti")], ["model", "", ""])
+        self.assertEqual(self.agent("neon")["has_model"], ["Google"])
+        self.assertNotIn("neon", {a["name"] for a in self.hub._team(self.hub._project(self.pid))})
+        self.assertEqual(self.sees("neon", ONE, NEON), (["new"], None))           # remembered
+        self.assertEqual(self.out("neon"), "")
+
+    def test_its_waiting_task_goes_to_someone_else(self):
+        self.sees("neon", ONE, NEON)
+        neon = self.agent("neon")["id"]
+        self.hub.db.execute("UPDATE projects SET phase='building' WHERE id=?", (self.pid,))
+        self.hub.db.execute("INSERT INTO tasks(project_id,round,num,title,files,difficulty,status,owner_id) VALUES(?,1,1,'T','[]','hard','todo',?)", (self.pid, neon))
+        self.sees("helium", TWO, HELIUM)
+        t = self.state()["tasks"][0]
+        self.assertNotIn(t["owner_id"], (neon, None))
+        self.assertIn("doesn't have Gemini Neon", t["why"])
+
+    def test_a_list_that_cannot_be_read_holds_nobody_back(self):
+        self.assertEqual(self.sees("neon", ONE, "no internet"), (["models"], ""))
+        self.assertEqual(self.sees("neon", ONE, ""), ([], None))
+        with mock.patch("time.time", lambda now=time.time(): now + signin.LOOK_AGAIN + 1):
+            self.assertEqual(self.sees("neon", ONE, HELIUM), (["models"], "wait"))
+            self.hub.human_call("check_login", dict(id=self.agent("neon")["id"]))     # the owner says that something changed
+            self.assertEqual(self.sees("neon", ONE, NEON), (["wait", "models"], ""))
+
+    def test_an_account_without_the_model_is_not_the_one_to_switch_to(self):
+        self.sees("neon", TWO, HELIUM)
+        self.sees("neon", ONE, NEON)
+        self.hub.human_call("update_account", dict(id=self.agent("neon")["account_id"], left_pct=0))
+        self.assertEqual([self.agent(n)["another"] for n in ("neon", "helium")], ["", "Google"])
+
+    def test_the_list_to_tick(self):
+        self.assertEqual(self.hub.saw_models(ONE, NEON), "Google")
+        self.assertEqual(self.hub.saw_models(TWO, HELIUM + "claude-opus-5-5-high\tClaude Opus 5.5 (High)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n"), "Google 2")
+        got = appmodels.antigravity(self.hub, look=False)["models"]
+        self.assertEqual([(m["model"], m["name"], m["accounts"], m["effort"], m["small"]) for m in got],
+                         [("Gemini Neon", "neon", ["Google"], "high", False), ("Gemini Helium", "helium", ["Google", "Google 2"], "medium", False),
+                          ("Claude Opus 5.5", "google-opus", ["Google 2"], "high", True)])
+        self.assertNotIn("gemini-4-neon", json.dumps(self.state()))
+
+
 class Switching(test_watcher.Watcher):
     """The real watcher, with an app that tells which account it has."""
 
@@ -341,12 +408,23 @@ class Switching(test_watcher.Watcher):
         self.hub.human_call("update_agent", dict(id=a["id"], family="gemini", wake="watcher", account="Antigravity", model="Claude Opus 4"))
         self.watch("antigravity")
         self.say("antigravity", "hello")
-        self.until(lambda: self.agent("antigravity")["aside"])
-        self.assertIn("no model called Claude Opus 4", self.agent("antigravity")["aside"])
+        self.until(lambda: self.agent("antigravity")["out"] == "model")
+        time.sleep(1)
         self.assertFalse(os.path.exists(self.starts))
+        self.assertEqual((self.agent("antigravity")["aside"], self.agent("antigravity")["has_model"]), ("", []))
+
+    def test_what_it_was_started_with_is_known(self):
+        a = self.agent("antigravity")
+        self.hub.human_call("update_agent", dict(id=a["id"], family="gemini", wake="watcher", account="Antigravity", model="Helium", effort="low"))
+        self.watch("antigravity")
+        self.say("antigravity", "hello")
+        args = self.started(1)["args"]
+        self.assertEqual(args[args.index("--model") + 1], "gemini-helium-high")
+        a = self.agent("antigravity")
+        self.assertEqual((a["now_model"], a["now_effort"], a["now_model_by"]), ("Gemini Helium", "high", "app"))
 
 
-for cls, parent in ((Accounts, base.Project), (Following, base.Project), (Switching, test_watcher.Watcher)):
+for cls, parent in ((Accounts, base.Project), (Following, base.Project), (ModelsOfAccounts, base.Project), (Switching, test_watcher.Watcher)):
     for name in dir(parent):
         if name.startswith("test_") and name not in cls.__dict__:
             setattr(cls, name, None)

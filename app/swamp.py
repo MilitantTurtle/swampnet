@@ -15,8 +15,8 @@ sent back. The app refuses anything outside the task's files.
 """
 import base64
 import contextlib
-import hashlib
 import functools
+import hashlib
 import json
 import os
 import re
@@ -649,37 +649,117 @@ def antigravity_limits(text):
 
 
 READ = {}                                # whose usage was read last, and when
+LISTED = {"who": None, "at": 0, "text": ""}      # the models that `agy models` named last, and for which account
+KEEP_LIST = 6 * 3600                     # seconds before that is asked again
 
 
-def signed_in(badge, exe, usage, again=True):
-    """Tell Swampnet which account Antigravity is signed in with, and how much that has left. Neither uses a model.
-    `again`: read the usage also when that was done just now. Returns "wait" if this agent
-    shouldn't start now, "new" if it goes on with another account than before, or ""."""
+def who_is_signed_in(exe):
     code, said = quick(exe, "login", "--status")
     who = re.search(r"Signed in as (\S+@\S+)", said) if code == 0 else None
-    limits = {}
-    if who and usage and (again or READ.get("who") != who[1] or time.time() - READ["at"] > 60):
+    return who[1].lower() if who else ""
+
+
+def listed_models(exe, who="", again=False):
+    """What `agy models` prints: the models that the account `who` can use. It uses no model. "" if it couldn't be read."""
+    if again or LISTED["who"] != who or time.time() - LISTED["at"] > KEEP_LIST:
+        text = quick(exe, "models")[1]
+        if antigravity_models(text) and (not who or who_is_signed_in(exe) == who):      # not switched meanwhile
+            LISTED.update(who=who, at=time.time(), text=text)
+    return LISTED["text"] if LISTED["who"] == who else ""
+
+
+def signed_in(badge, exe, usage, again=True, lists=False):
+    """Tell Swampnet which account Antigravity is signed in with, how much that has left, and which models it has when Swampnet
+    doesn't know that or it's a while ago. None of this uses a model. `again`: read the usage also when that was done just now.
+    `lists`: this version can name its models. Returns "wait" if this agent shouldn't start now, "new" if it goes on with
+    another account than before, or ""."""
+    who, limits = who_is_signed_in(exe), {}
+    if who and usage and (again or READ.get("who") != who or time.time() - READ["at"] > 60):
         limits = antigravity_limits(quick(exe, "usage", "--json")[1])
-        READ.update(who=who[1], at=time.time())
+        READ.update(who=who, at=time.time())
+    READ["now"] = who
+    tell_it = lambda *args: call({"badge": badge, "cmd": "signed", "args": [who, *args]}, 20)  # noqa: E731
     try:
-        reply = call({"badge": badge, "cmd": "signed", "args": [who[1] if who else "", json.dumps(limits)]}, 20)
+        reply = tell_it(json.dumps(limits), *(["?"] if lists else []))
+        said = reply["text"].split() if reply["ok"] else []
+        if "models" in said:
+            reply = tell_it("{}", listed_models(exe, who, again=True))
+            said = [x for x in said if x == "new"] + (reply["text"].split() if reply["ok"] else [])
     except (OSError, ValueError):
         return ""                            # Swampnet is away; it is asked again before the start
-    return reply["text"] if reply["ok"] else ""
+    return "wait" if "wait" in said else "new" if "new" in said else ""
 
 
-def antigravity_model(listed, model, effort):
-    """Its own name for this model, from what `agy models` prints, or "". Each effort has a name of its own there."""
-    plain = lambda x: re.sub(r"[^a-z0-9.]+", " ", x.lower()).strip()  # noqa: E731
-    want = plain(re.sub(r"\(.*", "", model))
+LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")      # how hard a model thinks
+MAKERS = {"gemini", "claude", "google", "anthropic", "antigravity", "code", "model", "thinking", "latest", "default"}      # says nothing about which one
+
+
+def model_words(name):
+    """What tells this model from others: "Claude Opus 5.5 (Low)" and "claude-opus-5-5-low" are both opus and 5.5."""
+    name = re.sub(r"(?<=\d)-(?=\d)", ".", re.sub(r"\(.*", "", name.lower()))
+    return set(re.sub(r"[^a-z0-9.]+", " ", name).split()) - MAKERS - set(LEVELS)
+
+
+@functools.lru_cache(32)
+def antigravity_models(listed):
+    """[(name, {level: its own name for that})] from what `agy models` prints, a line for each level. The level is "" if it has none."""
     found = {}
     for line in listed.splitlines():
-        slug, _, name = line.strip().partition("\t")
-        label, _, level = name.partition("(")
-        if want and want in (plain(label), plain(slug)) or want and want in plain(label).split(" ", 1)[1:]:
-            found[plain(level)] = slug
-    asked = re.search(r"\((\w+)\)", model)
-    return next((found[x] for x in ((effort or "").lower(), asked[1].lower() if asked else "", "medium") if x in found), next(iter(found.values()), ""))
+        m = re.fullmatch(r"([a-z0-9][\w.-]*)(?:\t+| {2,})([^\t(]+?)\s*(?:\(([^)]*)\))?", line.strip())
+        if m:
+            level = (m[3] or "").lower()
+            found.setdefault(m[2] if level in LEVELS or not m[3] or level == "thinking" else f"{m[2]} ({m[3]})", {})[level if level in LEVELS else ""] = m[1]
+    return list(found.items())
+
+
+@functools.lru_cache(256)
+def antigravity_model(listed, model, effort=""):
+    """(its own name for this model, the name it shows, the level) from what `agy models` prints, or None. A level that
+    the model doesn't have becomes the next lower one."""
+    want, fits = model_words(model), []
+    for name, levels in antigravity_models(listed):
+        for has in (model_words(name), *(model_words(slug) for slug in levels.values())):
+            if want and want <= has and ("orchestrator" in want or "orchestrator" not in has):      # a pair of models is only used when asked for
+                fits.append((len(has - want), name, levels))
+    if not fits:
+        return None
+    _, name, levels = min(fits, key=lambda x: x[0])
+    said = re.findall(r"[a-z]+", model.lower())
+    asked = next((x for x in ((effort or "").lower(), *said[::-1]) if x in LEVELS), "medium")
+    have = [x for x in LEVELS if x in levels]
+    lower = [x for x in have if LEVELS.index(x) <= LEVELS.index(asked)]
+    level = lower[-1] if lower else have[0] if have else ""
+    return levels[level], name, level
+
+
+def claude_model(name):
+    """What Claude Code calls this model: "Opus" is opus, its newest one, and "Opus 5.6" is claude-opus-5-6. "" if it can't be told."""
+    name = name.strip().lower()
+    if re.fullmatch(r"(claude-[\w.-]+|opusplan|best)(\[1m\])?", name):
+        return name
+    m = re.search(r"\b(opus|sonnet|haiku|fable)\b[\s-]*(\d+(?:[.-]\d+)?)?", name)
+    if not m:
+        return ""
+    return (f"claude-{m[1]}-{m[2].replace('.', '-')}" if m[2] else m[1]) + ("[1m]" if "[1m]" in name else "")
+
+
+def claude_options(known, given, model, effort, env):
+    """(extra options, environment) that start Claude Code with this agent's own model and thinking level. Its settings aren't changed."""
+    more, env = [], dict(env)
+    name = claude_model(model or "")
+    if "--model" not in given:
+        if name:
+            more += ["--model", name]
+            env["CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK"] = "1"      # say so if the account doesn't have it, and don't take another
+        elif model:
+            print(f"Claude Code uses its usual model, because Swampnet doesn't know one called {model}.", flush=True)
+    if effort in LEVELS[1:] and "--effort" not in given:
+        if re.search(r"--effort\b", known):
+            more += ["--effort", effort]
+            env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)                    # this would count for more
+        else:
+            print("This Claude Code can't be told how hard to think. Update it to use that.", flush=True)
+    return more, env
 
 
 def opencode_options(exe, given):
@@ -1119,28 +1199,28 @@ def watch(badge, args):
     can_auto = args[0] in ("claude", "antigravity") and has_auto(exe, template[0])
     if args[0] == "opencode":
         argv += opencode_options(exe, args)
-    reports, models = False, None            # whether it can say who is signed in; the models it has
+    reports, lists = False, False            # whether it can say who is signed in, and which models it has
+    known = quick(exe, "--help")[1] if args[0] in ("claude", "antigravity") else ""
     if args[0] == "antigravity":
-        known = quick(exe, "--help")[1]
         argv += antigravity_options(known, args)
         reports = has_commands(known, "login", "usage")
-        models = "" if has_commands(known, "models") and "--model" not in args else None
+        lists = has_commands(known, "models") and "--model" not in args
     print("Watching for work. Waiting costs nothing. Keep this running; press Ctrl+C to stop.", flush=True)
     if allowed["text"]:
         print(allowed["text"], flush=True)
     env = dict(os.environ, CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS="1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH="1")
     last, tries = None, 0
-    look = (lambda: signed_in(badge, exe, False)) if reports else (lambda: tell(badge, "signed", ""))      # an older version can't say
+    look = (lambda: signed_in(badge, exe, False, lists=lists)) if reports else (lambda: tell(badge, "signed", ""))      # an older version can't say
     while True:
         reply = poll(badge, look=look if args[0] == "antigravity" else None)
         if not reply["ok"]:
             print(reply["text"])
             return 1
-        account = signed_in(badge, exe, reply.get("usage"), again=False) if reports else ""
+        account = signed_in(badge, exe, reply.get("usage"), again=False, lists=lists) if reports else ""
         if account == "new":                 # the other one may not be able to open that conversation
             reply["resume"] = ""
         if account == "wait":
-            print("\nIts account isn't the one that is signed in, or has too little usage left. Waiting until that changes.", flush=True)
+            print("\nThe account that is signed in isn't this agent's, doesn't have its model, or has too little usage left. Waiting until that changes.", flush=True)
             last = None
             continue
         tries = tries + 1 if reply["text"] == last else 1
@@ -1161,19 +1241,25 @@ def watch(badge, args):
         print(f"\n[{time.strftime('%H:%M')}] {last}. Starting {template[0]}.", flush=True)
         try:
             more, its_env = chosen_model(allowed["text"], args, env) if template[0] == "opencode" else ([], env)
-            if models is not None and reply.get("model"):
-                models = models or quick(exe, "models")[1]
-                name = antigravity_model(models, reply["model"], reply.get("effort"))
-                if name:
-                    more = ["--model", name]
-                elif re.search(r"claude|opus|sonnet|haiku|gpt", reply["model"], re.I):      # its usual one would use up another limit
-                    why = f"Antigravity has no model called {reply['model']} on this account. Change it on the agent's Edit page."
+            runs = None                      # the model that Antigravity is started with
+            if args[0] == "claude":
+                more, its_env = claude_options(known, args, reply.get("model"), reply.get("effort"), env)
+            elif lists and model_words(reply.get("model") or ""):
+                listed = listed_models(exe, READ.get("now") or "")
+                runs = antigravity_model(listed, reply["model"], reply.get("effort")) if listed else None
+                if not runs:                 # never another one without saying so: that could use up another limit
+                    why = (f"Antigravity has no model called {reply['model']} on this account. Change it on the agent's Edit page." if listed
+                           else f"Antigravity couldn't say which models it has, so {reply['model']} wasn't started.")
                     print(why, flush=True)
-                    tell(badge, "failed", why, 404)
-                    models, last = "", None
+                    tell(badge, "failed", why, *([404] if listed else []))
+                    last = None
                     continue
-                else:
-                    print(f"Antigravity has no model called {reply['model']} on this account, so it uses its usual one.", flush=True)
+                more = ["--model", runs[0]]
+            elif args[0] == "antigravity" and "--model" not in args:
+                if reply.get("model") and model_words(reply["model"]):
+                    print(f"This version of agy can't say which models it has, so it uses its usual one and not {reply['model']}. Update it to use that.", flush=True)
+                elif reply.get("effort") in LEVELS and re.search(r"--effort\b", known):
+                    more = ["--effort", reply["effort"]]
             titled = [reply.get("title") or x if x == "Swampnet" else x for x in argv]
             auto = can_auto and allowed["text"] == "auto" and not NO_AUTO.is_set()
             for flag in (FAILED, MIDWAY, GOING, RESUMED, ENDING):
@@ -1194,6 +1280,8 @@ def watch(badge, args):
             except (ValueError, AttributeError, TypeError):
                 print("Could not read Antigravity's own settings file (~/.gemini/antigravity-cli/settings.json), so it was not started.")
                 return 1
+            if runs:
+                tell(badge, "ran", runs[1], runs[2])
             finished = (lambda: signed_in(badge, exe, True)) if reports and reply.get("usage") else None
             if run(badge, titled + more, place.folder if place else reply["folder"], its_env, finished):
                 if not (auto and NO_AUTO.is_set()):

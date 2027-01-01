@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 
+from . import appmodels
 from . import data as data_folder
 from . import files, places, projects, remote
 from .autostart import AutoStart
@@ -218,7 +219,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(403, {"error": "Reload this page."})
                     if data["action"] in ("pick_folder", "remote_choices", "set_remote", "get_window", "open_window", "use_browser", "quit",
                                           "openrouter_key", "openrouter_daily", "openrouter_models", "openrouter_add",
-                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key", "open_url", "custom_save", "custom_remove", "custom_add", "watch_out", "set_option") and door:
+                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "app_models", "model_ratings", "aa_key", "open_url", "custom_save", "custom_remove", "custom_add", "watch_out", "set_option") and door:
                         raise Oops("Do this on the computer that runs Swampnet.")
                     if data["action"] in ("model_choices", "model_save", "model_start", "model_stop"):
                         return self._send(200, app.model(data["action"], data) or {})
@@ -272,6 +273,8 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(200, app.custom.add_agent(int(data.get("project") or 0), data.get("slug"), data.get("model"), data.get("context") or 0, data.get("strength") or 3, data.get("cost") or "free"))
                     if data["action"] == "opencode_models":
                         return self._send(200, app.local.opencode_models(str(data.get("prefix") or "")))
+                    if data["action"] == "app_models":
+                        return self._send(200, appmodels.claude() if data["app"] == "claude" else appmodels.antigravity(hub))
                     if data["action"] == "model_ratings":
                         aa_key = unlock(app.settings.get("aa_api_key") or "")
                         return self._send(200, dict(app.ratings.get(bool(data.get("refresh")), aa_key=aa_key), aa_on=bool(aa_key)))

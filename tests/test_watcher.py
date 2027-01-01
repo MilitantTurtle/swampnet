@@ -22,7 +22,7 @@ PKILL = shutil.which("pkill")             # the tests may run without the folder
 # Stands in for `agy` and `claude`: notes how it was started, then does one job.
 STAND_IN = """import json, os, subprocess, sys
 if sys.argv[1:] == ["--help"]:
-    print('  --permission-mode <mode>  Mode (choices: "acceptEdits",\\n     "auto", "plan")')
+    print('  --permission-mode <mode>  Mode (choices: "acceptEdits",\\n     "auto", "plan")\\n  --effort <level>  Effort')
     sys.exit()
 with open(os.environ["STARTS"], "a") as f:
     f.write(json.dumps({"args": sys.argv[1:], "folder": os.getcwd()}) + "\\n")
@@ -118,6 +118,25 @@ class Watcher(unittest.TestCase):
                     lines = f.read().splitlines()
         self.assertEqual(len(lines), times)
         return json.loads(lines[-1])
+
+    def test_claude_is_started_with_its_own_model(self):
+        a = self.agent("claude")
+        set_to = lambda **more: self.hub.human_call("update_agent", dict(dict(id=a["id"], family="claude", wake="watcher", account="Claude"), **more))  # noqa: E731
+        self.watch("claude")
+        self.say("claude", "hello")
+        args = self.started(1)["args"]
+        self.assertFalse({"--model", "--effort"} & set(args))                   # as before, when none was chosen
+        set_to(model="Opus", effort="high")
+        self.say("claude", "again")
+        args = self.started(2)["args"]
+        self.assertEqual((args[args.index("--model") + 1], args[args.index("--effort") + 1]), ("opus", "high"))
+
+    def test_claude_model_names(self):
+        for said, name in (("Opus", "opus"), ("Claude Sonnet", "sonnet"), ("Opus 5.6", "claude-opus-5-6"), ("claude-haiku-4-5", "claude-haiku-4-5"), ("Fable 5 [1m]", "claude-fable-5[1m]"),
+                           ("opusplan", "opusplan"), ("Max plan", ""), ("", "")):
+            self.assertEqual(swamp.claude_model(said), name, said)
+        more, env = swamp.claude_options("", ["claude", "--model", "x"], "Opus", "high", {"CLAUDE_CODE_EFFORT_LEVEL": "low"})
+        self.assertEqual((more, env), ([], {"CLAUDE_CODE_EFFORT_LEVEL": "low"}))      # the owner's own options stay, and an old version isn't given ones it lacks
 
     def test_antigravity_is_off_until_chosen(self):
         w = self.watch("antigravity")
