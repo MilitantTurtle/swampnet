@@ -227,7 +227,7 @@ class Rest(unittest.TestCase):
         with open(os.path.join(ROOT, "app", "web", "style.css"), encoding="utf-8") as f:
             css = f.read()
         for back, ink in ownwindow.TITLE_BAR.values():
-            self.assertRegex(css, f"--panel: {back}; --raised: #[0-9a-f]+; --ink: {ink}")
+            self.assertRegex(css, f"--panel: {back}; --raised: #[0-9a-f]+;(?: --well: #[0-9a-f]+;)? --ink: {ink}")
         self.assertEqual(ownwindow._color("#0b6250"), 0x50620b)
 
     def test_the_window_can_ask_and_quit(self):

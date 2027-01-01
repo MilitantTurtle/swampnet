@@ -568,6 +568,13 @@ def chosen_model(reply, given, env):
     elif about.get("url"):                   # Ollama, LM Studio and the like
         provider = {"npm": "@ai-sdk/openai-compatible", "name": "Local models", "models": {name: dict(limit, name=name)},
                     "options": {"baseURL": about["url"], "timeout": 3600000, "chunkTimeout": 3600000}}
+    elif about.get("custom") and about.get("via"):
+        slug = about["custom"]
+        maker = f"swampnet-{slug}"
+        model = f"{maker}/{name}"
+        provider = {"npm": "@ai-sdk/openai-compatible", "name": about.get("custom_name") or slug, "models": {name: dict(limit, name=name)},
+                    "options": {"baseURL": f"http://127.0.0.1:{config()['port']}/custom/{slug}/v1", "apiKey": about["via"],
+                                "timeout": 3600000, "chunkTimeout": 3600000}}
     elif maker == "openrouter":
         # Swampnet passes these requests on and adds the key, so neither OpenCode nor the model ever has it. On another
         # computer OpenCode has to be signed in itself. Its own provider name stops OpenCode from sending a saved

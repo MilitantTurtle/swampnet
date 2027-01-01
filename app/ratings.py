@@ -5,6 +5,7 @@ indices) and models.dev (per-provider pricing, context limits, and capabilities)
 and caches it in Swampnet's data folder. Nothing here sends or needs a key.
 """
 import gzip
+import html
 import json
 import os
 import re
@@ -19,6 +20,8 @@ OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
 MODELS_DEV = "https://models.dev/api.json"
 FREE_LLM_CATALOG = "https://free-llm.com/catalog.json"
 FREE_LLM_STATUS = "https://free-llm.com/status.json"
+FREE_LLM_PROVIDER = "https://free-llm.com/provider/"
+KEEP_WATCH_OUT = 7 * 86400                          # refresh per-provider watch-out note once a week
 SWE_BENCH_URL = "https://raw.githubusercontent.com/SWE-bench/swe-bench.github.io/master/data/leaderboards.json"
 AA_FREE_URL = "https://artificialanalysis.ai/api/v2/language/models/free"
 EFFORT_RE = re.compile(r"\s*\((extra[\s-]?high|xhigh|max|high|medium|low|minimal|non[\s-]?reasoning)(?:\s+effort)?(?:\s*,[^)]*)?\)\s*$", re.I)
@@ -163,6 +166,16 @@ def _num(val):
         return None
 
 
+def parse_watch_out(page_html):
+    """Extract the plain-text 'Watch out' caveat paragraph from a free-llm.com provider page."""
+    m = re.search(r"Watch out\s*</h3>\s*<p[^>]*>([\s\S]*?)</p>", str(page_html or ""), re.I)
+    if not m:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", m.group(1))
+    text = " ".join(html.unescape(text).split())
+    return text[:500]
+
+
 def _get_json(url, timeout=20):
     req = urllib.request.Request(url, headers={"User-Agent": "Swampnet", "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -272,6 +285,7 @@ def parse_free_llm(catalog, status_data=None):
             "daily_limit": str(p.get("daily_limit") or ""),
             "credits": p.get("credits") or "",
             "openai_base_url": str(p.get("openai_base_url") or ""),
+            "openai_compatible": bool(p.get("openai_compatible")),
             "key_help_url": str(p.get("key_help_url") or p.get("url") or ""),
             "website": str(p.get("website") or ""),
             "verified": bool(p.get("verified")),
@@ -410,6 +424,7 @@ class ModelRatings:
             },
             "free_llm": {},
             "free_llm_meta": {"source": "https://free-llm.com"},
+            "watch_out": {},
             "sources": {"openrouter": False, "models_dev": False, "free_llm": False, "swe_bench": False, "aa_api": False},
         }
 
@@ -620,6 +635,39 @@ class ModelRatings:
                 if swe_norm(m.get("key")) == norm or swe_norm(m.get("id")) == norm:
                     return bool(m.get("vision"))
         return None
+
+    def watch_out(self, slug):
+        """On-demand, 7-day cached 'Watch out' note from free-llm.com for one provider (never bulk-scrapes)."""
+        slug = str(slug or "").strip().lower()
+        if not re.fullmatch(r"[a-z0-9-]+", slug):
+            return {"slug": slug, "text": ""}
+        with self.lock:
+            cache = self.data.get("watch_out") or {}
+            hit = cache.get(slug)
+            if isinstance(hit, dict) and time.time() - (hit.get("at") or 0) < KEEP_WATCH_OUT:
+                return {"slug": slug, "text": str(hit.get("text") or "")}
+        text = ""
+        try:
+            req = urllib.request.Request(FREE_LLM_PROVIDER + slug, headers={"User-Agent": "Swampnet", "Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                raw = r.read()
+                if r.headers.get("Content-Encoding", "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                text = parse_watch_out(raw.decode("utf-8", "ignore"))
+        except (OSError, ValueError, TypeError):
+            if isinstance(hit, dict):
+                return {"slug": slug, "text": str(hit.get("text") or "")}
+            return {"slug": slug, "text": ""}
+        with self.lock:
+            cache = dict(self.data.get("watch_out") or {})
+            cache[slug] = {"text": text, "at": int(time.time())}
+            new = dict(self.data, watch_out=cache)
+            try:
+                self._save(new)
+            except OSError:
+                pass
+            self.data = new
+        return {"slug": slug, "text": text}
 
     def get(self, refresh=False, aa_key=""):
         with self.lock:

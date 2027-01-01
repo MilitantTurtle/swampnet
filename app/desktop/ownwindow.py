@@ -590,15 +590,104 @@ def close_browser():
     return bool(found)
 
 
-TITLE_BAR = {True: ("#f9fcfb", "#10231e"), False: ("#12201d", "#e3eeea")}      # --panel and --ink in style.css, light and dark
+TITLE_BAR = {True: ("#f4f8f6", "#1e2a26"), False: ("#192220", "#d6e0dd")}      # --panel and --ink in style.css, light and dark
 
 
 def _color(html):
     return int(html[5:7] + html[3:5] + html[1:3], 16)       # Windows wants blue, green, red
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("rcMonitor", _RECT), ("rcWork", _RECT), ("dwFlags", ctypes.c_uint32)]
+
+
+class _WinAPI:
+    """JS bridge for Swampnet's integrated frameless title bar on Windows."""
+    def __init__(self):
+        self._win = None
+        self._saved = None
+
+    def _hwnd(self):
+        try:
+            if self._win is not None and getattr(self._win, "native", None) is not None:
+                h = int(self._win.native.Handle.ToInt64())
+                if h:
+                    return h
+        except Exception:  # noqa: BLE001 - fall back to enumerating this process's windows
+            pass
+        found = _windows(lambda pid: pid == os.getpid())
+        return found[0] if found else None
+
+    def minimize(self):
+        if self._win:
+            self._win.minimize()
+
+    def close(self):
+        if self._win:
+            self._win.destroy()
+
+    def is_maximized(self):
+        return self._saved is not None
+
+    def get_rect(self):
+        hwnd = self._hwnd()
+        if not hwnd:
+            return None
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        rc = _RECT()
+        u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+        if not u.GetWindowRect(hwnd, ctypes.byref(rc)):
+            return None
+        return {"x": rc.left, "y": rc.top, "w": rc.right - rc.left, "h": rc.bottom - rc.top}
+
+    def set_pos(self, x, y):
+        hwnd = self._hwnd()
+        if not hwnd or self._saved is not None:
+            return
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.SetWindowPos(hwnd, None, int(x), int(y), 0, 0, 0x0001 | 0x0004 | 0x0010)  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+
+    def set_rect(self, x, y, w, h):
+        hwnd = self._hwnd()
+        if not hwnd or self._saved is not None:
+            return
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.SetWindowPos(hwnd, None, int(x), int(y), max(420, int(w)), max(480, int(h)), 0x0004 | 0x0010)  # SWP_NOZORDER | SWP_NOACTIVATE
+
+    def toggle_maximize(self):
+        hwnd = self._hwnd()
+        if not hwnd:
+            return False
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        if self._saved is not None:
+            x, y, w, h = self._saved
+            self._saved = None
+            u.SetWindowPos(hwnd, None, x, y, w, h, 0x0004 | 0x0020)
+            return False
+        cur = self.get_rect()
+        u.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        u.MonitorFromWindow.restype = ctypes.c_void_p
+        mon = u.MonitorFromWindow(hwnd, 2)
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+        if cur and mon and u.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            self._saved = (cur["x"], cur["y"], cur["w"], cur["h"])
+            wk = mi.rcWork
+            u.SetWindowPos(hwnd, None, wk.left, wk.top, wk.right - wk.left, wk.bottom - wk.top, 0x0004 | 0x0020)
+            return True
+        return False
+
+
 def _match_title_bar():
-    """The title bar in the page's own colors, so the two look like one. Windows 11 only; Windows 10 says no and keeps its own."""
+    """The title bar in the page's own colors, so the two look like one. Windows 11 only; also ensures taskbar minimize works."""
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
@@ -606,9 +695,19 @@ def _match_title_bar():
     except OSError:
         light = True
     back, ink = TITLE_BAR[light]
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    get_long = getattr(u, "GetWindowLongPtrW", u.GetWindowLongW)
+    set_long = getattr(u, "SetWindowLongPtrW", u.SetWindowLongW)
+    get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    get_long.restype = ctypes.c_ssize_t
+    set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    set_long.restype = ctypes.c_ssize_t
     dwm = ctypes.WinDLL("dwmapi")
     dwm.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
     for hwnd in _windows(lambda pid: pid == os.getpid()):
+        style = get_long(hwnd, -16)             # GWL_STYLE
+        if not (style & 0x00020000):            # WS_MINIMIZEBOX (lets taskbar click minimize/restore frameless windows)
+            set_long(hwnd, -16, style | 0x00020000)
         # dark buttons (20), border (34), title bar (35) and its text (36)
         for what, value in ((20, int(not light)), (34, _color(back)), (35, _color(back)), (36, _color(ink))):
             dwm.DwmSetWindowAttribute(hwnd, what, ctypes.byref(ctypes.c_uint32(value)), 4)
@@ -633,8 +732,11 @@ def show(url, data_dir, parts, icon):
         webview.settings["ALLOW_DOWNLOADS"] = True              # (a Save As box, for any the page doesn't hand over)
         webview.settings["OPEN_DEVTOOLS_IN_DEBUG"] = False
         webview.settings["ALLOW_FILE_URLS"] = False
+        api = _WinAPI()
         window = webview.create_window(TITLE, own_url(url), width=1280, height=860, min_size=(420, 480),
-                                       background_color="#e4ece9", text_select=True, zoomable=True)
+                                       background_color="#111817", text_select=True, zoomable=True,
+                                       frameless=True, easy_drag=False, js_api=api)
+        api._win = window
         engine = []
 
         def only_webview2(renderer):        # (pywebview's own check is stricter: never Internet Explorer's engine)

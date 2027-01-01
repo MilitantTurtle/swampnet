@@ -23,6 +23,7 @@ from . import data as data_folder
 from . import files, places, projects, remote
 from .autostart import AutoStart
 from .core import Hub, Oops, is_local, watcher_app
+from .custom_api import CustomAPIs
 from .desktop import Desktop, add_to_menu, quit_later
 from .launchpad import Launchpad
 from .localmodels import LocalModels
@@ -145,7 +146,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                 if not door:
                     app.desktop.seen(q.get("window"), int(q.get("started") or 0))
                 state = hub.state(int(q.get("project") or 0) or None, int(q.get("since") or 0), 20)
-                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), model=app.launchpad.summary(), auto=app.auto.status(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
+                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), custom_apis=None if door else app.custom.list(), model=app.launchpad.summary(), auto=app.auto.status(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
             if url.path == "/api/closing" and not door:
                 return self._send(200 if self._keyed() else 403, app.desktop.closing() if self._keyed() else {"error": "Refused."})
             name = "index.html" if url.path == "/" else url.path.lstrip("/")
@@ -157,18 +158,18 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
             kind = "font/woff2" if name.endswith(".woff2") else "text/javascript" if name.endswith(".js") else mimetypes.guess_type(name)[0]
             self._send(200, body, kind or "application/octet-stream")
 
-        def _to_openrouter(self, size):
+        def _stream_proxy(self, size, label, forward_fn):
             self.close_connection = True     # the end of an answer that comes bit by bit is the end of the connection
             badge = self.headers.get("Authorization", "").removeprefix("Bearer ")
             if not self._local() or self.headers.get("Origin") or size > MAX_REQUEST:
                 return self._send(403, {"error": {"message": "Refused.", "code": 403}})
             try:
-                answer = app.openrouter.forward(badge, self.rfile.read(size))
+                answer = forward_fn(badge, self.rfile.read(size))
             except (Oops, ValueError, AttributeError) as e:
                 code = getattr(e, "code", 403)
                 return self._send(code, {"error": {"message": str(e), "code": code}})
             except OSError:
-                return self._send(502, {"error": {"message": "OpenRouter can't be reached right now.", "code": 502}})
+                return self._send(502, {"error": {"message": f"{label} can't be reached right now.", "code": 502}})
             with answer:
                 self.send_response(answer.status or 502)
                 for h in ("Content-Type", "Retry-After"):
@@ -191,7 +192,11 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
             if door and self.path == "/login" and self._local() and size < 2000:
                 return self._log_in(size)
             if self.path == "/openrouter/v1/chat/completions" and not door and app:
-                return self._to_openrouter(size)
+                return self._stream_proxy(size, "OpenRouter", app.openrouter.forward)
+            m_custom = re.fullmatch(r"/custom/([a-z0-9][a-z0-9-]{0,31})/v1/chat/completions", self.path)
+            if m_custom and not door and app:
+                slug = m_custom.group(1)
+                return self._stream_proxy(size, slug, lambda badge, body: app.custom.forward(slug, badge, body))
             away = bool(door) and self.path == "/agent" and app.agent_key_ok(self.headers.get("X-Swampnet-Agent"))
             if door and not away and not door.knows(self.headers.get("Cookie")):
                 self.close_connection = True
@@ -213,7 +218,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(403, {"error": "Reload this page."})
                     if data["action"] in ("pick_folder", "remote_choices", "set_remote", "get_window", "open_window", "use_browser", "quit",
                                           "openrouter_key", "openrouter_daily", "openrouter_models", "openrouter_add",
-                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key", "open_url") and door:
+                                          "recycle_project", "show_windows", "local_models", "local_add", "local_preset", "local_server", "local_forget", "opencode_models", "model_ratings", "aa_key", "open_url", "custom_save", "custom_remove", "custom_add", "watch_out") and door:
                         raise Oops("Do this on the computer that runs Swampnet.")
                     if data["action"] in ("model_choices", "model_save", "model_start", "model_stop"):
                         return self._send(200, app.model(data["action"], data) or {})
@@ -251,6 +256,14 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         import webbrowser
                         webbrowser.open(url)
                         return self._send(200, {})
+                    if data["action"] == "watch_out":
+                        return self._send(200, app.ratings.watch_out(str(data.get("slug") or "")))
+                    if data["action"] == "custom_save":
+                        return self._send(200, app.custom.save(data.get("name"), data.get("base_url"), data.get("key") or "", data.get("slug") or "", data.get("fl_slug") or ""))
+                    if data["action"] == "custom_remove":
+                        return self._send(200, app.custom.remove(data.get("slug")))
+                    if data["action"] == "custom_add":
+                        return self._send(200, app.custom.add_agent(int(data.get("project") or 0), data.get("slug"), data.get("model"), data.get("context") or 0, data.get("strength") or 3, data.get("cost") or "free"))
                     if data["action"] == "opencode_models":
                         return self._send(200, app.local.opencode_models(str(data.get("prefix") or "")))
                     if data["action"] == "model_ratings":
@@ -350,7 +363,7 @@ class App:
         self.commands = data_folder.command_folder(HOME)
         self.ours = (HOME, self.commands, data_folder.OLD, data_folder.ROOT)       # never thrown away with a project
         self.client = [sys.executable, os.path.join(self.commands, "swamp.py")]
-        self.launchpad, self.openrouter = Launchpad(self), OpenRouter(self)
+        self.launchpad, self.openrouter, self.custom = Launchpad(self), OpenRouter(self), CustomAPIs(self)
         self.local, self.auto = LocalModels(self), AutoStart(self, self.commands)
         self.ratings = ModelRatings(HOME)
         if os.path.exists(self.path):
@@ -567,6 +580,7 @@ def main():
     if app.settings.get("called") != human:
         app.save(called=human)
     hub.openrouter_key = lambda: app.openrouter.settings["key"]
+    hub.custom_apis = lambda slug: next((x for x in app.custom.list() if x["slug"] == slug), None)
     hub.ratings = app.ratings
     hub.launchpad_models = lambda: app.launchpad.settings.get("models") or []
     hub.start_model, hub.agents_may_start = app.launchpad.start, app.launchpad.settings["agents"]

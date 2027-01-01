@@ -206,6 +206,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self.preferences_path = preferences_path
         self.start_model, self.agents_may_start = None, False     # set by the server; see launchpad.py
         self.openrouter_key = lambda: ""           # set by the server
+        self.custom_apis = None                    # optional callable(slug) -> public info dict, set by the server
         self.ratings = None                        # optional ModelRatings cache, set by the server
         self.launchpad_models = None               # optional callable returning saved Launchpad model dicts, set by the server
         self.loaded = None                         # the model Launchpad is running: {card, name, family, context, port, ready}
@@ -332,6 +333,19 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             a = self._one("SELECT * FROM agents WHERE badge=?", badge)
             if a and from_openrouter(a) and not a["machine"]:
                 return dict(a, left=(self._account(a) or {}).get("left_pct"))
+
+    def custom_api_agent(self, badge, slug):
+        """The agent with this badge if it runs on this custom OpenAI-compatible provider locally."""
+        with self.lock:
+            a = self._one("SELECT * FROM agents WHERE badge=?", badge)
+            if a and (a["runs_on"] or "") == f"custom:{slug}" and not a["machine"]:
+                return dict(a)
+
+    def set_runs_on(self, aid, runs_on):
+        with self.lock:
+            self._set("agents", aid, runs_on=runs_on)
+            self.db.commit()
+            self._bump()
 
     def fell_asleep(self, aid):
         with self.lock:
@@ -1094,6 +1108,12 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         if args[1:] and from_openrouter(a):
             return json.dumps({"model": a["model"], "context": a["context"], "effort": a["effort"],
                                "via": a["badge"] if self.openrouter_key() and not a["machine"] else ""})
+        if args[1:] and (a["runs_on"] or "").startswith("custom:") and not a["machine"]:
+            slug = a["runs_on"].split(":", 1)[1]
+            info = self.custom_apis(slug) if self.custom_apis else None
+            return json.dumps({"model": a["model"], "context": a["context"], "effort": a["effort"],
+                               "custom": slug, "custom_name": info["name"] if info else slug,
+                               "via": a["badge"] if info and info.get("has_key") else ""})
         if args[1:] and (a["runs_on"] or "").startswith("http") and not a["machine"]:
             return json.dumps({"model": a["model"], "context": a["context"], "url": a["runs_on"]})
         if args[1:] and args[0] == "opencode" and re.fullmatch(r"[\w.-]+/\S+", a["model"] or "") and not a["runs_on"]:

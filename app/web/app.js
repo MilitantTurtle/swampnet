@@ -1,4 +1,23 @@
 "use strict";
+const THEMES = [
+  ["swamp", "Swampnet", "#76b8a1"],
+  ["slate", "Slate", "#7fa4d6"],
+  ["ocean", "Ocean", "#74acc9"],
+  ["amber", "Amber", "#d4a36e"],
+  ["violet", "Violet", "#a38fd1"],
+  ["paper", "Paper", "#365f8c"],
+];
+const applyTheme = () => {
+  const saved = localStorage.theme === "soft" ? "slate" : localStorage.theme;
+  if (localStorage.theme === "soft") localStorage.theme = "slate";
+  const t = THEMES.some(([k]) => k === saved) ? saved : "swamp";
+  const m = ["light", "dark"].includes(localStorage.colorMode) ? localStorage.colorMode : "system";
+  const a = ["calm", "bright"].includes(localStorage.accentMode) ? localStorage.accentMode : "calm";
+  if (t === "swamp") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  if (m === "system") delete document.documentElement.dataset.mode; else document.documentElement.dataset.mode = m;
+  document.documentElement.dataset.accents = a;
+};
+applyTheme();
 const $ = (id) => document.getElementById(id);
 const KEY = document.querySelector("meta[name=swampnet-key]").content;
 /* Before 0.9.1 the server read these files anew each time, so one from before an update can serve a page that needs a newer one. */
@@ -17,12 +36,15 @@ let apiState = null;             // API provider setup step: null (step 1), {che
 let apiTab = "connect";          // "connect", "best", or "value" in the Add an API dialog
 let ocProviders = null;          // {prefix: count} from opencode models (no secrets)
 let local = null;                // the models on this computer, and which apps are installed
+let lookingLocal = false;        // true while refreshing local models without hiding current list
 let next = [];                   // dialogs that follow a new project, to pick its other agents
 let stash = null;                // a half-filled New project form, while the team is changed
 let agentLog = "";
 const logOpen = new Set();       // which collapsible thinking/message sections are open in the log viewer
 const feedOpen = new Set();      // which long agent-log messages are expanded in Conversation
-let settingsTab = "team", addStep = "pick", addApp = "claude";
+const errOpen = new Set();       // which agent error messages are expanded in the Agents sidebar
+let settingsTab = "team", addStep = "pick", addApp = "claude", ocModelsCache = {};
+let winMaxed = false;            // tracked for Swampnet's own frameless window
 let side = localStorage.side ? localStorage.side === "1" : innerWidth > 1080;      // is the left column open
 let mateBack = "team";           // where the page of someone on the team goes back to
 let offers = null;               // the models OpenRouter offers
@@ -204,13 +226,17 @@ function windowRow(w) {
 
 function drawTop() {
   const p = S.project;
+  const ownBar = WINDOW === "own" && !!S.windows;
+  document.body.classList.toggle("own-win", ownBar);
+  document.body.classList.toggle("win-max", ownBar && winMaxed);
+  const winBtns = ownBar ? `<div class="win-controls"><button type="button" class="plain win-btn" data-act="win-min" aria-label="Minimize" title="Minimize">&#8722;</button><button type="button" class="plain win-btn" data-act="win-max" aria-label="Maximize or restore" title="${winMaxed ? "Restore" : "Maximize"}">${winMaxed ? "&#10064;" : "&#9633;"}</button><button type="button" class="plain win-btn win-close" data-act="win-close" aria-label="Close" title="Close">&#10005;</button></div>` : "";
   const at = p ? STAGES.findIndex(([k]) => k === (p.phase === "approval" ? "agreeing" : p.phase)) : -1;
   put($("top"), `${S.projects.length ? `<button class="plain" data-act="side" aria-expanded="${side}" aria-label="Projects and agents" title="Projects and agents">&#9776;</button>` : ""}<div class="brand"><img src="icon.svg" alt="">Swampnet</div>` + (p ? `
     ${side ? "" : `<strong id="here">${esc(p.name)}</strong>`}
     <ol class="stages" aria-label="Stage">${STAGES.map(([, l], i) => `<li class="${i < at ? "past" : i === at ? "now" : ""}"${i === at ? ' aria-current="step"' : ""}>${l}</li>`).join("")}</ol>
     <nav class="tabs push">${[["project", "Project"], ["usage", "Usage"], ["reviews", "Reviews"]].map(([k, l]) => `<button class="plain" data-act="tab" data-id="${k}" aria-pressed="${tab === k}">${l}</button>`).join("")}</nav>
-    ${S.projects.some((x) => !x.paused && !x.archived) ? '<button data-act="pause">Stop all</button>' : ""}<button class="plain" data-act="team">Team</button><button class="plain" data-act="settings">Settings</button>`
-    : '<button class="plain push" data-act="team">Team</button>'));
+    ${S.projects.some((x) => !x.paused && !x.archived) ? '<button data-act="pause">Stop all</button>' : ""}<button class="plain" data-act="team">Team</button><button class="plain" data-act="settings">Settings</button>${winBtns}`
+    : `<button class="plain push" data-act="team">Team</button>${winBtns}`));
 }
 
 /* A section that folds, and stays as it was left. */
@@ -226,7 +252,7 @@ function drawProjects() {
   const about = (x) => x.phase === "finished" ? "Done" : x.paused ? "Stopped" : x.phase === "approval" ? "Needs you" : STAGES.find(([k]) => k === x.phase)?.[1] || "";
   const shown = folded("projects"), now = S.projects.filter((x) => !x.archived), need = now.filter((x) => about(x) === "Needs you").length;
   $("projects").classList.toggle("open", shown);
-  put($("projects"), `<div class="head"><button class="plain foldhead" data-act="fold-projects" aria-expanded="${shown}"><h2>Projects</h2>${shown ? "" : `<span class="small muted">${now.length}${need ? `, ${need} ${need > 1 ? "need" : "needs"} you` : ""}</span>`}</button><button data-act="new-project">New project</button></div>${!shown ? "" : `
+  put($("projects"), `<div class="head"><button class="plain foldhead" data-act="fold-projects" aria-expanded="${shown}"><h2>Projects</h2>${shown ? "" : `<span class="small muted">${now.length}${need ? `, ${need} ${need > 1 ? "need" : "needs"} you` : ""}</span>`}</button><button class="btn-add" data-act="new-project">New project</button></div>${!shown ? "" : `
     ${S.projects.filter((x) => !x.archived).map(row).join("")}${old.length ? `<details class="archived" data-fold="archived"${folded("archived", false) ? " open" : ""}><summary class="small muted">Archived (${old.length})</summary>${old.map(row).join("")}</details>` : ""}`}`);
 }
 
@@ -302,7 +328,7 @@ const wakeButton = (a, look = "") => `<button class="${look}" data-act="${canOpe
 function contextLine(a) {
   const k = (n) => `${Math.round(n / 1000)}K`, share = a.ctx_full ? Math.min(100, Math.round(100 * a.ctx_used / a.ctx_full)) : 0;
   const times = a.ctx_short ? ` Compacted ${a.ctx_short === 1 ? "once" : `${a.ctx_short} times`} on this run.` : "";
-  return `<div class="small muted">${a.state === "working" ? "Context" : "Context at last count"}: ${k(a.ctx_used)}${a.ctx_full ? ` of ${k(a.ctx_full)} before it compacts` : ""}.${share >= 85 ? " <strong>Close to compacting.</strong>" : ""}${times}</div>`;
+  return `<div class="small">${a.state === "working" ? "Context" : "Context at last count"}: ${k(a.ctx_used)}${a.ctx_full ? ` of ${k(a.ctx_full)} before it compacts` : ""}.${share >= 85 ? " <strong>Close to compacting.</strong>" : ""}${times}</div>`;
 }
 
 function drawAgents() {
@@ -314,19 +340,18 @@ function drawAgents() {
     const doing = r ? `Reviewing task ${r.num}` : all ? `Reviewing tasks ${all.tasks.join(", ")}` : t ? `Task ${t.num}: ${esc(t.title)}` : "";
     return `<div class="agent" style="${agentColor(a)}">
       <div class="name"><span class="dot ${a.state}"></span><strong>${esc(a.name)}</strong><span class="agent-rate" title="Strength ${a.strength} of 6, cost: ${costLabel(a.cost)}">${a.strength}/6 · ${costLabel(a.cost)}</span>
-        <span class="agent-end">${S.project.lead_id === a.id ? '<span class="agent-lead">lead</span>' : ""}<button class="plain" data-act="agent" data-id="${a.id}" aria-label="Edit ${esc(a.name)}">Edit</button></span></div>
-      <div class="small muted">${state}${a.machine ? ` · on ${esc(a.machine)}` : ""}${a.last_seen && a.state !== "waiting" && !a.aside && !a.trouble ? `, last seen ${ago(a.last_seen)}` : ""}</div>
+        <span class="agent-end">${S.project.lead_id === a.id ? '<span class="agent-lead">lead</span>' : ""}<button class="btn-add" data-act="agent" data-id="${a.id}" aria-label="Edit ${esc(a.name)}">Edit</button></span></div>
+      <div class="small muted">${doing ? state.replace(/\.$/, "") : state}${a.machine ? ` · on ${esc(a.machine)}` : ""}${a.last_seen && a.state !== "waiting" && !a.aside && !a.trouble ? `, last seen ${ago(a.last_seen)}` : ""}${doing ? ` · <span style="color:var(--ink)">${doing}</span>` : ""}</div>
       ${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by) ? `<div class="small muted">${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by)}</div>` : ""}
       ${a.hung_since ? `<div class="small late">No log activity for ${ago(a.hung_since).replace(/ ago$/, "")}. May be hung.</div><div class="row"><button class="primary" data-act="hung-retry" data-id="${a.id}">Stop &amp; retry</button>${a.hung_task ? `<button data-act="hung-pass" data-id="${a.hung_task}">Pass task on</button>` : ""}</div>` : ""}
-      ${a.aside || a.trouble ? `<div class="small late">${esc(a.aside || a.trouble)}</div><div><button class="primary" data-act="bring-back" data-id="${a.id}">Try again</button></div>` : ""}
+      ${a.aside || a.trouble ? (() => { const msg = String(a.aside || a.trouble); const one = msg.replace(/\s+/g, " ").trim(); return `<details class="agent-err" data-err-id="${a.id}"${errOpen.has(a.id) ? " open" : ""}><summary class="small late"><span class="agent-err-preview">${esc(one)}</span></summary><div class="small late agent-err-body">${esc(msg)}</div></details><div><button class="primary" data-act="bring-back" data-id="${a.id}">Try again</button></div>`; })() : ""}
       ${a.cost === "free" && (a.model || "").startsWith("openrouter/") && offers?.length && !offerOf(a.model) ? '<div class="small late">This free model is no longer on OpenRouter\'s list.</div>' : ""}
-      ${doing ? `<div class="small">${doing}</div>` : ""}
       ${a.sub_at ? `<div class="small helper">Helper: ${esc(a.sub_model)}, ${esc(a.sub_job)}</div>` : ""}
-      ${acc && acc.left_pct != null ? `<div class="agent-usage"><div class="meter" title="Usage left on ${esc(acc.name)}"><i style="width:${acc.left_pct}%"></i></div><div class="small muted">${guessed(acc) ? "About " : ""}${Math.round(acc.left_pct)}% left${acc.resets_at ? `, ${until(acc.resets_at)}` : ""}${S.now - acc.updated_at > 86400 ? `, last update: ${ago(acc.updated_at).replace(/ ago$/, "")}` : ""}</div></div>` : ""}
-      ${acc && acc.short_left != null ? `<div class="small muted">5-hour limit: ${guessed(acc, "short_") ? "about " : ""}${Math.round(acc.short_left)}% left${acc.short_resets ? `, ${until(acc.short_resets)}` : ""}</div>` : ""}
+      ${acc && acc.left_pct != null ? `<div class="agent-usage"><div class="meter" title="Usage left on ${esc(acc.name)}"><i style="width:${acc.left_pct}%"></i></div><div class="small">${guessed(acc) ? "About " : ""}${Math.round(acc.left_pct)}% left${acc.resets_at ? `, ${until(acc.resets_at)}` : ""}${S.now - acc.updated_at > 86400 ? `, last update: ${ago(acc.updated_at).replace(/ ago$/, "")}` : ""}</div></div>` : ""}
+      ${acc && acc.short_left != null ? `<div class="small">5-hour limit: ${guessed(acc, "short_") ? "about " : ""}${Math.round(acc.short_left)}% left${acc.short_resets ? `, ${until(acc.short_resets)}` : ""}</div>` : ""}
       ${a.ctx_used ? contextLine(a) : ""}
       ${a.local ? `<div class="row"><button data-act="model" data-id="${a.id}">${S.model?.agent === a.id && ["loading", "ready"].includes(S.model.state) ? "Model" : `Start ${esc(a.name)}`}</button>${S.model?.agent === a.id ? `<span class="small muted">${{ loading: "Loading the model", ready: "Model is ready", failed: "Model did not start", stopped: "Model stopped" }[S.model.state]}</span>` : ""}</div>${S.model?.agent === a.id && S.model.message ? `<div class="small">${esc(S.model.message)}</div>` : ""}` : ""}
-      <div class="small muted">${howStarted(a)}. <button class="link" data-act="${itself(a) ? (S.auto.problems[a.id] && dismissed(a.id) ? "undismiss" : "agent-log") : "agent"}" data-id="${a.id}">${itself(a) ? (S.auto.problems[a.id] && dismissed(a.id) ? "Show why" : "See its log") : a.machine && !a.folder ? "Set it up" : "Change"}</button>${!itself(a) && a.wake === "watcher" && !a.machine && (a.family !== "gemini" || a.model.includes("/")) ? ` <button class="link" data-act="agent-log" data-id="${a.id}">See its log</button>` : ""}${!itself(a) && byHand(a) ? ` <button class="link" data-act="close-watcher" data-id="${a.id}">Stop its watcher</button>` : ""}</div>
+      <div class="small">${howStarted(a)}. <button class="link" data-act="${itself(a) ? (S.auto.problems[a.id] && dismissed(a.id) ? "undismiss" : "agent-log") : "agent"}" data-id="${a.id}">${itself(a) ? (S.auto.problems[a.id] && dismissed(a.id) ? "Show why" : "See its log") : a.machine && !a.folder ? "Set it up" : "Change"}</button>${!itself(a) && a.wake === "watcher" && !a.machine && (a.family !== "gemini" || a.model.includes("/")) ? ` <button class="link" data-act="agent-log" data-id="${a.id}">See its log</button>` : ""}${!itself(a) && byHand(a) ? ` <button class="link" data-act="close-watcher" data-id="${a.id}">Stop its watcher</button>` : ""}</div>
       ${(a.state === "new" || (a.needed && a.wake === "self") || (a.state === "away" && a.wake === "watcher" && !a.machine)) && !itself(a) && !(byHand(a) && !S.auto.problems[a.id]) && !(a.machine && !a.folder) ? `<div>${wakeButton(a, "primary")}</div>${a.wake === "self" ? '<div class="small muted">Once is enough. It then waits for free.</div>' : ""}` : ""}
     </div>`;
   });
@@ -337,7 +362,7 @@ function drawAgents() {
   const winBtn = S.windows && S.auto.running.length ? `<button data-act="windows" title="${S.auto.shown.length ? "They carry on out of sight" : "One window for each agent that Swampnet runs, with what its app prints"}">${S.auto.shown.length ? "Hide" : "Show"} windows</button>` : "";
   const modeBar = `<div class="agents-mode"><div class="switch" role="group" aria-label="Project setting for how agents start" title="Default for agents set to Follow setting"><button data-act="mode" data-id="1" aria-pressed="${!!p.auto}">Automatic</button><button data-act="mode" data-id="" aria-pressed="${!p.auto}">I paste</button></div>${winBtn}${modeNote ? `<div class="small muted note">${modeNote}</div>` : ""}</div>`;
   $("agents").classList.toggle("open", shown);
-  put($("agents"), `<div class="head"><button class="plain foldhead" data-act="fold-agents" aria-expanded="${shown}"><h2>Agents</h2><span class="small muted">${S.agents.length}${busy ? `, ${busy} active` : ""}</span></button><button data-act="pick">Add</button></div>${!shown ? "" : modeBar + (cards.join("") || '<p class="muted">Add the agents you want on this project.</p>')}`);
+  put($("agents"), `<div class="head"><button class="plain foldhead" data-act="fold-agents" aria-expanded="${shown}"><h2>Agents</h2><span class="small muted">${S.agents.length}${busy ? `, ${busy} active` : ""}</span></button><button class="btn-add" data-act="pick">Add</button></div>${!shown ? "" : modeBar + (cards.join("") || '<p class="muted">Add the agents you want on this project.</p>')}`);
 }
 
 /* The goal is the first message of a project, and of each new round. */
@@ -356,7 +381,7 @@ function drawComposer() {
   composerWords();
   const joined = S.agents.filter((a) => a.joined_at), late = S.agents.filter((a) => !a.joined_at).map(who).join(", ");
   $("intro").hidden = !goal;
-  put($("talk-pause"), p.phase === "finished" ? "" : p.paused ? '<button data-act="pause">Resume</button>' : '<button data-act="pause-one">Pause</button>');
+  put($("talk-pause"), p.phase === "finished" ? "" : p.paused ? '<button class="btn-add" data-act="pause">Resume</button>' : '<button data-act="pause-one">Pause</button>');
   put($("intro"), !goal ? "" : `<h2>${p.phase === "finished" ? "All done. What's next?" : "What should they build?"}</h2>
     <p class="muted">Write it below, as your first message. Setting the goal starts the work: the agents agree on a plan and split it up.${p.phase === "finished" ? " To only ask about the finished work, choose Message everyone or one agent instead." : " After that you can message everyone, or one agent."}</p>${planning()}${p.phase === "gathering" ? prefer("prefer-goal") : ""}`);
   $("here-bar").hidden = !goal;
@@ -484,7 +509,7 @@ function drawWork() {
       <select data-pass="${r.id}" id="pass-${r.id}" aria-label="Who does review ${r.num}">${rev && !mine ? "" : '<option value="">Give it to...</option>'}${options(S.agents.filter((a) => a.joined_at).map((a) => [a.id, a.name]), mine ? "" : r.reviewer_id)}</select></div></div>`);
   }
   const groups = [["Needs you", ["stuck"]], ["Declined, another agent is asked", ["refused"]], ["Being built", ["doing", "changes", "testing"]], ["Being checked", ["review"]], ["Up next", ["todo"]], ["Proposed tasks", ["planned"]], ["Finished", ["done"]], ["Undone", ["undone"]]];
-  if (p.phase === "building" || p.phase === "finished") parts.push('<div class="head"><h2>Tasks</h2><div class="row">' + prefer("prefer-tasks") + '<button data-act="add-task">Add task</button></div></div>');
+  if (p.phase === "building" || p.phase === "finished") parts.push('<div class="head"><h2>Tasks</h2><div class="row">' + prefer("prefer-tasks") + '<button class="btn-add" data-act="add-task">Add task</button></div></div>');
   for (const [title, states] of groups) {
     const list = S.tasks.filter((t) => states.includes(t.status));
     if (list.length) parts.push(`<div class="group"><h3>${title}</h3>${list.map(taskRow).join("")}</div>`);
@@ -654,18 +679,23 @@ const whereField = (m) => S.remote ? field("Where it runs", `<select name="elsew
 const wakeChoice = (a) => a ? (a.wake_mode || a.wake) : "follow";
 const modelSource = (m) => {
   if (m.machine) return "Other computers";
-  const mod = String(m.model || "");
+  const mod = String(m.model || ""), ro = String(m.runs_on || "");
   if (mod.startsWith("openrouter/")) return "OpenRouter";
-  if (m.runs_on === "launchpad") return "Local (Launchpad)";
-  if (m.runs_on) return "Local server";
+  if (ro.startsWith("custom:")) {
+    const slug = ro.slice(7), hit = (S.custom_apis || []).find((x) => x.slug === slug);
+    return hit ? hit.name : slug;
+  }
+  if (ro === "launchpad") return "Local (Launchpad)";
+  if (ro) return "Local server";
   if (mod.includes("/")) {
     const pref = mod.split("/")[0].toLowerCase();
+    if (isLocalOC(pref)) return `Local (${localOCLabel(pref)})`;
     const hit = API_PROVIDERS.find((p) => p.id === pref);
     return hit ? hit.account || hit.label : pref;
   }
   return "Apps on this computer";
 };
-const sourceOrder = (k) => k === "Apps on this computer" ? 0 : k === "OpenRouter" ? 1 : k === "Local (Launchpad)" ? 3 : k === "Local server" ? 4 : k === "Other computers" ? 5 : 2;
+const sourceOrder = (k) => k === "Apps on this computer" ? 0 : k === "OpenRouter" ? 1 : k === "Local (Launchpad)" ? 3 : k.startsWith("Local ") ? 4 : k === "Other computers" ? 5 : 2;
 const teamRow = (m) => `<div class="offer team-row" style="${color(m.family)}"><div class="team-info">${who(m)}<div class="small muted">${[esc(modelName(m)), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : ""].filter(Boolean).join(", ")}</div></div>
       <div class="team-acts"><select class="team-wake" data-mate-wake="${m.id}" id="wake-${m.id}" aria-label="How ${esc(m.name)} starts">${options([["follow", "Follow setting"], ["watcher", "Always auto"], ["self", "Always paste"]], wakeChoice(m))}</select>
       ${m.machine && !m.connected ? `<button type="button" data-act="mate" data-id="${m.id}">Set it up</button>` : ""}<button type="button" data-act="mate" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button></div></div>`;
@@ -679,7 +709,7 @@ const teamList = (flat = false) => {
   const ordered = [...groups.entries()].sort((a, b) => sourceOrder(a[0]) - sourceOrder(b[0]) || a[0].localeCompare(b[0]));
   const body = ordered.map(([src, items]) => {
     const key = `team-${src.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-    return `<details class="group-fold team-group" data-fold="${key}"${folded(key) ? " open" : ""}><summary><h3 class="team-group-head">${esc(src)} <span class="small muted">${items.length}</span></h3></summary><div class="team-group-body">${items.map(teamRow).join("")}</div></details>`;
+    return `<details class="group-fold team-group" data-fold="${key}"${folded(key) ? " open" : ""}><summary><h3 class="team-group-head">${esc(src)} <span class="small muted group-count">${items.length}</span></h3></summary><div class="team-group-body">${items.map(teamRow).join("")}</div></details>`;
   }).join("") || "<p>No models added yet.</p>";
   return `<div class="${flat ? "team-list" : "offers team-list"}">${body}</div>
     ${S.team.some((m) => m.family === "gemini" && m.wake === "watcher") ? `<p class="small muted">${AGY} To be on the safe side, choose "Always paste".</p>` : ""}`;
@@ -717,17 +747,60 @@ const room = (n) => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : `${Math.round(n / 1
 const offer = (name, about, attrs, again) => `<div class="offer"><div><strong>${esc(name)}</strong><div class="small muted">${esc(about)}</div></div><button type="button" ${attrs} aria-label="Add ${esc(name)}">${again ? "Add another" : "Add"}</button></div>`;
 
 /* A Launchpad model to add: which of its presets, the recommended one first, and how hard its tasks may be. */
-const presetOptions = (m, now) => options((m.presets || []).map((x) => [x.id, `${x.short}${x.id === m.profile && m.presets.length > 1 ? " (recommended)" : ""}${x.about ? `, ${x.about}` : ""}`]), now || m.profile);
+const compactPreset = (x, m, includeRec = true) => {
+  const rec = includeRec && x.id === m.profile && m.presets.length > 1 ? " (rec)" : "";
+  const ctxMatch = /\b(\d+K)\b/i.exec(x.short || "");
+  const bits = String(x.about || "").split(",").map((s) => s.trim()).filter(Boolean).map((s) => {
+    const r = /^remembers (\d+K)$/i.exec(s);
+    if (r) return ctxMatch && ctxMatch[1].toUpperCase() === r[1].toUpperCase() ? "" : r[1];
+    return s.replace(/^thinks first$/i, "thinks").replace(/^answers straight away$/i, "fast").replace(/^reads pictures$/i, "vision");
+  }).filter(Boolean);
+  return `${x.short}${rec}${bits.length ? ` · ${bits.join(" · ")}` : ""}`;
+};
+const presetOptions = (m, now) => options((m.presets || []).map((x) => [x.id, compactPreset(x, m)]), now || m.profile);
+const presetWhyText = (m) => `${m.presets.length > 1 && !m.tight ? `${m.presets[0].short} is recommended. ` : ""}${m.why || ""}`.trim();
 const presetWhy = (m) => `${m.presets.length > 1 && !m.tight ? `<strong>${esc(m.presets[0].short)}</strong> is recommended. ` : ""}${esc(m.why || "")}`;
 const COST_NAMES = { free: "Free", low: "Low", medium: "Medium", high: "High", very_high: "Very high" };
 const costLabel = (c) => (COST_NAMES[c] || c || "").toLowerCase();
 const STRENGTHS = [[1, "1, basic (small jobs only)"], [2, "2, easy tasks"], [3, "3, medium tasks"], [4, "4, hard tasks"], [5, "5, very hard tasks"], [6, "6, extreme (hardest tasks)"]];
+const cleanLocalCands = (...items) => {
+  const out = [];
+  for (const raw of items) {
+    if (!raw) continue;
+    const s = String(raw).trim();
+    out.push(s);
+    const stripped = s
+      .replace(/\([^)]*\)/g, " ")
+      .replace(/\b(gsq[- ]?rco|uncensored|abliterated|ternary|thinking|instruct|chat|base|mtp|gguf|awq|gptq|fp8|fp16|bf16|int4|int8|q\d(?:_[a-z0-9]+)*|mlx|exl2)\b/gi, " ")
+      .replace(/\s+/g, " ").trim();
+    if (stripped && stripped !== s) out.push(stripped);
+  }
+  return [...new Set(out)];
+};
+const localRatingFor = (...items) => {
+  const cands = cleanLocalCands(...items);
+  const rt = ratingFor(cands), swe = sweFor(cands);
+  if (!rt && !swe) return null;
+  const rm = withMode({ score: rt?.score ?? null, coding_score: rt?.coding_score ?? null, engineering_score: rt?.engineering_score ?? null, both_score: rt?.both_score ?? null, swe, strength: rt?.strength ?? 2, context: rt?.context || 0 });
+  return (hasRating(rm) || rm.swe) ? rm : null;
+};
 function padModel(m) {
   const k = esc(m.card), again = onTeam.card(m), n = (m.presets || []).length;
-  return `<div class="offer pad"><div><strong>${esc(m.name)}</strong> <span class="small muted">Local Model Launchpad${m.tight ? ", tight fit" : ""}</span>
-    ${n ? `<div class="two">${field("Preset", `<select ${draftAttr(`d-preset-${k}`)}>${presetOptions(m)}</select>`)}${field("Strength", `<select ${draftAttr(`d-strong-${k}`)}>${options(STRENGTHS, m.strength)}</select>`)}</div>
-    <p class="small muted">${presetWhy(m)}</p>` : ""}</div>
-    <button type="button" data-act="local-add" data-card="${k}" aria-label="Add ${esc(m.name)}">${again ? "Add another" : "Add"}</button></div>`;
+  const hasVision = (m.presets || []).some((x) => x.vision);
+  const rm = localRatingFor(m.name, m.card, m.family);
+  const defStrength = Math.min(5, m.tight ? 1 : rm ? rm.strength : m.strength || 2);
+  const defPreset = (m.presets || []).find((x) => x.id === m.profile) || m.presets?.[0];
+  const strengthText = rm ? levelOf(rm) : (STRENGTHS.find(([v]) => v === defStrength)?.[1] || `${defStrength}, easy tasks`);
+  const summaryBits = [rm ? `<strong>${esc(strengthText)}</strong>` : esc(strengthText), defPreset ? esc(compactPreset(defPreset, m, false)) : ""].filter(Boolean);
+  const tightLine = m.tight ? (m.context ? `${Math.round(m.context / 1024)}K context (OpenCode uses ~16K) — best for small tasks.` : "Small context window — best for small tasks.") : "";
+  const tags = `<span class="free-tag">Free</span>${m.tight ? `<span class="meta-tag warn-pill">Tight fit</span>` : ""}${hasVision ? `<span class="meta-tag">Vision</span>` : ""}`;
+  return `<div class="offer pad"><div><div class="pad-head"><strong>${esc(m.name)}</strong>${tags}</div>
+    <div class="small muted">${summaryBits.join(" · ")}</div>
+    ${m.tight ? `<p class="small late" title="${esc(m.why || "")}">${esc(tightLine)}</p>` : ""}
+    ${n ? `<details class="pad-opts" data-fold="pad-opt-${k}"${folded(`pad-opt-${k}`, false) ? " open" : ""}><summary class="small">Preset &amp; strength</summary>
+      <div class="two" title="${esc(presetWhyText(m))}">${field("Preset", `<select ${draftAttr(`d-preset-${k}`)}>${presetOptions(m)}</select>`)}${field("Strength", `<select ${draftAttr(`d-strong-${k}`)}>${options(STRENGTHS.slice(0, 5), defStrength)}</select>`)}</div>
+      <p class="small muted">${presetWhy(m)}</p></details>` : ""}</div>
+    <button type="button" class="${again ? "btn-added" : "btn-add"}" data-act="local-add" data-card="${k}" data-profile="${esc(m.profile || "")}" data-strength="${defStrength}" aria-label="Add ${esc(m.name)}">${again ? "Add another" : "Add"}</button></div>`;
 }
 const padOf = (a) => a.runs_on === "launchpad" && local?.launchpad.models.find((m) => m.card === a.card && m.presets?.length);
 
@@ -874,6 +947,12 @@ const ocCmd = (verb, target) => {
   const exe = (local?.apps.opencode || "opencode").replace(/\//g, S.windows ? "\\" : "/");
   return S.windows && exe !== "opencode" ? `"${exe}" auth ${verb} ${target}` : `${exe} auth ${verb} ${target}`;
 };
+const LOCAL_OC_PROVIDERS = new Set(["launchpad", "lm-studio", "lmstudio", "ollama", "strata", "llamacpp", "llama-cpp", "vllm", "jan"]);
+const isLocalOC = (id) => LOCAL_OC_PROVIDERS.has(String(id || "").toLowerCase());
+const localOCLabel = (id) => ({
+  "lm-studio": "LM Studio", lmstudio: "LM Studio", ollama: "Ollama", strata: "Strata",
+  llamacpp: "llama.cpp", "llama-cpp": "llama.cpp", vllm: "vLLM", jan: "Jan", launchpad: "Local Model Launchpad",
+}[String(id || "").toLowerCase()] || id);
 const ZAI_FREE_FALLBACK = new Set(["glm-4.5-flash", "glm-4.6v-flash", "glm-4.7-flash"]);
 const API_PROVIDERS = [
   { id: "zai", label: "Z.AI API key", account: "Z.AI", group: "Free tiers & popular", flSlug: "z-ai", scorePrefix: "z-ai/", keyUrl: "https://z.ai/manage-apikey/apikey-list", sample: "glm-4.7-flash" },
@@ -899,7 +978,28 @@ const API_PROVIDERS = [
   { id: "anthropic", label: "Anthropic (API key)", account: "Anthropic", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "anthropic/", keyUrl: "https://console.anthropic.com/settings/keys", sample: "" },
   { id: "openai", label: "OpenAI (API key)", account: "OpenAI", group: "Subscriptions & BYOK", flSlug: "", scorePrefix: "openai/", keyUrl: "https://platform.openai.com/api-keys", sample: "" },
 ];
-const apiProv = (id) => API_PROVIDERS.find((p) => p.id === id) || API_PROVIDERS[0];
+const watchOutBusy = new Set();
+const watchOutText = (slug) => slug && ratings?.watch_out?.[slug]?.text || "";
+const watchOutBadge = (slug) => { const t = watchOutText(slug); return t ? `<span class="warn-tag" title="${esc(`Watch out: ${t}`)}">⚠</span>` : ""; };
+async function loadWatchOut(slug) {
+  if (!slug || ratings?.watch_out?.[slug] || watchOutBusy.has(slug)) return;
+  watchOutBusy.add(slug);
+  const r = await send("watch_out", { slug });
+  watchOutBusy.delete(slug);
+  if (r && ratings) {
+    ratings.watch_out = { ...(ratings.watch_out || {}), [slug]: { text: r.text || "", at: Date.now() / 1000 } };
+    if (open?.kind === "api") drawDialog();
+  }
+}
+const watchOutBox = (slug) => {
+  if (!slug) return "";
+  if (!ratings?.watch_out?.[slug]) loadWatchOut(slug);
+  const t = watchOutText(slug);
+  return t ? `<div class="watch-out" title="${esc(t)}"><strong>⚠ Watch out:</strong> ${esc(t)}</div>` : "";
+};
+const customSlugOf = (text) => String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32).replace(/-$/, "");
+
+const apiProv = (id) => API_PROVIDERS.find((p) => p.id === id) || (id && !String(id).startsWith("custom:") ? { id, label: id, account: id, flSlug: "", scorePrefix: "", sub: false, group: "" } : API_PROVIDERS[0]);
 const apiByFlSlug = (slug) => API_PROVIDERS.find((p) => p.flSlug === slug);
 const guessFamily = (text) => {
   const t = String(text || "").toLowerCase();
@@ -946,6 +1046,7 @@ const apiModelMeta = (short, target) => {
 };
 const flCatLabel = (c) => ({ permanent: "Permanent free", renewable: "Daily/monthly free", trial_credit: "Trial credit", local: "Local" }[c] || "");
 const flCardLabel = (s) => ({ no: "No card", registration: "Sign-up", phone_verification: "Phone check", credit_card: "Card needed" }[s] || "");
+const flLimits = (fl) => [fl?.rate_limit, fl?.daily_limit].map((x) => String(x || "").trim()).filter((x) => x && !/^see provider$/i.test(x)).join(" · ");
 const isOffer = (a) => (a?.model || "").startsWith("openrouter/");
 const offerOf = (model) => (offers || []).find((m) => `openrouter/${m.id}` === model);
 const withOffer = (d) => offerOf(d.model) ? { ...d, context: offerOf(d.model).context } : d;
@@ -962,7 +1063,7 @@ const modelSelect = (f) => {
 const modelLabel = (name) => esc(name).replace(/\(TEE\)/g, '<abbr class="hint" title="Trusted Execution Environment: same model inside a hardware-encrypted enclave for extra privacy. Usually much more expensive.">(TEE)</abbr>');
 function pickModel(o) {
   const find = (drafts["d-find"] || "").toLowerCase().split(/\s+/).filter(Boolean), only = drafts["d-onlyfree"], level = LEVELS.find(([k]) => k === drafts["d-level"]);
-  const sort = drafts["d-sort"] ?? localStorage.orSort ?? (level && level[0] !== "unrated" ? "both" : "");
+  const sort = drafts["d-sort"] ?? localStorage.orSort ?? "both";
   const price = (m) => (3 * m.price_in + m.price_out) / 4;
   const list = (offers || []).map((m) => {
     const base = m.score != null ? m : (() => { const aaS = aaScoreFor(m.id); return aaS != null ? { ...m, score: aaS, aa_fill: true } : m; })();
@@ -980,9 +1081,9 @@ function pickModel(o) {
     <p class="small muted">${o.free_left != null ? `${o.free_left} of ${o.free_limit} free requests left today. One task can take dozens. ` : ""}${o.new ? "OpenRouter says you haven't bought credit yet, so paid models won't answer. " : ""}Some companies behind free models may train on what you send. You choose that in OpenRouter's privacy settings.</p>
     <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus style="flex:1;min-width:140px"><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k.replace("_", " ")} tasks`])], "")}</select><select ${draftAttr("d-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Free, newest"], ["value", "Sort: Best value"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ["cost", "Sort: Cheapest"], ["cost-desc", "Sort: Costliest"], ["context", "Sort: Context"]], sort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
     <p class="small muted">Scores are Artificial Analysis's v5 coding agent and intelligence indices, compared with the best model. Real benchmark sorts stay exact; Swampnet avg fills a missing intel or coding score from engineering_index and marks it est. Not rated doesn't mean weak: those start as medium, or easy if small. Swampnet also counts how well each one's own tasks go.</p>
-    <div class="offers">${offers ? list.slice(0, 60).map((m) => `<div class="offer"><div><strong>${modelLabel(m.name)}</strong>${m.free ? `<span class="free-tag">Free</span>` : valueText(m) ? `<span class="meta-tag">${valueText(m)}</span>` : ""}<div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div>${aaEffortLine(m.id)}</div>
-      <button type="button" data-act="openrouter-add" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">${S.team.some((a) => a.model === `openrouter/${m.id}`) ? "Add another" : "Add"}</button></div>`).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
-    <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain danger" data-act="openrouter-forget" style="margin-left:auto">Remove the key</button></div></div>`;
+    <div class="offers">${offers ? list.slice(0, 60).map((m) => { const again = S.team.some((a) => a.model === `openrouter/${m.id}`); return `<div class="offer"><div><strong>${modelLabel(m.name)}</strong>${m.free ? `<span class="free-tag">Free</span>` : valueText(m) ? `<span class="meta-tag">${valueText(m)}</span>` : ""}<div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div>${aaEffortLine(m.id)}</div>
+      <button type="button" class="${again ? "btn-added" : "btn-add"}" data-act="openrouter-add" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">${again ? "Add another" : "Add"}</button></div>`; }).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
+    <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain danger" data-act="openrouter-forget">Remove the key</button><button type="button" class="primary" data-act="next" style="margin-left:auto">Done</button></div></div>`;
 }
 
 function openRouterUsage(o) {
@@ -1059,7 +1160,7 @@ const DIALOGS = {
         `<p class="small muted">When you untick one, its copies are deleted there at the next update, except files that were changed there.</p>`)}
       ${fold("s-handover", "Handover", `<label class="check"><input type="checkbox" name="handover" ${draftAttr("d-handover")}${p.handover ? " checked" : ""}> Write HANDOVER.md when the project is finished or an agent reaches its usage limit</label>
         <div><button type="button" data-act="handover">Write it now</button></div>`)}
-      ${closeRow('<button class="primary">Save</button>')}</form>`;
+      ${closeRow('<button class="primary">Save</button>').replace('class="row"', 'class="row dialog-foot"')}</form>`;
   },
 
   settings: () => {
@@ -1068,7 +1169,7 @@ const DIALOGS = {
     return `<form data-form="settings" class="settings"><nav class="set-tabs" aria-label="Settings">${tabs.map(([k, l]) => `<button type="button" data-act="settings-tab" data-id="${k}" aria-pressed="${settingsTab === k}">${l}</button>`).join("")}</nav>
     <div class="set-pages">${page("team", `<h2>Added models</h2><p class="muted">For every project, grouped by where each model comes from. Changes here apply at once.</p>${teamList(true)}<div class="row"><button type="button" data-act="add-mate">Add a model or account</button><button type="button" class="plain" data-act="setup">Setup steps</button></div>`)}
     ${page("scores", aaKeyBox())}
-    ${page("prefs", `<h2>What you prefer</h2>${field("In every project", `<textarea name="preferences" ${draftAttr("d-prefs")} rows="14" placeholder="Simple over clever. Works offline. Ask me before adding a paid service.">${esc(S.preferences)}</textarea>`, "Agents read this before they suggest, plan or vote. Keep it short.")}`)}
+    ${page("prefs", `<h2>Appearance</h2><div class="stack" style="gap:8px"><div class="small muted">Color theme (saved in this window, applies immediately).</div><div class="wiz-pills" role="group" aria-label="Color theme">${THEMES.map(([k, l, hex]) => `<button type="button" class="theme-pill" data-act="set-theme" data-id="${k}" aria-pressed="${(localStorage.theme || "swamp") === k}"><span class="theme-swatch" style="background:${hex}"></span>${l}</button>`).join("")}</div><div class="row" style="gap:10px;flex-wrap:wrap"><div class="wiz-pills" role="group" aria-label="Brightness">${[["system", "Follow system"], ["dark", "Dark"], ["light", "Light"]].map(([k, l]) => `<button type="button" data-act="set-mode" data-id="${k}" aria-pressed="${(localStorage.colorMode || "system") === k}">${l}</button>`).join("")}</div><div class="wiz-pills" role="group" aria-label="Accents">${[["calm", "Calm accents"], ["bright", "Bright accents"]].map(([k, l]) => `<button type="button" data-act="set-accents" data-id="${k}" aria-pressed="${(localStorage.accentMode || "calm") === k}">${l}</button>`).join("")}</div></div></div><h2>What you prefer</h2>${field("In every project", `<textarea name="preferences" ${draftAttr("d-prefs")} rows="10" placeholder="Simple over clever. Works offline. Ask me before adding a paid service.">${esc(S.preferences)}</textarea>`, "Agents read this before they suggest, plan or vote. Keep it short.")}`)}
     ${S.window ? page("window", `<h2>Window</h2>${windowRow(S.window)}`) : ""}
     ${S.remote ? page("devices", `<h2>Other devices</h2><p>${S.remote.url ? `On, at <code>${esc(S.remote.url)}</code>` : S.remote.problem ? esc(S.remote.problem) : "Off"}</p><p class="muted">Open Swampnet on your phone, or let agents on another computer join.</p><div><button type="button" data-act="remote">${S.remote.url ? "Change..." : "Set it up..."}</button></div>`) : ""}</div>
     <div class="row set-foot">${["prefs"].includes(settingsTab) ? '<button class="primary">Save</button>' : ""}<button type="button" class="plain" data-act="close">Close</button></div></form>`; },
@@ -1100,13 +1201,13 @@ const DIALOGS = {
 
   team: () => `<div class="stack"><h2>Added models</h2><p class="muted">Pick from these for each project, grouped by source. Changes here apply to the projects they are on.</p>
     ${teamList()}
-    <div class="row"><button class="primary" data-act="next">Done</button><button data-act="add-mate">Add a model or account</button><button class="plain" data-act="setup">Setup steps</button></div></div>`,
+    <div class="row dialog-foot"><button class="primary" data-act="next">Done</button><button data-act="add-mate">Add a model or account</button><button class="plain" data-act="setup">Setup steps</button></div></div>`,
 
   pick: () => { const here = S.agents.map((a) => a.name), left = S.team.filter((m) => !here.includes(m.name)); return `<div class="stack"><h2>Add to ${esc(S.project.name)}</h2>
     ${left.length ? '<p class="small muted">Edit changes an agent for every project. To change it only here, add it and press Edit on its card.</p>' : ""}
     <div class="offers">${left.map((m) => `<div class="offer"><div><strong>${esc(m.name)}</strong><div class="small muted">${aboutMate(m)}</div></div>
-      <div class="row"><button type="button" data-act="mate" data-back="pick" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button><button type="button" data-act="pick-one" data-id="${m.id}" aria-label="Add ${esc(m.name)}">Add</button></div></div>` + (m.machine ? thereField(m) : "")).join("") || "<p>Everyone on your team is on this project.</p>"}</div>
-    <div class="row"><button class="primary" data-act="close">Done</button><button data-act="add-mate" data-id="pick">Set up another agent</button></div></div>`; },
+      <div class="row"><button type="button" data-act="mate" data-back="pick" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button><button type="button" class="btn-add" data-act="pick-one" data-id="${m.id}" aria-label="Add ${esc(m.name)}">Add</button></div></div>` + (m.machine ? thereField(m) : "")).join("") || "<p>Everyone on your team is on this project.</p>"}</div>
+    <div class="row dialog-foot"><button class="primary" data-act="close">Done</button><button data-act="add-mate" data-id="pick">Set up another agent</button></div></div>`; },
 
   mate: (id) => { const m = mate(id); return m && `<form data-form="mate" data-id="${id}" class="stack"><h2>${who(m)}</h2>
     ${m.machine ? `<div class="card${m.connected ? "" : " call"}">${m.connected ? `<p><strong>Connected</strong> on ${esc(m.machine)}. Projects start there by themselves when you pick ${esc(m.name)}. Keep its terminal open.</p>` : `<p><strong>Not connected.</strong> ${
@@ -1114,7 +1215,7 @@ const DIALOGS = {
       : m.wake !== "watcher" ? "Because you paste its message, it is set up for each project: press <strong>Set it up</strong> on its card there."
       : `On the Linux or Mac computer, install the app and sign in with the account it should use. Then run the setup command in a terminal there. It works for every project, now and later. <button type="button" data-act="copy-setup" data-id="${id}">Copy the setup command</button>`}</p>`}</div>` : ""}
     ${padOf(m) ? field("Launchpad preset", `<select name="preset" ${draftAttr("d-preset")}>${presetOptions(padOf(m), m.profile)}</select>`, presetWhy(padOf(m))) : ""}${agentFields(m)}${whereField(m)}
-    <p class="small muted">This is for your team, so it counts in every project. To change it for one project only, press Edit on its card there.</p><div class="row"><button class="primary">Save</button><button type="button" class="plain" data-act="${mateBack}">Back</button><button type="button" class="plain danger" data-act="remove-mate" data-id="${id}" style="margin-left:auto">Remove from the team</button></div></form>`; },
+    <p class="small muted">This is for your team, so it counts in every project. To change it for one project only, press Edit on its card there.</p><div class="row dialog-foot"><button type="button" class="plain" data-act="${mateBack}">Back</button><button type="button" class="plain danger" data-act="remove-mate" data-id="${id}">Remove from the team</button><button class="primary" style="margin-left:auto">Save</button></div></form>`; },
 
   "add-agent": () => {
     if (addStep === "pick" && S.openrouter) {
@@ -1124,7 +1225,7 @@ const DIALOGS = {
           <button type="button" class="wiz-card" data-act="add-app-step"><strong>An app on this computer</strong><span class="small muted">Claude Code, Antigravity, or paste into any app</span></button>
           <button type="button" class="wiz-card" data-act="openrouter"><strong>OpenRouter</strong><span class="small muted">Free and cheap models with daily spend limits</span></button>
           <button type="button" class="wiz-card" data-act="api"><strong>An API / free tier (BYOK)</strong><span class="small muted">Z.AI, Google AI Studio, Groq, NVIDIA NIM &amp; more via OpenCode</span></button>
-          <button type="button" class="wiz-card" data-act="local"><strong>A local model</strong><span class="small muted">Local Model Launchpad, Ollama, or LM Studio</span></button>
+          <button type="button" class="wiz-card" data-act="local"><strong>A local model</strong><span class="small muted">Local Model Launchpad, Strata, Ollama, or LM Studio</span></button>
         </div>
         <div class="row"><button type="button" class="plain" data-act="next">Cancel</button></div></div>`;
     }
@@ -1138,14 +1239,14 @@ const DIALOGS = {
       <div class="two">${field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(HOW, drafts["d-wake"] ?? p.wake)}</select>`)}
         ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(drafts["d-account"] ?? p.account)}" placeholder="Any name" autocomplete="off">`, "Same name shares usage.")}</div>
       ${fam === "gemini" ? `<p class="small muted">${AGY}</p>` : addApp === "other" ? `<p class="small muted">Paste the start message into any app with a terminal. Auto-start supports Claude Code, Antigravity, and OpenCode (plus custom CLIs via <code>watch --run</code>).</p>` : ""}
-      <details class="group-fold"><summary><h3>More options</h3></summary><div class="stack">
+      <details class="group-fold" data-fold="add-app-more"${folded("add-app-more", false) ? " open" : ""}><summary><h3>More options</h3></summary><div class="stack">
         <div class="three">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options(Object.entries(NAMES).filter(([k]) => k !== "you"), fam)}</select>`)}
           ${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, drafts["d-strength"] ?? p.strength)}</select>`)}
           ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), drafts["d-cost"] ?? p.cost)}</select>`)}</div>
         ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(drafts["d-skills"] || "")}" placeholder="${esc(S.usual[fam] || "Nothing special")}">`, "Comma-separated, empty for defaults, or none.")}
         ${whereField()}
       </div></details>
-      <div class="row"><button class="primary">Add agent</button>${S.openrouter ? '<button type="button" class="plain" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Cancel</button></div></form>`;
+      <div class="row">${S.openrouter ? '<button type="button" class="plain" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Cancel</button><button class="primary" style="margin-left:auto">Add agent</button></div></form>`;
   },
 
   planners: () => `<form data-form="planners" class="stack"><h2>Who plans</h2>
@@ -1165,23 +1266,122 @@ const DIALOGS = {
     ${deleting.copies.length ? `<p>These copies on other computers stay, so delete them there yourself: ${deleting.copies.map((c) => `<code>${esc(c.folder)}</code> on ${esc(c.machine)}`).join(", ")}</p>` : ""}
     <div class="row"><button class="danger">Delete project</button><button type="button" class="plain" data-act="close">Cancel</button></div></form>`,
 
-  local: () => S.openrouter && `<div class="stack"><h2>Models on this computer</h2><p class="muted small">OpenCode runs them as agents, so install that first.${local && !local.apps.opencode ? " It wasn't found on this computer." : ""}</p>
-    ${local ? `<div class="offers">${local.launchpad.models.map(padModel).join("")}
-      ${local.servers.flatMap((x) => x.models.map((m) => offer(m, x.name, `data-act="local-add" data-server="${esc(x.url)}" data-model="${esc(m)}"`, S.team.some((a) => a.model === `local/${m}` && a.runs_on === x.url)))).join("")}</div>
-      ${local.launchpad.models.length || local.servers.length ? "" : "<p>Nothing was found. Start Ollama, LM Studio or Local Model Launchpad, then press Look again.</p>"}
-      ${local.servers.length ? field("How much they remember, in tokens", `<select ${draftAttr("d-context")}>${options([[32768, "32K"], [65536, "64K"], [131072, "128K"], [262144, "256K"]], 65536)}</select>`, "For models that aren't from Launchpad. Set the same size in that app, because Swampnet can't. Ollama may start with only 4K. Agents need 64K or more to work well: OpenCode's own instructions take about 16K.") : ""}` : "<p>Looking...</p>"}
-    <form data-form="server" class="row"><input name="address" ${draftAttr("d-address")} required placeholder="Another server, like http://192.168.1.5:1234" aria-label="Another server's address" style="flex:1"><button>Add server</button></form>
-    ${(local?.typed || []).map((x) => `<div class="row small"><code>${esc(x)}</code><button type="button" class="link" data-act="local-forget" data-id="${esc(x)}">Forget it</button></div>`).join("")}
-    <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" data-act="local-look">Look again</button></div></div>`,
+  local: () => {
+    if (!S.openrouter) return "";
+    const padModels = local?.launchpad?.models || [];
+    const srvList = local?.servers || [];
+    const localOC = Object.entries(ocProviders || {}).filter(([id]) => isLocalOC(id) && id.toLowerCase() !== "launchpad").sort((a, b) => localOCLabel(a[0]).localeCompare(localOCLabel(b[0])));
+    const nothing = local && !padModels.length && !srvList.length && !localOC.length;
+    const ocSections = localOC.map(([id, n]) => {
+      const key = `local-oc-${id}`;
+      const isOpen = folded(key, false);
+      let body = "";
+      if (isOpen) {
+        const st = ocModelsCache[id];
+        if (!st) setTimeout(() => { if (open?.kind === "local" && !ocModelsCache[id]) loadOCProviderModels(id); }, 0);
+        const list = st?.models || [];
+        const lFind = (drafts[`d-loc-find-${id}`] || "").toLowerCase().split(/\s+/).filter(Boolean);
+        const entries = list.map((full) => {
+          const short = full.startsWith(`${id}/`) ? full.slice(id.length + 1) : full;
+          const meta = apiModelMeta(short, id);
+          const m = localRatingFor(short, full) || { score: null, coding_score: null, engineering_score: null, both_score: null, swe: null, strength: 2, context: meta.context };
+          if (!m.context) m.context = meta.context;
+          return { full, short, meta, m };
+        }).filter((x) => lFind.every((w) => x.full.toLowerCase().includes(w)));
+        const rows = entries.slice(0, 80).map(({ full, short, meta, m }) => {
+          const has = S.team.some((a) => a.model === full);
+          const tags = `<span class="free-tag">Free</span>${meta.vision ? `<span class="meta-tag">Vision</span>` : ""}`;
+          const parts = [hasRating(m) || m.swe ? `<strong>${levelOf(m)}</strong>` : "", m.context ? `remembers ${room(m.context)} tokens` : ""].filter(Boolean);
+          return `<div class="offer"><div><strong>${esc(short)}</strong>${tags}<div class="small muted">${parts.length ? `${parts.join(" · ")}<br>` : ""}${esc(full)}</div></div>
+            <button type="button" class="${has ? "btn-added" : "btn-add"}" data-act="api-add" data-target="${esc(id)}" data-model="${esc(full)}" data-strength="${m.strength || 2}" data-context="${m.context || ""}" data-cost="free">${has ? "Add another" : "Add"}</button></div>`;
+        }).join("");
+        body = `<div class="stack" style="gap:8px">
+          <div class="row" style="justify-content:space-between;flex-wrap:wrap"><span class="small muted">${n} model${n === 1 ? "" : "s"} via OpenCode</span><button type="button" class="plain" data-act="oc-reload" data-target="${esc(id)}">Reload</button></div>
+          ${!st || st.loading ? `<p class="small muted">Loading models…</p>`
+            : st.error ? `<p class="small late">${esc(st.error)}</p>`
+            : list.length ? `${list.length > 5 ? `<input type="search" ${draftAttr(`d-loc-find-${id}`)} placeholder="Find a model" aria-label="Find a model">` : ""}
+            <div class="offers local-list">${rows || "<p>Nothing matches.</p>"}${entries.length > 80 ? `<p class="small muted">${entries.length - 80} more. Type a name to narrow it down.</p>` : ""}</div>`
+            : `<p class="small muted">No models returned.</p>`}
+        </div>`;
+      }
+      return `<details class="group-fold" data-fold="${key}" data-oc-fold="${esc(id)}"${isOpen ? " open" : ""}><summary><h3 class="team-group-head">${esc(localOCLabel(id))}<span class="free-tag">Free</span><span class="meta-tag">OpenCode</span><span class="small muted group-count">${n} model${n === 1 ? "" : "s"}</span></h3></summary>${body}</details>`;
+    });
+    const padFold = padModels.length ? `<details class="group-fold" data-fold="local-launchpad"${folded("local-launchpad", false) ? " open" : ""}><summary><h3 class="team-group-head">Local Model Launchpad<span class="free-tag">Free</span><span class="small muted group-count">${padModels.length} model${padModels.length === 1 ? "" : "s"}</span></h3></summary><div class="stack" style="gap:6px"><div class="offers local-list">${padModels.map(padModel).join("")}</div></div></details>` : "";
+    const srvCount = srvList.reduce((acc, x) => acc + x.models.length, 0);
+    const srvFold = srvList.length ? `<details class="group-fold" data-fold="local-servers"${folded("local-servers", false) ? " open" : ""}><summary><h3 class="team-group-head">Local servers<span class="free-tag">Free</span><span class="small muted group-count">${srvCount} model${srvCount === 1 ? "" : "s"}</span></h3></summary><div class="stack" style="gap:8px">${field("How much they remember, in tokens", `<select ${draftAttr("d-context")}>${options([[32768, "32K"], [65536, "64K"], [131072, "128K"], [262144, "256K"]], 65536)}</select>`, "Set the same size in Ollama or LM Studio (Ollama may default to 4K).")}<div class="offers local-list">${srvList.flatMap((x) => x.models.map((m) => { const again = S.team.some((a) => a.model === `local/${m}` && a.runs_on === x.url); return `<div class="offer"><div><strong>${esc(m)}</strong><span class="free-tag">Free</span><div class="small muted">${esc(x.name)}</div></div><button type="button" class="${again ? "btn-added" : "btn-add"}" data-act="local-add" data-server="${esc(x.url)}" data-model="${esc(m)}" aria-label="Add ${esc(m)}">${again ? "Add another" : "Add"}</button></div>`; })).join("")}</div></div></details>` : "";
+    const urlFold = `<details class="group-fold" data-fold="local-url"${folded("local-url", !!nothing) ? " open" : ""}><summary><h3 class="team-group-head">Add a local server URL${(local?.typed || []).length ? `<span class="small muted group-count">${local.typed.length} saved</span>` : ""}</h3></summary><div class="stack" style="gap:8px"><form data-form="server" class="row"><input name="address" ${draftAttr("d-address")} required placeholder="http://192.168.1.5:1234" aria-label="Another server's address" style="flex:1"><button>Add server</button></form>${(local?.typed || []).map((x) => `<div class="row small"><code>${esc(x)}</code><button type="button" class="link" data-act="local-forget" data-id="${esc(x)}">Forget it</button></div>`).join("")}</div></details>`;
+    const padNote = local && !local.apps.opencode ? ` <span class="late">OpenCode wasn't found on this computer.</span>` : "";
+    return `<div class="stack"><h2>Models on this computer</h2>
+      <p class="muted small">Free models run via OpenCode (its instructions take ~16K tokens, so prefer 64K+).${padNote}</p>
+      ${local || localOC.length ? `<div class="team-list">${padFold}${srvFold}${ocSections.join("")}${!ocProviders ? `<p class="small muted">Checking OpenCode for local providers…</p>` : ""}${nothing ? `<p class="muted small">Nothing was found yet. Start Ollama, LM Studio, Strata, or Local Model Launchpad, then press Look again.</p>` : ""}${urlFold}</div>` : `<p class="muted">Looking for local models…</p>`}
+      <div class="row dialog-foot"><button type="button" data-act="add-back">Back</button><button type="button" data-act="local-look"${lookingLocal ? " disabled" : ""}>${lookingLocal ? "Looking…" : "Look again"}</button><button type="button" class="primary" data-act="next" style="margin-left:auto">Done</button></div></div>`;
+  },
 
   api: () => {
-    const target = drafts["d-api-target"] || "zai";
-    const prov = apiProv(target), isSub = !!prov.sub;
-    const fl = prov.flSlug ? ratings?.free_llm?.[prov.flSlug] : null;
+    const ocAdded = Object.entries(ocProviders || {}).filter(([id]) => !isLocalOC(id)).sort((a, b) => a[0].localeCompare(b[0]));
+    const customList = S.custom_apis || [];
+    const addedSet = new Set(ocAdded.map(([id]) => id));
+    const totalAdded = ocAdded.length + customList.length;
+    const rawTarget = drafts["d-api-target"] || "";
+    const firstConnected = customList.length ? `custom:${customList[0].slug}` : ocAdded.length ? ocAdded[0][0] : "";
+    const provFreeTag = (p) => {
+      if (!p || p.sub) return false;
+      const flp = p.flSlug ? ratings?.free_llm?.[p.flSlug] : null;
+      return !!(flp?.category || p.group === "Free tiers & popular");
+    };
+    const isCustomTarget = rawTarget.startsWith("custom:");
+    const target = rawTarget || (apiTab === "connected" ? firstConnected : (API_PROVIDERS.find((p) => !addedSet.has(p.id))?.id || "custom:new"));
+    const isCustom = target.startsWith("custom:");
+    const prov = apiProv(target), isSub = !isCustom && !!prov.sub;
+    const savedCustom = isCustom ? customList.find((x) => `custom:${x.slug}` === target) : null;
+    const customFlSlug = isCustom ? (drafts["d-custom-fl"] ?? savedCustom?.fl_slug ?? "") : "";
+    const flSlug = isCustom ? customFlSlug : (prov.flSlug || "");
+    const fl = flSlug ? ratings?.free_llm?.[flSlug] : null;
     const cmd = ocCmd("login", target);
     const account = drafts["d-api-account"] ?? prov.account;
-    const tabs = `<div class="tabs" style="margin-bottom:4px"><button type="button" data-act="api-tab" data-tab="connect" aria-pressed="${apiTab === "connect"}">Connect a provider</button><button type="button" data-act="api-tab" data-tab="best" aria-pressed="${apiTab === "best"}">Best free right now</button><button type="button" data-act="api-tab" data-tab="value" aria-pressed="${apiTab === "value"}">Best value</button></div>`;
+    const tabs = `<div class="tabs" style="margin-bottom:4px"><button type="button" data-act="api-tab" data-tab="connected" aria-pressed="${apiTab === "connected"}">Connected${totalAdded ? ` (${totalAdded})` : ""}</button><button type="button" data-act="api-tab" data-tab="connect" aria-pressed="${apiTab === "connect"}">Connect a provider</button><button type="button" data-act="api-tab" data-tab="best" aria-pressed="${apiTab === "best"}">Best free right now</button><button type="button" data-act="api-tab" data-tab="value" aria-pressed="${apiTab === "value"}">Best value</button></div>`;
     const credit = `<p class="small muted">Free-tier limits &amp; uptime from <a href="https://free-llm.com" target="_blank" rel="noopener">free-llm.com</a> · Scores: <a href="https://artificialanalysis.ai/" target="_blank" rel="noopener">Artificial Analysis</a> (via OpenRouter${ratings?.aa_on ? " + API v2" : ""}) &amp; SWE-bench · Pricing: models.dev.</p>`;
+
+    const customModelSection = (sc, flObj) => {
+      const sk = sc.slug;
+      const cFind = (drafts[`d-custom-find-${sk}`] || "").toLowerCase().split(/\s+/).filter(Boolean);
+      const cSort = drafts[`d-custom-sort-${sk}`] ?? localStorage.customSort ?? "both";
+      const flModels = (flObj?.models || []).map((x) => {
+        const cands = [x.key, x.id, x.name];
+        const rt = ratingFor(cands), swe = sweFor(cands);
+        const m = (rt || swe) ? withMode({ score: rt?.score ?? null, coding_score: rt?.coding_score ?? null, engineering_score: rt?.engineering_score ?? null, both_score: rt?.both_score ?? null, swe, strength: rt?.strength ?? 3, context: x.context || 0 }) : { score: null, coding_score: null, engineering_score: null, both_score: null, swe: null, strength: 3, context: x.context || 0 };
+        const isFree = /:free$/i.test(x.id || "") || flObj?.category === "permanent";
+        const isTrial = !isFree && flObj?.category === "trial_credit";
+        return { ...x, m, isFree, isTrial };
+      }).filter((x) => cFind.every((w) => `${x.id} ${x.name}`.toLowerCase().includes(w)));
+      if (cSort === "both") flModels.sort((a, b) => (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1));
+      else if (cSort === "coding") flModels.sort((a, b) => (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
+      else if (cSort === "score") flModels.sort((a, b) => (b.m.score ?? -1) - (a.m.score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
+      else if (cSort === "context") flModels.sort((a, b) => (b.m.context || 0) - (a.m.context || 0));
+      const modelRows = flModels.map((x) => {
+        const full = `${sc.slug}/${x.id}`;
+        const has = S.team.some((a) => a.model === full && a.runs_on === `custom:${sc.slug}`);
+        const tags = `${x.isFree ? `<span class="free-tag">Free</span>` : x.isTrial ? `<span class="meta-tag">Trial credit</span>` : ""}${x.vision ? `<span class="meta-tag">Vision</span>` : ""}`;
+        return `<div class="offer"><div><strong>${esc(x.name || x.id)}</strong>${tags}<div class="small muted"><strong>${levelOf(x.m)}</strong>${x.m.context ? ` · remembers ${room(x.m.context)} tokens` : ""}<br>${esc(x.id)}</div></div>
+          <button type="button" class="${has ? "btn-added" : "btn-add"}" data-act="custom-add" data-slug="${esc(sc.slug)}" data-model="${esc(x.id)}" data-strength="${x.m.strength || 3}" data-context="${x.m.context || 0}" data-cost="${x.isFree ? "free" : "low"}">${has ? "Add another" : "Add"}</button></div>`;
+      }).join("");
+      const manualForm = `<form data-form="custom-model" class="row" style="flex-wrap:wrap"><input type="hidden" name="slug" value="${esc(sc.slug)}"><input name="model" ${draftAttr(`d-custom-model-${sk}`)} required placeholder="Model ID (e.g. qwen4-35b-a3b-abliterated:free)" style="flex:1;min-width:180px"><button class="primary">Add model</button></form>`;
+      const editForm = `<form data-form="custom-api" class="stack">
+          <div class="two">${field("Name", `<input name="name" ${draftAttr(`d-custom-name-${sk}`)} required value="${esc(drafts[`d-custom-name-${sk}`] ?? sc.name)}" placeholder="UncensoredLabs">`)}
+            ${field("Base URL", `<input name="base_url" ${draftAttr(`d-custom-url-${sk}`)} required value="${esc(drafts[`d-custom-url-${sk}`] ?? sc.base_url)}" placeholder="https://example.com/v1">`)}</div>
+          ${field("API key", `<input type="password" name="key" ${draftAttr(`d-custom-key-${sk}`)} autocomplete="off" placeholder="${sc.has_key ? "Leave blank to keep saved key" : "Paste your API key"}"${sc.has_key ? "" : " required"}>`, "Stored locked with Windows DPAPI. Never written to OpenCode.")}
+          <input type="hidden" name="slug" value="${esc(sc.slug)}">
+          <input type="hidden" name="fl_slug" value="${esc(sc.fl_slug || "")}">
+          <div class="row"><button class="primary">Save changes</button><button type="button" class="plain danger" data-act="custom-remove" data-slug="${esc(sc.slug)}" style="margin-left:auto">Remove</button></div>
+        </form>`;
+      const hasFlModels = (flObj?.models || []).length > 0;
+      const manKey = `custom-manual-${sk}`, editKey = `custom-edit-${sk}`;
+      return `<div class="stack" style="gap:8px">
+        ${hasFlModels ? `<div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr(`d-custom-find-${sk}`)} placeholder="Find a model" aria-label="Find a model" style="flex:1;min-width:140px"><select ${draftAttr(`d-custom-sort-${sk}`)} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Default"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["context", "Sort: Context"]], cSort)}</select></div>
+        <div class="offers">${modelRows || "<p>Nothing matches.</p>"}</div>` : ""}
+        <details class="group-fold" data-fold="${manKey}"${folded(manKey, !hasFlModels) ? " open" : ""}><summary><h3>Add a model manually</h3></summary><div class="stack">${manualForm}</div></details>
+        <details class="group-fold" data-fold="${editKey}"${folded(editKey, false) ? " open" : ""}><summary><h3>Edit provider &amp; key</h3></summary><div class="stack">${editForm}</div></details></div>`;
+    };
 
     if (apiTab === "value") {
       const bvFind = (drafts["d-bv-find"] || "").toLowerCase().split(/\s+/).filter(Boolean);
@@ -1202,7 +1402,7 @@ const DIALOGS = {
       const rows = items.slice(0, 60).map((m) => {
         const pref = m.id.split("/")[0], matchProv = API_PROVIDERS.find((p) => p.scorePrefix === `${pref}/`);
         const orHit = (offers || []).find((x) => x.id.split(":")[0].toLowerCase() === m.id);
-        const btn = orHit ? `<button type="button" data-act="openrouter-add" data-id="${esc(orHit.id)}">Add</button>`
+        const btn = orHit ? `<button type="button" class="btn-add" data-act="openrouter-add" data-id="${esc(orHit.id)}">Add</button>`
           : matchProv ? `<button type="button" data-act="api-pick" data-target="${esc(matchProv.id)}">Connect</button>`
           : `<button type="button" data-act="api-pick" data-target="openrouter">OpenRouter</button>`;
         const badge = m.val === Infinity ? `<span class="free-tag">Free</span>` : m.val != null ? `<span class="meta-tag">${Math.round(m.val)} pts/$</span>` : "";
@@ -1213,7 +1413,7 @@ const DIALOGS = {
         <p class="small muted">Value is <strong>score (0–100) ÷ blended $ per 1M tokens</strong> (75% input / 25% output).</p>
         <div class="offers">${ratings?.sources?.openrouter ? (rows || "<p>Nothing matches.</p>") : "<p>Loading scores &amp; pricing...</p>"}</div>
         ${credit}
-        <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain" data-act="api-refresh">Refresh data</button></div></div>`;
+        <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="api-refresh">Refresh data</button><button type="button" class="primary" data-act="next" style="margin-left:auto">Done</button></div></div>`;
     }
 
     if (apiTab === "best") {
@@ -1248,7 +1448,7 @@ const DIALOGS = {
           if (m.vision) g.vision = true;
           if (!g.providers.some((x) => x.slug === slug)) {
             g.providers.push({ slug, name: p.name, status: p.status, signup: p.signup, rate_limit: p.rate_limit,
-              daily_limit: p.daily_limit, url: p.key_help_url || p.website, ocId: oc?.id || "" });
+              daily_limit: p.daily_limit, url: p.key_help_url || p.website, website: p.website || "", baseUrl: p.openai_base_url || "", ocId: oc?.id || "" });
           }
         }
       }
@@ -1264,8 +1464,11 @@ const DIALOGS = {
           const isUp = p.status === "ok" || p.status === "up";
           const st = isUp ? "ok" : p.status === "down" ? "down" : "";
           const stText = p.status === "ok" ? "Inference verified today" : p.status === "up" ? "Online today" : p.status === "down" ? "Down today" : p.status ? `Status: ${p.status}` : "";
-          const tip = [stText, flCardLabel(p.signup), p.rate_limit, p.daily_limit].filter(Boolean).join(" · ");
-          const act = p.ocId ? `<button type="button" data-act="api-pick" data-target="${esc(p.ocId)}">${esc(p.name)}</button>` : `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)} ↗</a>`;
+          const warn = watchOutText(p.slug);
+          const tip = [stText, flCardLabel(p.signup), p.rate_limit, p.daily_limit, warn ? `Watch out: ${warn}` : "", !p.ocId && p.baseUrl ? "Click to set up as OpenAI-compatible API" : ""].filter(Boolean).join(" · ");
+          const act = p.ocId ? `<button type="button" data-act="api-pick" data-target="${esc(p.ocId)}">${esc(p.name)}${watchOutBadge(p.slug)}</button>`
+            : p.baseUrl ? `<button type="button" data-act="custom-pick" data-fl="${esc(p.slug)}">${esc(p.name)}${watchOutBadge(p.slug)}</button>`
+            : `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.name)}${watchOutBadge(p.slug)} ↗</a>`;
           return `<span class="bf-chip" title="${esc(tip)}"><span class="status-dot ${st}"></span>${act}</span>`;
         }).join("") + (g.providers.length > 5 ? `<span class="bf-chip">+${g.providers.length - 5} more</span>` : "");
         const tags = `<span class="free-tag">Free</span>${g.vision ? `<span class="meta-tag">Vision</span>` : ""}`;
@@ -1276,91 +1479,144 @@ const DIALOGS = {
         <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-bf-find")} placeholder="glm deepseek gemini" aria-label="Find a free model" style="flex:1;min-width:140px"><select ${draftAttr("d-bf-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ["providers", "Sort: Most providers"], ["context", "Sort: Context"]], bfSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-opencode")}${onlyOC ? " checked" : ""}> In OpenCode</label><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-bf-nocard")}> No card only</label></div>
         <div class="offers">${ready ? (rows || "<p>Nothing matches.</p>") : "<p>Loading live free-tier directory from free-llm.com...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
         ${credit}
-        <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" class="plain" data-act="api-refresh">Refresh data</button></div></div>`;
+        <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="api-refresh">Refresh data</button><button type="button" class="primary" data-act="next" style="margin-left:auto">Done</button></div></div>`;
     }
 
-    const groups = [...new Set(API_PROVIDERS.map((p) => p.group))];
-    const provSelect = `<select ${draftAttr("d-api-target")}>${groups.map((gr) => `<optgroup label="${esc(gr)}">${options(API_PROVIDERS.filter((p) => p.group === gr).map((p) => [p.id, p.label]), target)}</optgroup>`).join("")}</select>`;
+    if (apiTab === "connected") {
+      if (!totalAdded) {
+        return `<div class="stack"><h2>Connected providers</h2>${tabs}
+          <p class="muted">No providers connected yet. Connect one to browse its models.</p>
+          <div class="row">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Done</button><button type="button" class="primary" data-act="api-tab" data-tab="connect" style="margin-left:auto">Connect a provider</button></div></div>`;
+      }
+      const matchOffer = (short) => {
+        if (!offers?.length) return null;
+        const slug = short.toLowerCase().split("/").pop();
+        return offers.find((m) => m.id.split("/").pop().split(":")[0].toLowerCase() === slug)
+          || offers.find((m) => m.id.toLowerCase().includes(`/${slug}`) && !m.id.includes(":"));
+      };
+      const customFolds = customList.map((sc) => {
+        const key = `conn-custom-${sc.slug}`;
+        const isOpen = folded(key, false);
+        const sFlSlug = sc.fl_slug || "";
+        const sFl = sFlSlug ? ratings?.free_llm?.[sFlSlug] : null;
+        const isUp = sFl?.status === "ok" || sFl?.status === "up";
+        const statusDot = sFl?.status ? `<span class="status-dot ${isUp ? "ok" : sFl.status === "down" ? "down" : ""}" title="${esc(sFl.status === "ok" ? "Verified today" : sFl.status === "up" ? "Online today" : sFl.status)}"></span>` : "";
+        const headTag = sFl?.category === "permanent" ? `<span class="free-tag">Free</span>` : sFl?.category === "trial_credit" ? `<span class="meta-tag">Trial credit</span>` : sFl?.category === "renewable" ? `<span class="free-tag">Free tier</span>` : `<span class="meta-tag">Custom</span>`;
+        const limits = flLimits(sFl);
+        const body = isOpen ? `<div class="stack" style="gap:8px">
+          ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
+          ${watchOutBox(sFlSlug)}
+          ${customModelSection(sc, sFl)}
+        </div>` : "";
+        return `<details class="group-fold" data-fold="${key}"${isOpen ? " open" : ""}><summary><h3 class="team-group-head">${statusDot}${esc(sc.name)}${headTag}<span class="small muted group-count">${sc.has_key ? "key saved" : "no key"}</span></h3></summary>${body}</details>`;
+      });
+      const ocFolds = ocAdded.map(([id, n]) => {
+        const key = `conn-oc-${id}`;
+        const isOpen = folded(key, false);
+        const p = apiProv(id), isPSub = !!p.sub;
+        const pFlSlug = p.flSlug || "", pFl = pFlSlug ? ratings?.free_llm?.[pFlSlug] : null;
+        const isUp = pFl?.status === "ok" || pFl?.status === "up";
+        const statusDot = pFl?.status ? `<span class="status-dot ${isUp ? "ok" : pFl.status === "down" ? "down" : ""}" title="${esc(pFl.status === "ok" ? "Verified today" : pFl.status === "up" ? "Online today" : pFl.status)}"></span>` : "";
+        const headTag = isPSub ? `<span class="meta-tag">Sub</span>` : provFreeTag(p) ? `<span class="free-tag">Free</span>` : "";
+        let body = "";
+        if (isOpen) {
+          const st = ocModelsCache[id];
+          if (!st) setTimeout(() => { if (open?.kind === "api" && apiTab === "connected" && !ocModelsCache[id]) loadOCProviderModels(id); }, 0);
+          const limits = flLimits(pFl);
+          const list = st?.models || [];
+          const aFind = (drafts[`d-oc-find-${id}`] || "").toLowerCase().split(/\s+/).filter(Boolean);
+          const aOnlyFree = !isPSub && !!drafts[`d-oc-free-${id}`];
+          const aSort = drafts[`d-oc-sort-${id}`] ?? localStorage.apiSort ?? "both";
+          const priceVal = (x) => x.meta.free ? 0 : x.meta.price_in != null && x.meta.price_out != null ? (3 * x.meta.price_in + x.meta.price_out) / 4 : 999;
+          const entries = list.map((full) => {
+            const short = full.startsWith(`${id}/`) ? full.slice(id.length + 1) : full;
+            const meta = apiModelMeta(short, id);
+            const r = ratingFor(short, p.scorePrefix || ""), om = matchOffer(short), swe = sweFor(short);
+            const m = (r || om || swe) ? withMode({ score: om?.score ?? r?.score ?? null, coding_score: om?.coding_score ?? r?.coding_score ?? null, engineering_score: om?.engineering_score ?? r?.engineering_score ?? null, both_score: om?.both_score ?? r?.both_score ?? null, swe, strength: om?.strength ?? r?.strength ?? 3, context: meta.context || om?.context || r?.context || 0 }) : { score: null, coding_score: null, engineering_score: null, both_score: null, swe: null, strength: 3, context: meta.context };
+            return { full, short, meta, m };
+          }).filter((x) => (!aOnlyFree || x.meta.free) && aFind.every((w) => x.full.toLowerCase().includes(w)));
+          if (aSort === "both") entries.sort((a, b) => (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
+          else if (aSort === "coding") entries.sort((a, b) => (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || a.short.localeCompare(b.short));
+          else if (aSort === "score") entries.sort((a, b) => (b.m.score ?? -1) - (a.m.score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || a.short.localeCompare(b.short));
+          else if (aSort === "cost") entries.sort((a, b) => priceVal(a) - priceVal(b) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
+          else if (aSort === "context") entries.sort((a, b) => (b.m.context || 0) - (a.m.context || 0));
+          else if (aSort === "name") entries.sort((a, b) => a.short.localeCompare(b.short));
+          const rows = entries.slice(0, 60).map(({ full, short, meta, m }) => {
+            const has = S.team.some((a) => a.model === full);
+            const tags = `${meta.free ? `<span class="free-tag">Free</span>` : ""}${meta.vision ? `<span class="meta-tag">Vision</span>` : ""}`;
+            const priceText = meta.isSub ? "Included in plan" : priceOf(meta);
+            const parts = [`<strong>${levelOf(m)}</strong>`, priceText, m.context ? `remembers ${room(m.context)} tokens` : ""].filter(Boolean);
+            return `<div class="offer"><div><strong>${esc(short)}</strong>${tags}<div class="small muted">${parts.join(" · ")}<br>${esc(full)}</div>${aaEffortLine(short)}</div>
+              <button type="button" class="${has ? "btn-added" : "btn-add"}" data-act="api-add" data-target="${esc(id)}" data-model="${esc(full)}" data-strength="${m.strength || 3}" data-context="${m.context || ""}" data-cost="${meta.cost}">${has ? "Add another" : "Add"}</button></div>`;
+          }).join("");
+          body = `<div class="stack" style="gap:8px">
+            <div class="row" style="justify-content:space-between;flex-wrap:wrap"><span class="small muted">${n} model${n === 1 ? "" : "s"} in OpenCode</span><div class="row"><button type="button" class="plain" data-act="oc-reload" data-target="${esc(id)}">Reload</button><button type="button" class="plain" data-act="copy-logout" data-target="${esc(id)}" title="Copy command to log out">Log out</button></div></div>
+            ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
+            ${watchOutBox(pFlSlug)}
+            ${!st || st.loading ? `<p class="small muted">Loading models…</p>`
+              : st.error ? `<p class="small late">${esc(st.error)}</p>`
+              : list.length ? `<div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr(`d-oc-find-${id}`)} placeholder="Find a model" aria-label="Find a model" style="flex:1;min-width:130px"><select ${draftAttr(`d-oc-sort-${id}`)} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Default"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ...(isPSub ? [] : [["cost", "Sort: Cheapest"]]), ["context", "Sort: Context"], ["name", "Sort: Name"]], aSort)}</select>${isPSub ? "" : `<label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr(`d-oc-free-${id}`)}> Only free</label>`}</div>
+              <div class="offers">${rows || "<p>Nothing matches.</p>"}${entries.length > 60 ? `<p class="small muted">${entries.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>`
+              : `<p class="small muted">No models returned.</p>`}
+          </div>`;
+        }
+        return `<details class="group-fold" data-fold="${key}" data-oc-fold="${esc(id)}"${isOpen ? " open" : ""}><summary><h3 class="team-group-head">${statusDot}${esc(p.account || id)}${headTag}<span class="small muted group-count">${n} model${n === 1 ? "" : "s"}</span></h3></summary>${body}</details>`;
+      });
+      return `<div class="stack"><h2>Connected providers</h2>${tabs}
+        <div class="team-list">${[...customFolds, ...ocFolds].join("")}</div>
+        ${credit}
+        <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="api-refresh">Refresh data</button><button type="button" class="primary" data-act="next" style="margin-left:auto">Done</button></div></div>`;
+    }
+
+    const addable = API_PROVIDERS.filter((p) => !addedSet.has(p.id));
+    const groups = [...new Set(addable.map((p) => p.group))];
+    const provLabel = (p) => `${p.label}${provFreeTag(p) ? " — Free tier" : p.sub ? "" : " — BYOK"}`;
+    const provSelect = `<select ${draftAttr("d-api-target")}>${groups.map((gr) => `<optgroup label="${esc(gr)}">${options(addable.filter((p) => p.group === gr).map((p) => [p.id, provLabel(p)]), target)}</optgroup>`).join("")}<optgroup label="Custom OpenAI-compatible API">${options([["custom:new", "+ New custom OpenAI-compatible API…"]], target)}</optgroup></select>`;
+    if (isCustom) {
+      const cName = drafts["d-custom-name"] ?? savedCustom?.name ?? fl?.name ?? "";
+      const cUrl = drafts["d-custom-url"] ?? savedCustom?.base_url ?? fl?.openai_base_url ?? "";
+      const isUp = fl?.status === "ok" || fl?.status === "up";
+      const statusDot = fl?.status ? `<span class="status-dot ${isUp ? "ok" : fl.status === "down" ? "down" : ""}"></span><span class="small muted">${fl.status === "ok" ? "Verified today" : fl.status === "up" ? "Online today" : fl.status === "down" ? "Down today" : esc(fl.status)}</span>` : "";
+      const limits = flLimits(fl);
+      const keySite = fl?.website || "";
+      const headTag = fl?.category === "permanent" ? `<span class="free-tag">Free</span>` : fl?.category === "trial_credit" ? `<span class="meta-tag">Trial credit</span>` : fl?.category === "renewable" ? `<span class="free-tag">Free tier</span>` : "";
+      const infoCard = `<div class="prov-card"><div class="row" style="justify-content:space-between"><div><strong>${esc(cName || "Custom OpenAI-compatible API")}</strong>${headTag}</div><div class="row">${statusDot}</div></div>
+        ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
+        ${watchOutBox(flSlug)}
+        ${(keySite || fl?.key_help_url) ? `<div class="row">${keySite ? `<a class="btn primary" href="${esc(keySite)}" target="_blank" rel="noopener">Open key page ↗</a>` : ""}${fl?.key_help_url ? `<a class="btn" href="${esc(fl.key_help_url)}" target="_blank" rel="noopener">Setup guide ↗</a>` : ""}</div>` : ""}</div>`;
+      const editForm = `<form data-form="custom-api" class="stack">
+          <div class="two">${field("Name", `<input name="name" ${draftAttr("d-custom-name")} required value="${esc(cName)}" placeholder="UncensoredLabs">`)}
+            ${field("Base URL", `<input name="base_url" ${draftAttr("d-custom-url")} required value="${esc(cUrl)}" placeholder="https://example.com/v1">`)}</div>
+          ${field("API key", `<input type="password" name="key" ${draftAttr("d-custom-key")} autocomplete="off" placeholder="Paste your API key" required>`, "Stored locked with Windows DPAPI. Never written to OpenCode.")}
+          <input type="hidden" name="slug" value="">
+          <input type="hidden" name="fl_slug" value="${esc(flSlug)}">
+          <div class="row"><button class="primary">Save provider</button></div>
+        </form>`;
+      return `<div class="stack"><h2>Add an API</h2>${tabs}
+        ${field("Provider", provSelect)}
+        ${infoCard}
+        ${editForm}
+        ${credit}
+        <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="api-refresh">Refresh data</button><button type="button" class="plain" data-act="next" style="margin-left:auto">Done</button></div></div>`;
+    }
     const isUp = fl?.status === "ok" || fl?.status === "up";
     const statusDot = fl?.status ? `<span class="status-dot ${isUp ? "ok" : fl.status === "down" ? "down" : ""}"></span><span class="small muted">${fl.status === "ok" ? "Verified today" : fl.status === "up" ? "Online today" : fl.status === "down" ? "Down today" : esc(fl.status)}</span>` : "";
-    const badges = [isSub ? `<span class="meta-tag">Subscription</span>` : fl?.category ? `<span class="free-tag">${esc(flCardLabel(fl.signup) === "No card" ? `${flCatLabel(fl.category)}` : flCatLabel(fl.category))}</span>` : "",
+    const badges = [isSub ? `<span class="meta-tag">Subscription</span>` : provFreeTag(prov) ? `<span class="free-tag">Free</span>` : "", fl?.category ? `<span class="meta-tag">${esc(flCatLabel(fl.category))}</span>` : "",
       !isSub && fl?.signup ? `<span class="meta-tag">${esc(flCardLabel(fl.signup))}</span>` : ""].filter(Boolean).join("");
-    const limits = [fl?.rate_limit, fl?.daily_limit].filter(Boolean).join(" · ");
+    const limits = flLimits(fl);
     const infoCard = `<div class="prov-card"><div class="row" style="justify-content:space-between"><div><strong>${esc(prov.label)}</strong>${badges}</div><div class="row">${statusDot}</div></div>
-      ${limits ? `<div class="small muted">${esc(limits)}</div>` : isSub ? `<div class="small muted">Uses your existing subscription quota.</div>` : ""}
+      ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : isSub ? `<div class="small muted">Uses your existing subscription quota.</div>` : ""}
+      ${watchOutBox(prov.flSlug || "")}
       <div class="row"><a class="btn primary" href="${esc(prov.keyUrl)}" target="_blank" rel="noopener">Open the key page ↗</a>${fl?.key_help_url ? `<a class="btn" href="${esc(fl.key_help_url)}" target="_blank" rel="noopener">Setup guide ↗</a>` : ""}</div></div>`;
-    const manual = `<form data-form="api" class="stack" style="margin-top:8px"><div class="three">${field("Name", `<input name="name" ${draftAttr("d-name")} required value="${esc(prov.id === "zai" || isSub && prov.id.startsWith("zai") ? "glm" : prov.id.split("-")[0])}">`)}${field("Model", `<input name="model" ${draftAttr("d-model")} required value="${esc(prov.sample || "")}" title="As OpenCode's model list calls it">`)}${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(account)}" autocomplete="off">`)}</div>
-      <div class="row"><button class="primary">Add agent</button></div></form>`;
-
-    const connectedNames = Object.entries(ocProviders || {}).sort((a, b) => a[0].localeCompare(b[0]));
-    const connectedBar = connectedNames.length ? `<div class="stack" style="gap:4px"><span class="small muted">Connected in OpenCode (click to select, × copies log out command):</span><div class="bf-provs">${connectedNames.map(([p, n]) => {
-      const canPick = API_PROVIDERS.some((x) => x.id === p);
-      const label = canPick ? `<button type="button" data-act="api-pick" data-target="${esc(p)}">${esc(p)} (${n})</button>` : `<span>${esc(p)} (${n})</span>`;
-      return `<span class="bf-chip">${label}<button type="button" data-act="copy-logout" data-target="${esc(p)}" title="Copy command to log out of ${esc(p)}" aria-label="Copy log out command for ${esc(p)}">×</button></span>`;
-    }).join("")}</div></div>` : "";
-    if (!apiState) return `<div class="stack"><h2>Add an API</h2>${tabs}
-      ${connectedBar}
+    return `<div class="stack"><h2>Add an API</h2>${tabs}
       ${field("Provider", provSelect)}
       ${infoCard}
       ${target === "openrouter" ? `<p class="small muted">Tip: Swampnet also has its built-in <strong>Models from OpenRouter</strong> button if you want Swampnet to track daily dollar limits automatically.</p>` : ""}
       <p>Run this in ${S.windows ? "Command Prompt" : "a terminal"} and paste your <strong>${esc(prov.label)}</strong> key:</p>
-      <div class="row" style="flex-wrap:nowrap"><code style="flex:1;overflow-wrap:anywhere">${esc(cmd)}</code><button type="button" data-act="copy-api">Copy</button><button type="button" class="plain" data-act="copy-logout" data-target="${esc(target)}" title="Copy command to remove this login from OpenCode">Log out</button></div>
+      <div class="row" style="flex-wrap:nowrap"><code style="flex:1;overflow-wrap:anywhere">${esc(cmd)}</code><button type="button" data-act="copy-api">Copy</button></div>
       <p class="small muted">OpenCode keeps the key. Swampnet never sees it. OpenCode is only needed for APIs or local models — not for Claude Code or Antigravity.</p>
       ${credit}
-      <div class="row"><button type="button" class="primary" data-act="api-check">I've signed in — Check models</button><button type="button" class="plain" data-act="next">Skip</button></div></div>`;
-    if (apiState.checking) return `<div class="stack"><h2>Add an API</h2>${tabs}<p>Checking OpenCode's model list for <strong>${esc(prov.label)}</strong>...</p><div class="row"><button type="button" class="plain" data-act="api-back">Back</button></div></div>`;
-
-    const list = apiState.models || [];
-    const matchOffer = (short) => {
-      if (!offers?.length) return null;
-      const slug = short.toLowerCase().split("/").pop();
-      return offers.find((m) => m.id.split("/").pop().split(":")[0].toLowerCase() === slug)
-        || offers.find((m) => m.id.toLowerCase().includes(`/${slug}`) && !m.id.includes(":"));
-    };
-    const aFind = (drafts["d-api-find"] || "").toLowerCase().split(/\s+/).filter(Boolean);
-    const aOnlyFree = !isSub && !!drafts["d-api-onlyfree"];
-    const aLevel = LEVELS.find(([k]) => k === drafts["d-api-level"]);
-    const aSort = drafts["d-api-sort"] ?? localStorage.apiSort ?? (aLevel && aLevel[0] !== "unrated" ? "both" : "");
-    const priceVal = (x) => x.meta.free ? 0 : x.meta.price_in != null && x.meta.price_out != null ? (3 * x.meta.price_in + x.meta.price_out) / 4 : 999;
-    const entries = list.map((full) => {
-      const short = full.replace(new RegExp(`^${target}/`), "");
-      const meta = apiModelMeta(short, target);
-      const r = ratingFor(short, prov.scorePrefix || ""), om = matchOffer(short), swe = sweFor(short);
-      const m = (r || om || swe) ? withMode({
-        score: om?.score ?? r?.score ?? null,
-        coding_score: om?.coding_score ?? r?.coding_score ?? null,
-        engineering_score: om?.engineering_score ?? r?.engineering_score ?? null,
-        both_score: om?.both_score ?? r?.both_score ?? null,
-        swe,
-        strength: om?.strength ?? r?.strength ?? 3,
-        context: meta.context || om?.context || r?.context || 0,
-      }) : { score: null, coding_score: null, engineering_score: null, both_score: null, swe: null, strength: 3, context: meta.context };
-      return { full, short, meta, m };
-    }).filter((x) => (!aOnlyFree || x.meta.free) && aFind.every((w) => x.full.toLowerCase().includes(w)) && (!aLevel || aLevel[2](x.m)));
-    if (aSort === "both") entries.sort((a, b) => (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
-    else if (aSort === "coding") entries.sort((a, b) => (b.m.coding_score ?? -1) - (a.m.coding_score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
-    else if (aSort === "score") entries.sort((a, b) => (b.m.score ?? -1) - (a.m.score ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1) || (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || a.short.localeCompare(b.short));
-    else if (aSort === "swe") entries.sort((a, b) => (b.m.swe?.resolved ?? -1) - (a.m.swe?.resolved ?? -1) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
-    else if (aSort === "cost") entries.sort((a, b) => priceVal(a) - priceVal(b) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
-    else if (aSort === "context") entries.sort((a, b) => (b.m.context || 0) - (a.m.context || 0) || (b.m.swamp_avg ?? -1) - (a.m.swamp_avg ?? -1));
-    else if (aSort === "name") entries.sort((a, b) => a.short.localeCompare(b.short));
-    const rows = entries.slice(0, 80).map(({ full, short, meta, m }) => {
-      const has = S.team.some((a) => a.model === full);
-      const tags = `${meta.free ? `<span class="free-tag">Free</span>` : ""}${meta.vision ? `<span class="meta-tag">Vision</span>` : ""}`;
-      const priceText = meta.isSub ? "Included in plan" : priceOf(meta);
-      const parts = [`<strong>${levelOf(m)}</strong>`, priceText, m.context ? `remembers ${room(m.context)} tokens` : ""].filter(Boolean);
-      return `<div class="offer"><div><strong>${esc(short)}</strong>${tags}<div class="small muted">${parts.join(" · ")}<br>${esc(full)}</div>${aaEffortLine(short)}</div>
-        <button type="button" data-act="api-add" data-model="${esc(full)}" data-strength="${m.strength || 3}" data-context="${m.context || ""}" data-cost="${meta.cost}">${has ? "Add another" : "Add"}</button></div>`;
-    }).join("");
-    return `<div class="stack"><h2>Pick your ${esc(prov.label)} models</h2>${tabs}
-      ${apiState.error ? `<p class="small late">${esc(apiState.error)}</p>` : ""}
-      ${list.length ? `${field("Account", `<input ${draftAttr("d-api-account")} value="${esc(account)}" autocomplete="off">`, "All models you add here share this account's usage limits.")}
-        <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-api-find")} placeholder="flash" aria-label="Find a model" style="flex:1;min-width:120px"><select ${draftAttr("d-api-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k.replace("_", " ")} tasks`])], "")}</select><select ${draftAttr("d-api-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Default"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ...(isSub ? [] : [["cost", "Sort: Cheapest"]]), ["context", "Sort: Context"], ["name", "Sort: Name"]], aSort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select>${isSub ? "" : `<label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-api-onlyfree")}> Only free</label>`}</div>
-        <div class="offers">${rows || "<p>Nothing matches.</p>"}${entries.length > 80 ? `<p class="small muted">${entries.length - 80} more. Type a name to narrow it down.</p>` : ""}</div>`
-        : `<p>No <strong>${esc(prov.label)}</strong> models showed up yet. Make sure you finished <code>auth login ${esc(target)}</code>, then check again.</p>`}
-      ${list.length ? `<details class="group-fold"><summary><h3>Add a model manually</h3></summary><div class="stack">${manual}</div></details>` : manual}
-      ${credit}
-      <div class="row"><button type="button" class="primary" data-act="next">Done</button><button type="button" data-act="api-check">Check again</button><button type="button" class="plain" data-act="api-refresh">Refresh data</button><button type="button" class="plain" data-act="api-back">Back</button></div></div>`;
+      <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Skip</button><button type="button" class="primary" data-act="api-check" style="margin-left:auto">I've signed in — Check models</button></div></div>`;
   },
 
   pasting: (id) => { const a = byId(id); return a && `<div class="stack"><h2>Paste this into ${who(a)}</h2><p>Open its app in the project folder, <code>${esc(S.project.folder)}</code>, and paste this in. ${POLLS} Swampnet no longer starts it in this project. The others stay as they are.</p>${inOpenCode(a) ? `<p class="small muted">${OPENCODE}</p>` : ""}
@@ -1372,7 +1628,7 @@ const DIALOGS = {
     <p>One key gives you many models. OpenCode runs them on this computer, so install that first.</p>
     <div class="row"><a class="btn" href="https://openrouter.ai/settings/keys" target="_blank" rel="noopener">Open the key page ↗</a></div>
     ${field("OpenRouter key", `<input type="password" name="key" ${draftAttr("d-orkey")} required autofocus autocomplete="off">`, "Make one on openrouter.ai under Keys, and give it a spending limit there. It is kept in Swampnet's own folder on this computer.")}
-    <div class="row"><button class="primary">Save key</button><button type="button" class="plain" data-act="next">Skip</button></div></form>`),
+    <div class="row">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Skip</button><button class="primary" style="margin-left:auto">Save key</button></div></form>`),
 
   agent: (id) => { const a = byId(id); return a && `<form data-form="agent" data-id="${id}" class="stack"><h2>${who(a)}</h2>
     <div class="row">${itself(a) || (a.machine && !a.folder) ? "" : `<button type="button" data-act="copy-start" data-id="${id}">Copy start message</button><button type="button" data-act="copy-watch" data-id="${id}">Copy watcher command</button>`}${S.remote ? `<button type="button" data-act="copy-setup" data-id="${id}">Run it on another computer</button>` : ""}</div>
@@ -1381,7 +1637,7 @@ const DIALOGS = {
     <p class="small muted">${a.machine && !a.folder ? "" : itself(a) ? "Swampnet starts this one itself, so there's nothing to copy." : a.machine && a.wake === "watcher" ? "It starts by itself while its setup command is running there. After a restart of that computer, run the same command again." : "Paste the start message into the agent's app. " + POLLS + " Or run the watcher command in a terminal, and it opens the agent only when there is work. For Goose, change the word opencode to goose."}</p>
     ${!itself(a) && a.wake === "self" && inOpenCode(a) ? `<p class="small muted">${OPENCODE}</p>` : ""}
     ${a.wake === "self" && LESS_ASKING[a.family] ? `<p class="small muted"><strong>If it keeps asking for permission:</strong> ${LESS_ASKING[a.family]} It then runs what it judges safe and still asks about risky steps.</p>` : ""}
-    ${agentFields(a, S.project.auto)}<p class="small muted">Only for this project. To change it for all of them, press Team at the top.</p><div class="row"><button class="primary">Save</button><button type="button" class="plain" data-act="close">Close</button>${a.aside || !a.joined_at ? "" : `<button type="button" class="plain" data-act="set-aside" data-id="${id}" title="Nobody waits for it and it gets no work, until you press Try again" style="margin-left:auto">Set aside</button>`}<button type="button" class="plain danger" data-act="remove-agent" data-id="${id}"${a.aside || !a.joined_at ? ' style="margin-left:auto"' : ""}>Remove</button></div></form>`; },
+    ${agentFields(a, S.project.auto)}<p class="small muted">Only for this project. To change it for all of them, press Team at the top.</p><div class="row dialog-foot"><button class="primary">Save</button><button type="button" class="plain" data-act="close">Close</button>${a.aside || !a.joined_at ? "" : `<button type="button" class="plain" data-act="set-aside" data-id="${id}" title="Nobody waits for it and it gets no work, until you press Try again" style="margin-left:auto">Set aside</button>`}<button type="button" class="plain danger" data-act="remove-agent" data-id="${id}"${a.aside || !a.joined_at ? ' style="margin-left:auto"' : ""}>Remove</button></div></form>`; },
 
   "add-task": () => `<form data-form="add-task" class="stack"><h2>Add a task</h2>${field("Title", `<input name="title" ${draftAttr("d-title")} required autofocus>`)}
     ${field("What to do", `<textarea name="details" ${draftAttr("d-details")} rows="4" required></textarea>`)}
@@ -1404,7 +1660,7 @@ const DIALOGS = {
       <div><h3>Files it may change</h3><p>${t.files.map((f) => `<code>${esc(f)}</code>`).join(", ") || "Its agent works that out first."}</p></div>
       <div><h3>Done by</h3>${can ? `<select data-task-owner="${id}" id="owner-${id}" aria-label="Done by">${owner ? "" : '<option value="">Pick an agent</option>'}${options(S.agents.map((a) => [a.id, a.name]), t.owner_id)}</select>` : `<p>${who(owner)}</p>`}${t.why ? `<p class="small muted">Why: ${esc(t.why)}</p>` : ""}</div>
       ${t.sent_at ? `<div><h3>What it ran on</h3><p>${ranOn(t.did_model, t.did_by, t.did_effort, t.did_effort_by) || "It didn't say."}${t.did_by === "you" ? ' <span class="small muted">Corrected by you.</span>' : ""}</p>
-        <details><summary>Correct the model</summary><div class="row"><input id="ran-${id}" ${draftAttr("d-ran")} aria-label="The model that did it" placeholder="Opus 5.6"><button data-act="ran-model" data-id="${id}">Save</button></div></details></div>` : ""}
+        <details><summary>Correct the model</summary><div class="row"><input id="ran-${id}" data-draft="d-ran" aria-label="The model that did it" placeholder="Opus 5.6"><button data-act="ran-model" data-id="${id}">Save</button></div></details></div>` : ""}
       ${t.sent_at || t.helpers.length ? `<div><h3>Helpers</h3>${t.helpers.length ? `<ul>${t.helpers.map((h) => `<li>${ranOn(h.model, h.seen ? "app" : "", h.effort, "") || "Unknown model"}: ${esc(h.job || "its job is not known")}<div class="small muted">${h.told ? h.seen ? "Its app confirms this." : `${esc(h.agent)} said this.` : `${esc(h.agent)} didn't say so. Its app showed it.`}</div></li>`).join("")}</ul>` : '<p class="muted">None were reported.</p>'}</div>` : ""}
       ${t.status === "review" ? `<div><h3>Checked by</h3><select data-task-reviewer="${id}" id="reviewer-${id}" aria-label="Checked by">${t.reviewer_id ? "" : '<option value="">Nobody yet</option>'}${options(S.agents.filter((a) => a.id !== t.owner_id).map((a) => [a.id, a.name]), t.reviewer_id)}</select>${t.review_why ? `<p class="small muted">Why: ${esc(t.review_why)}</p>` : ""}${t.check_why ? `<p class="small muted">Checked straight away because ${esc(t.check_why)}.</p>` : ""}</div>` : ""}
       ${t.status === "done" ? `<p class="small muted">${t.fix_num ? `A review found mistakes, so task ${t.fix_num} fixes them.` : t.checked ? "" : "Another agent will check it in the next review."}</p>` : ""}
@@ -1421,7 +1677,7 @@ const DIALOGS = {
         <div class="row">${undoing.ready ? `<button data-act="undo" data-id="${id}" data-mode="safe">Undo only the other ${plural(undoing.ready, "file")}</button>` : ""}${undoing.later.length ? `<button class="danger" data-act="undo" data-id="${id}" data-mode="all">Undo all, and lose the later changes too</button>` : ""}</div></div>`
         : t.saved && ["done", "review", "stuck", "doing", "changes"].includes(t.status) ? `<div><button data-act="undo" data-id="${id}">Undo this task</button><p class="small muted">Puts back ${t.status === "done" ? plural(t.saved, "file") : "its files"} as they were before the task. Nothing else changes, and you can put the changes back.</p></div>` : ""}
       ${t.status === "undone" ? `<div class="stack"><label class="field"><span>Your note</span><textarea ${draftAttr("d-note")} rows="2" placeholder="Optional: what to do differently"></textarea></label><div class="row"><button data-act="again" data-id="${id}">Have it done again</button>${t.saved ? `<button data-act="redo" data-id="${id}">Put the changes back</button>` : ""}</div></div>` : ""}
-      <div class="row"><button class="plain" data-act="close">Close</button>${!["done", "undone"].includes(t.status) ? `<button class="plain danger" data-act="drop" data-id="${id}" style="margin-left:auto">Drop this task</button>` : ""}</div></div>`;
+      <div class="row dialog-foot"><button class="plain" data-act="close">Close</button>${!["done", "undone"].includes(t.status) ? `<button class="plain danger" data-act="drop" data-id="${id}" style="margin-left:auto">Drop this task</button>` : ""}</div></div>`;
   },
 };
 function drawDialog() {
@@ -1476,7 +1732,7 @@ const ACTS = {
   team: () => { next = next.filter((k) => k !== "team"); show("team"); }, pick: () => show("pick"), mate: (id, b) => { mateBack = b?.dataset.back || "team"; show("mate", +id); needOffers(mate(+id)); if (mate(+id)?.runs_on === "launchpad" && !local && S.openrouter) lookLocal(); },
   "add-mate": (id) => { next = [id || "team", ...next]; addStep = S.openrouter ? "pick" : "app"; show("add-agent"); applyAppPreset("claude"); drawDialog(); },
   "add-app-step": () => { addStep = "app"; applyAppPreset(addApp); drawDialog(); },
-  "add-back": () => { addStep = "pick"; drawDialog(); },
+  "add-back": () => { addStep = S.openrouter ? "pick" : "app"; show("add-agent"); },
   "add-preset": (id) => { applyAppPreset(id); drawDialog(); },
   "pick-one": async (id) => { const m = mate(+id); if (await send("pick", { project: current, members: [m.id], folders: { [id]: drafts[`d-there-${id}`] || "" } })) toast(`${m.name} is on this project.`); },
   "remove-mate": (id, b) => twice(b, "Press again to remove", async () => { if (await send("remove_agent", { id: +id })) show("team"); }),
@@ -1485,35 +1741,101 @@ const ACTS = {
   model: async (id) => { models = await send("model_choices", { agent: +id }); if (models) show("model", +id); },
   "model-save": async (_, b) => { if (await send("model_save", { ...modelFields(b.form), agent: +b.form.dataset.id })) { toast("Saved."); close(); } },
   "model-stop": async () => { if (await send("model_stop")) { toast("Model stopped."); close(); } },
-  local: () => { show("local"); lookLocal(); }, "local-look": () => { local = null; drawDialog(); lookLocal(); },
+  local: () => { show("local"); if (!local) lookLocal(); if (!ocProviders) loadOCProviders(); if (!ratings) loadRatings(); },
+  "local-look": async () => {
+    if (lookingLocal) return;
+    lookingLocal = true; drawDialog();
+    try { await Promise.all([lookLocal(), loadOCProviders(true)]); }
+    finally { lookingLocal = false; if (open?.kind === "local") drawDialog(); }
+  },
   "local-add": async (_, b) => { const r = await send("local_add", { project: 0, ...b.dataset, context: +(drafts["d-context"] || 65536),
-    ...(b.dataset.card ? { profile: $(`d-preset-${b.dataset.card}`)?.value, strength: +$(`d-strong-${b.dataset.card}`)?.value || 0 } : {}) }); if (r) toast(`${r.name} is on your team.`); },
+    ...(b.dataset.card ? { profile: $(`d-preset-${b.dataset.card}`)?.value || b.dataset.profile, strength: +$(`d-strong-${b.dataset.card}`)?.value || +b.dataset.strength || 0 } : {}) }); if (r) toast(`${r.name} is on your team.`); },
   "local-forget": async (id) => { const r = await send("local_forget", { address: id }); if (r) { local = r; drawDialog(); } },
-  api: () => { apiState = null; apiTab = "connect"; show("api"); if (!local) lookLocal(); if (!ratings) loadRatings(); loadOCProviders(); },
-  "api-tab": (_, b) => { apiTab = b.dataset.tab || "connect"; if (!ratings) loadRatings(); if (apiTab === "value" && S.openrouter?.on && !offers?.length) loadOffers(); drawDialog(); },
-  "api-pick": (_, b) => { drafts["d-api-target"] = b.dataset.target || "zai"; delete drafts["d-api-account"]; apiState = null; apiTab = "connect"; drawDialog(); },
+  api: () => {
+    apiState = null;
+    const hasAny = (S.custom_apis?.length || 0) + Object.keys(ocProviders || {}).filter((id) => !isLocalOC(id)).length > 0;
+    apiTab = hasAny ? "connected" : "connect";
+    show("api");
+    if (!local) lookLocal();
+    if (!ratings) loadRatings();
+    loadOCProviders();
+  },
+  "api-tab": (_, b) => {
+    apiTab = b.dataset.tab || "connected";
+    const curTarget = String(drafts["d-api-target"] || "");
+    if (apiTab === "connect" && (ocProviders?.[curTarget] || (curTarget.startsWith("custom:") && curTarget !== "custom:new"))) delete drafts["d-api-target"];
+    if (!ratings) loadRatings();
+    if (apiTab === "value" && S.openrouter?.on && !offers?.length) loadOffers();
+    drawDialog();
+  },
+  "oc-reload": (_, b) => { if (b.dataset.target) loadOCProviderModels(b.dataset.target, true); },
+  "api-pick": (_, b) => {
+    const t = b.dataset.target || "zai";
+    if (isLocalOC(t)) return ACTS.local();
+    drafts["d-api-target"] = t;
+    delete drafts["d-api-account"];
+    apiState = null;
+    const isConn = t.startsWith("custom:") ? (S.custom_apis || []).some((x) => `custom:${x.slug}` === t) : !!ocProviders?.[t];
+    apiTab = isConn ? "connected" : "connect";
+    if (isConn) {
+      localStorage[`fold-conn-${t.startsWith("custom:") ? `custom-${t.slice(7)}` : `oc-${t}`}`] = "1";
+      if (!t.startsWith("custom:")) loadOCProviderModels(t);
+    }
+    drawDialog();
+  },
+  "custom-pick": (_, b) => {
+    const flSlug = b.dataset.fl || "", fl = flSlug ? ratings?.free_llm?.[flSlug] : null;
+    const existing = (S.custom_apis || []).find((x) => x.fl_slug === flSlug || x.slug === customSlugOf(flSlug));
+    for (const k of ["d-custom-name", "d-custom-url", "d-custom-key", "d-custom-fl", "d-custom-model", "d-custom-find"]) delete drafts[k];
+    drafts["d-api-target"] = existing ? `custom:${existing.slug}` : "custom:new";
+    drafts["d-custom-fl"] = flSlug;
+    if (!existing && fl) { drafts["d-custom-name"] = fl.name || flSlug; drafts["d-custom-url"] = fl.openai_base_url || ""; }
+    apiState = null;
+    apiTab = existing ? "connected" : "connect";
+    if (existing) localStorage[`fold-conn-custom-${existing.slug}`] = "1";
+    drawDialog();
+    if (flSlug) loadWatchOut(flSlug);
+  },
+  "custom-remove": (_, b) => twice(b, "Press again to remove", async () => {
+    const slug = b.dataset.slug;
+    const r = await send("custom_remove", { slug });
+    if (r) {
+      S.custom_apis = r.providers;
+      delete drafts["d-api-target"];
+      for (const k of ["d-custom-name", "d-custom-url", "d-custom-key", "d-custom-fl", `d-custom-name-${slug}`, `d-custom-url-${slug}`, `d-custom-key-${slug}`, `d-custom-model-${slug}`, `d-custom-find-${slug}`]) delete drafts[k];
+      delete localStorage[`fold-conn-custom-${slug}`];
+      toast("Custom provider removed.");
+      drawDialog();
+    }
+  }),
+  "custom-add": async (_, b) => {
+    const r = await send("custom_add", { project: 0, slug: b.dataset.slug, model: b.dataset.model, strength: +b.dataset.strength || 3, context: +b.dataset.context || 0, cost: b.dataset.cost || "free" });
+    if (r) { toast(`${r.name} is on your team.`); drawDialog(); }
+  },
   "copy-api": () => copy(ocCmd("login", drafts["d-api-target"] || "zai"), "Command copied."),
   "copy-logout": (_, b) => copy(ocCmd("logout", b.dataset.target || drafts["d-api-target"] || "zai"), `Log out command copied. Run it in ${S.windows ? "Command Prompt" : "a terminal"}.`),
   "api-back": () => { apiState = null; drawDialog(); },
   "api-check": async () => {
     const target = drafts["d-api-target"] || "zai";
-    apiState = { checking: true }; drawDialog();
+    apiState = { checking: true, target }; drawDialog();
     if (!ratings) loadRatings();
     if (S.openrouter?.on && !offers?.length) loadOffers();
     const r = await send("opencode_models", { prefix: `${target}/` });
     if (r?.providers) ocProviders = r.providers;
-    apiState = r || { found: false, models: [], error: "Could not check OpenCode's models." };
+    if (r) ocModelsCache[target] = { loading: false, models: r.models || [], error: r.error || "" };
+    apiState = r ? { ...r, target } : { found: false, models: [], target, error: "Could not check OpenCode's models." };
+    if (r?.models?.length) apiTab = "connected";
     drawDialog();
   },
   "api-refresh": async () => { toast("Refreshing model data..."); await loadRatings(true); toast("Model data updated."); },
   "api-add": async (_, b) => {
-    const target = drafts["d-api-target"] || "zai", prov = apiProv(target);
-    const full = b.dataset.model, short = full.replace(new RegExp(`^${target}/`), "");
+    const target = b.dataset.target || drafts["d-api-target"] || "zai", prov = apiProv(target);
+    const full = b.dataset.model, short = full.startsWith(`${target}/`) ? full.slice(target.length + 1) : full;
     const base = short.toLowerCase().split("/").pop().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || target;
     const name = [base, ...Array.from({ length: 98 }, (_, i) => `${base}-${i + 2}`)].find((n) => !S.team.some((a) => a.name === n));
     const cost = b.dataset.cost || apiModelMeta(short, target).cost;
     const strength = +b.dataset.strength || 3, context = +b.dataset.context || 0;
-    const r = await send("add_agent", { project: 0, name, family: guessFamily(full), model: full, account: drafts["d-api-account"] || prov.account, wake: "watcher", strength, cost, ...(context ? { context } : {}) });
+    const r = await send("add_agent", { project: 0, name, family: guessFamily(full), model: full, account: isLocalOC(target) ? "" : prov.account, wake: "watcher", strength, cost, ...(context ? { context } : {}) });
     if (r) { toast(`${r.name} is on your team.`); drawDialog(); }
   },
   hide: (keys) => { localStorage.hidden = JSON.stringify([...hidden(), ...keys.split(" ")]); draw(); },
@@ -1530,12 +1852,15 @@ const ACTS = {
   "agent-log": async (id) => { const r = await send("agent_log", { id: +id }); if (r) { logOpen.clear(); agentLog = r.log; show("log", +id); logEnd(); } },
   openrouter: async () => { show("openrouter"); if (!ratings) loadRatings(); if (S.openrouter.on) loadOffers(); },
   "openrouter-add": async (id) => { const r = await send("openrouter_add", { project: 0, model: id }); if (r) toast(`${r.name} is on your team.`); },
-  "openrouter-forget": async () => { if (await send("openrouter_key", { key: "" })) { offers = null; close(); toast("The key is gone from Swampnet."); } },
+  "openrouter-forget": (_, b) => twice(b, "Press again to remove", async () => { if (await send("openrouter_key", { key: "" })) { offers = null; close(); toast("The key is gone from Swampnet."); } }),
   "aa-save": async () => { const key = ($("d-aakey")?.value ?? drafts["d-aakey"] ?? "").trim(); if (!key) return toast("Paste an API key first."); const r = await send("aa_key", { key }); if (r) { delete drafts["d-aakey"]; ratings = r; toast("Artificial Analysis key saved."); drawDialog(); } },
-  "aa-forget": async () => { const r = await send("aa_key", { key: "" }); if (r) { ratings = r; toast("Artificial Analysis key removed."); drawDialog(); } },
+  "aa-forget": (_, b) => twice(b, "Press again to remove", async () => { const r = await send("aa_key", { key: "" }); if (r) { ratings = r; toast("Artificial Analysis key removed."); drawDialog(); } }),
   "get-window": () => send("get_window"),
   "open-window": () => send("open_window"),
   "use-browser": () => send("use_browser"),
+  "win-min": () => window.pywebview?.api?.minimize?.(),
+  "win-max": async () => { if (!window.pywebview?.api?.toggle_maximize) return; winMaxed = !!(await window.pywebview.api.toggle_maximize()); drawTop(); },
+  "win-close": () => window.pywebview?.api?.close?.(),
   "remote-off": async () => { if (await send("set_remote", { on: false })) { toast("Other devices can no longer connect."); close(); } },
   agent: (id) => { show("agent", +id); needOffers(byId(+id)); }, task: (id) => show("task", +id),
   copy: (id) => startText(byId(+id)),
@@ -1560,6 +1885,9 @@ const ACTS = {
   "fold-projects": () => { localStorage["fold-projects"] = folded("projects") ? "0" : "1"; draw(); },
   "fold-agents": () => { localStorage["fold-agents"] = folded("agents") ? "0" : "1"; draw(); },
   "settings-tab": (id) => { settingsTab = id; if (id === "scores" && !ratings) loadRatings(); drawDialog(); },
+  "set-theme": (id) => { localStorage.theme = id; applyTheme(); drawDialog(); },
+  "set-mode": (id) => { localStorage.colorMode = id; applyTheme(); drawDialog(); },
+  "set-accents": (id) => { localStorage.accentMode = id; applyTheme(); drawDialog(); },
   mode: (id, b) => {
     const auto = !!id, go = async () => { if (auto !== !!S.project.auto && await send("update_project", { project: current, auto })) toast(auto ? "Swampnet starts the agents now." : "You start the agents yourself now."); };
     return !auto && S.agents.some((a) => itself(a) && a.state === "working") ? twice(b, "Ends running agents. Sure?", go) : go();
@@ -1682,6 +2010,22 @@ const FORMS = {
   settings: async (d) => { if (d.preferences.trim() !== S.preferences && !await send("preferences", { text: d.preferences })) return; close(); },
   remote: async (d, f) => { const r = await send("set_remote", { ...d, agents: f.agents.checked, on: true }); if (r) { delete drafts["d-password"]; $("dialog-body")._html = null; S.remote = r; drawDialog(); if (r.url) toast("Other devices can connect now."); } },
   openrouter: async (d) => { if (await send("openrouter_key", { key: d.key })) { delete drafts["d-orkey"]; S.openrouter.on = true; drawDialog(); loadOffers(); } },
+  "custom-api": async (d) => {
+    const r = await send("custom_save", { name: d.name, base_url: d.base_url, key: d.key, slug: d.slug, fl_slug: d.fl_slug });
+    if (r) {
+      S.custom_apis = r.providers;
+      drafts["d-api-target"] = `custom:${r.slug}`;
+      for (const k of ["d-custom-name", "d-custom-url", "d-custom-key", "d-custom-fl", `d-custom-name-${r.slug}`, `d-custom-url-${r.slug}`, `d-custom-key-${r.slug}`]) delete drafts[k];
+      localStorage[`fold-conn-custom-${r.slug}`] = "1";
+      apiTab = "connected";
+      toast("Custom provider saved. Now pick models to add.");
+      drawDialog();
+    }
+  },
+  "custom-model": async (d) => {
+    const r = await send("custom_add", { project: 0, slug: d.slug, model: d.model, strength: 3, context: 0, cost: /:free$/i.test(d.model) ? "free" : "low" });
+    if (r) { delete drafts[`d-custom-model-${d.slug}`]; toast(`${r.name} is on your team.`); drawDialog(); }
+  },
   "add-agent": async (d) => {
     const r = await send("add_agent", { ...d, project: 0 });
     if (!r) return;
@@ -1839,6 +2183,12 @@ $("side-split").addEventListener("keydown", (e) => {
 });
 drawSideSplit();
 
+$("agents").addEventListener("toggle", (e) => {
+  const el = e.target;
+  if (!el.matches?.(".agent-err")) return;
+  const id = Number(el.dataset.errId);
+  if (el.open) errOpen.add(id); else errOpen.delete(id);
+}, true);
 $("feed").addEventListener("toggle", (e) => {
   const el = e.target;
   if (!el.matches?.(".msg-fold")) return;
@@ -1856,7 +2206,21 @@ document.addEventListener("click", (e) => {
   e.preventDefault();
   send("open_url", { url: href });
 });
-document.addEventListener("toggle", (e) => { const k = e.target.dataset?.fold; if (k) localStorage[`fold-${k}`] = e.target.open ? "1" : "0"; }, true);
+document.addEventListener("toggle", (e) => {
+  const k = e.target.dataset?.fold;
+  if (k) {
+    const nextVal = e.target.open ? "1" : "0";
+    const changed = localStorage[`fold-${k}`] !== nextVal;
+    localStorage[`fold-${k}`] = nextVal;
+    if (changed && k.startsWith("conn-") && open?.kind === "api" && apiTab === "connected") {
+      if (e.target.open && e.target.dataset?.ocFold && !ocModelsCache[e.target.dataset.ocFold]) loadOCProviderModels(e.target.dataset.ocFold);
+      else drawDialog();
+    } else if (changed && k.startsWith("local-oc-") && open?.kind === "local") {
+      if (e.target.open && e.target.dataset?.ocFold && !ocModelsCache[e.target.dataset.ocFold]) loadOCProviderModels(e.target.dataset.ocFold);
+      else drawDialog();
+    }
+  }
+}, true);
 document.addEventListener("submit", (e) => {
   e.preventDefault();
   if (e.target.id === "composer") return speak();
@@ -1867,15 +2231,16 @@ document.addEventListener("input", (e) => {
   if (k) drafts[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
   if (k === "d-rateby") localStorage.rateBy = drafts[k];
   if (k === "d-sort") localStorage.orSort = drafts[k];
-  if (k === "d-api-sort") localStorage.apiSort = drafts[k];
+  if (k === "d-api-sort" || /^d-oc-sort-/.test(k || "")) localStorage.apiSort = drafts[k];
+  if (/^d-custom-sort-/.test(k || "")) localStorage.customSort = drafts[k];
   if (k === "d-bf-sort") localStorage.bfSort = drafts[k];
   if (k === "d-bv-sort") localStorage.bvSort = drafts[k];
-  if (k === "d-find" || k === "d-onlyfree" || k === "d-level" || k === "d-sort" || k === "d-rateby" || k === "d-api-find" || k === "d-api-onlyfree" || k === "d-api-level" || k === "d-api-sort" || k === "d-bf-find" || k === "d-bf-nocard" || k === "d-bf-opencode" || k === "d-bf-sort" || k === "d-bv-find" || k === "d-bv-min" || k === "d-bv-max" || k === "d-bv-sort") drawDialog();
+  if (k === "d-find" || k === "d-onlyfree" || k === "d-level" || k === "d-sort" || k === "d-rateby" || k === "d-api-find" || k === "d-api-onlyfree" || k === "d-api-level" || k === "d-api-sort" || k === "d-bf-find" || k === "d-bf-nocard" || k === "d-bf-opencode" || k === "d-bf-sort" || k === "d-bv-find" || k === "d-bv-min" || k === "d-bv-max" || k === "d-bv-sort" || /^d-(oc-(find|sort|free)|loc-find|custom-(find|sort))-/.test(k || "")) drawDialog();
 });
 document.addEventListener("change", (e) => {
   const x = e.target;
   if (x.id === "quiet") return drawFeed();
-  if (x.dataset?.draft === "d-api-target") { drafts["d-api-target"] = x.value; delete drafts["d-api-account"]; apiState = null; return drawDialog(); }
+  if (x.dataset?.draft === "d-api-target") { drafts["d-api-target"] = x.value; delete drafts["d-api-account"]; for (const k of ["d-custom-name", "d-custom-url", "d-custom-key", "d-custom-fl", "d-custom-model"]) delete drafts[k]; apiState = null; return drawDialog(); }
   if ("prefer" in x.dataset) return send("update_project", { project: current, prefer: x.value }).then((r) => r && toast("Tasks that haven't started may move to other agents."));
   if (x.id === "or-daily") return send("openrouter_daily", { daily: x.value });
   if (x.id === "d-model" && offerOf(x.value)) {      // what goes with the model that was picked
@@ -1916,9 +2281,37 @@ async function lookLocal() {
   if (r) local = r;
   if (open) drawDialog();
 }
-async function loadOCProviders() {
+function cacheAllOCModels(allModels, providers) {
+  const byProv = {};
+  for (const id of Object.keys(providers || {})) byProv[id] = [];
+  for (const full of (allModels || [])) {
+    const i = full.indexOf("/");
+    if (i > 0) (byProv[full.slice(0, i)] ||= []).push(full);
+  }
+  for (const [id, list] of Object.entries(byProv)) {
+    ocModelsCache[id] = { loading: false, models: list, error: "" };
+  }
+}
+async function loadOCProviderModels(id, force = false) {
+  if (!id || (!force && ocModelsCache[id])) return;
+  ocModelsCache[id] = { loading: true, models: [] };
+  if ((open?.kind === "api" && apiTab === "connected") || open?.kind === "local") drawDialog();
+  const r = await send("opencode_models", { prefix: `${id}/` });
+  if (r?.providers) ocProviders = r.providers;
+  ocModelsCache[id] = r ? { loading: false, models: r.models || [], error: r.error || "" } : { loading: false, models: [], error: "Could not load models." };
+  if ((open?.kind === "api" && apiTab === "connected") || open?.kind === "local") drawDialog();
+}
+async function loadOCProviders(force = false) {
+  if (!force && ocProviders) return;
   const r = await send("opencode_models", { prefix: "" });
-  if (r?.providers) { ocProviders = r.providers; if (open?.kind === "api") drawDialog(); }
+  if (r?.providers) {
+    const cloudKeys = (obj) => Object.keys(obj || {}).filter((id) => !isLocalOC(id));
+    const hadAny = cloudKeys(ocProviders).length > 0 || (S.custom_apis?.length || 0) > 0;
+    ocProviders = r.providers;
+    cacheAllOCModels(r.models, r.providers);
+    if (open?.kind === "api" && !hadAny && cloudKeys(ocProviders).length && apiTab === "connect" && !drafts["d-api-target"]) apiTab = "connected";
+    if (open?.kind === "api" || open?.kind === "local") drawDialog();
+  }
 }
 async function loadRatings(refresh = false) {
   const r = await send("model_ratings", refresh ? { refresh: true } : {});
@@ -2024,4 +2417,81 @@ setInterval(async () => {
   agentLog = r.log;
   drawDialog();
 }, 2000);
+function wireOwnWindow() {
+  if (WINDOW !== "own") return;
+  const top = $("top");
+  let drag = null;
+  const stopDrag = () => {
+    if (!drag) return;
+    drag.done = true;
+    if (drag.raf) cancelAnimationFrame(drag.raf);
+    drag = null;
+  };
+  top.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || winMaxed || !document.body.classList.contains("own-win") || !window.pywebview?.api?.get_rect || !window.pywebview?.api?.set_pos) return;
+    if (e.target.closest("button, a, input, select, textarea, .tabs, .stages, .win-controls")) return;
+    e.preventDefault();
+    try { top.setPointerCapture(e.pointerId); } catch {}
+    const cur = { sx: e.screenX, sy: e.screenY, active: false, done: false, start: null, raf: 0, last: null };
+    drag = cur;
+    Promise.resolve(window.pywebview.api.get_rect()).then((rect) => {
+      if (drag === cur && !cur.done && rect) cur.start = rect;
+    }).catch(() => {});
+  });
+  top.addEventListener("pointermove", (e) => {
+    const cur = drag;
+    if (!cur || cur.done || winMaxed) return;
+    if (!cur.active) {
+      if (Math.hypot(e.screenX - cur.sx, e.screenY - cur.sy) < 3) return;
+      cur.active = true;
+    }
+    if (!cur.start) return;
+    const dpr = window.devicePixelRatio || 1;
+    cur.last = [Math.round(cur.start.x + (e.screenX - cur.sx) * dpr), Math.round(cur.start.y + (e.screenY - cur.sy) * dpr)];
+    if (!cur.raf) cur.raf = requestAnimationFrame(() => {
+      cur.raf = 0;
+      if (!cur.done && cur.last) window.pywebview.api.set_pos(...cur.last);
+    });
+  });
+  top.addEventListener("pointerup", stopDrag);
+  top.addEventListener("pointercancel", stopDrag);
+  top.addEventListener("lostpointercapture", stopDrag);
+  top.addEventListener("dblclick", (e) => {
+    if (!document.body.classList.contains("own-win") || e.target.closest("button, a, input, select, textarea, .tabs, .stages, .win-controls")) return;
+    ACTS["win-max"]();
+  });
+  for (const edge of ["n", "s", "w", "e", "nw", "ne", "sw", "se"]) {
+    const el = document.createElement("div");
+    el.className = `win-edge win-${edge}`;
+    el.addEventListener("pointerdown", async (ev) => {
+      if (ev.button !== 0 || winMaxed || !window.pywebview?.api?.get_rect) return;
+      ev.preventDefault();
+      try { el.setPointerCapture(ev.pointerId); } catch {}
+      let done = false, raf = 0, last = null;
+      const sx = ev.screenX, sy = ev.screenY;
+      let start = null;
+      const stop = () => { done = true; if (raf) { cancelAnimationFrame(raf); raf = 0; } el.removeEventListener("pointermove", move); el.removeEventListener("pointerup", stop); el.removeEventListener("pointercancel", stop); };
+      const move = (m) => {
+        if (done || !start) return;
+        const dpr = window.devicePixelRatio || 1;
+        const dx = (m.screenX - sx) * dpr, dy = (m.screenY - sy) * dpr;
+        let { x, y, w, h } = start;
+        if (edge.includes("e")) w = Math.max(420 * dpr, start.w + dx);
+        if (edge.includes("s")) h = Math.max(480 * dpr, start.h + dy);
+        if (edge.includes("w")) { const nw = Math.max(420 * dpr, start.w - dx); x = start.x + (start.w - nw); w = nw; }
+        if (edge.includes("n")) { const nh = Math.max(480 * dpr, start.h - dy); y = start.y + (start.h - nh); h = nh; }
+        last = [Math.round(x), Math.round(y), Math.round(w), Math.round(h)];
+        if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (!done && last) window.pywebview.api.set_rect(...last); });
+      };
+      el.addEventListener("pointermove", move);
+      el.addEventListener("pointerup", stop, { once: true });
+      el.addEventListener("pointercancel", stop, { once: true });
+      el.addEventListener("lostpointercapture", stop, { once: true });
+      start = await Promise.resolve(window.pywebview.api.get_rect()).catch(() => null);
+      if (done || !start) stop();
+    });
+    document.body.append(el);
+  }
+}
+wireOwnWindow();
 listen();
