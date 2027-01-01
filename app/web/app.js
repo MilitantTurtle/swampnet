@@ -22,7 +22,7 @@ let stash = null;                // a half-filled New project form, while the te
 let agentLog = "";
 const logOpen = new Set();       // which collapsible thinking/message sections are open in the log viewer
 const feedOpen = new Set();      // which long agent-log messages are expanded in Conversation
-let settingsTab = "project";
+let settingsTab = "team", addStep = "pick", addApp = "claude";
 let side = localStorage.side ? localStorage.side === "1" : innerWidth > 1080;      // is the left column open
 let mateBack = "team";           // where the page of someone on the team goes back to
 let offers = null;               // the models OpenRouter offers
@@ -652,10 +652,38 @@ function pickChoices() {
 const aboutMate = (m) => [esc(modelName(m)), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : "on this computer"].filter(Boolean).join(", ");
 const whereField = (m) => S.remote ? field("Where it runs", `<select name="elsewhere" ${draftAttr("d-elsewhere")}>${options([["", "On this computer"], ["1", "On another computer, with the account that is signed in there"]], m?.machine ? "1" : "")}</select>`) : "";
 const wakeChoice = (a) => a ? (a.wake_mode || a.wake) : "follow";
-const teamList = () => `<div class="offers">${S.team.map((m) => `<div class="offer" style="${color(m.family)}"><div>${who(m)}<div class="small muted">${aboutMate(m)}</div></div>
-      <div class="row"><select data-mate-wake="${m.id}" id="wake-${m.id}" aria-label="How ${esc(m.name)} starts">${options([["follow", "Follow setting"], ["watcher", "Always auto"], ["self", "Always paste"]], wakeChoice(m))}</select>
-      ${m.machine && !m.connected ? `<button type="button" data-act="mate" data-id="${m.id}">Set it up</button>` : ""}<button type="button" data-act="mate" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button></div></div>`).join("") || "<p>Nobody yet.</p>"}</div>
+const modelSource = (m) => {
+  if (m.machine) return "Other computers";
+  const mod = String(m.model || "");
+  if (mod.startsWith("openrouter/")) return "OpenRouter";
+  if (m.runs_on === "launchpad") return "Local (Launchpad)";
+  if (m.runs_on) return "Local server";
+  if (mod.includes("/")) {
+    const pref = mod.split("/")[0].toLowerCase();
+    const hit = API_PROVIDERS.find((p) => p.id === pref);
+    return hit ? hit.account || hit.label : pref;
+  }
+  return "Apps on this computer";
+};
+const sourceOrder = (k) => k === "Apps on this computer" ? 0 : k === "OpenRouter" ? 1 : k === "Local (Launchpad)" ? 3 : k === "Local server" ? 4 : k === "Other computers" ? 5 : 2;
+const teamRow = (m) => `<div class="offer team-row" style="${color(m.family)}"><div class="team-info">${who(m)}<div class="small muted">${[esc(modelName(m)), account(m) ? `account ${esc(account(m).name)}` : "", m.machine ? (m.connected ? `on ${esc(m.machine)}, connected` : `on ${esc(m.machine)}, not connected`) : ""].filter(Boolean).join(", ")}</div></div>
+      <div class="team-acts"><select class="team-wake" data-mate-wake="${m.id}" id="wake-${m.id}" aria-label="How ${esc(m.name)} starts">${options([["follow", "Follow setting"], ["watcher", "Always auto"], ["self", "Always paste"]], wakeChoice(m))}</select>
+      ${m.machine && !m.connected ? `<button type="button" data-act="mate" data-id="${m.id}">Set it up</button>` : ""}<button type="button" data-act="mate" data-id="${m.id}" aria-label="Edit ${esc(m.name)}">Edit</button></div></div>`;
+const teamList = (flat = false) => {
+  const groups = new Map();
+  for (const m of S.team) {
+    const src = modelSource(m);
+    if (!groups.has(src)) groups.set(src, []);
+    groups.get(src).push(m);
+  }
+  const ordered = [...groups.entries()].sort((a, b) => sourceOrder(a[0]) - sourceOrder(b[0]) || a[0].localeCompare(b[0]));
+  const body = ordered.map(([src, items]) => {
+    const key = `team-${src.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+    return `<details class="group-fold team-group" data-fold="${key}"${folded(key) ? " open" : ""}><summary><h3 class="team-group-head">${esc(src)} <span class="small muted">${items.length}</span></h3></summary><div class="team-group-body">${items.map(teamRow).join("")}</div></details>`;
+  }).join("") || "<p>No models added yet.</p>";
+  return `<div class="${flat ? "team-list" : "offers team-list"}">${body}</div>
     ${S.team.some((m) => m.family === "gemini" && m.wake === "watcher") ? `<p class="small muted">${AGY} To be on the safe side, choose "Always paste".</p>` : ""}`;
+};
 const HOW = [["follow", "Follow project setting"], ["watcher", "Always auto, Swampnet starts it"], ["self", "Always paste into its app"]];
 const AGY = "Antigravity starts through its command line, agy. Google's FAQ allows starting it from another tool, but forum replies in November 2026 said personal plans don't support that, and breaking Google's terms can get Antigravity access suspended.";
 
@@ -969,6 +997,30 @@ const folderField = (id, name, label, value, example) => `<div class="field"><la
 const rulesField = (p, id = "d-rules") => `${p.guides.map((g) => `<details><summary>Rules from ${esc(g.name)}</summary><pre tabindex="0"><span>${esc(g.rules)}</span></pre></details>`).join("")}
   ${field("Rules for every agent", `<textarea name="rules" ${draftAttr(id)} rows="4" maxlength="4000" placeholder="One on each line">${esc(p.rules)}</textarea>`, `Every agent gets these word for word with each task and review.${p.guides.length ? " To change the ones from a file, edit that file." : ""}`)}`;
 
+const APP_PRESETS = {
+  claude: { label: "Claude Code", base: "claude", family: "claude", strength: 5, cost: "high", account: "Claude", wake: "follow", modelHint: "Opus, Sonnet, Haiku..." },
+  gemini: { label: "Antigravity", base: "antigravity", family: "gemini", strength: 4, cost: "medium", account: "Google", wake: "self", modelHint: "Gemini, Sonnet, Opus..." },
+  other: { label: "Other (paste only)", base: "agent", family: "other", strength: 3, cost: "medium", account: "", wake: "self", modelHint: "Model name" },
+};
+const nextFreeName = (base) => {
+  const used = new Set(S.team.map((m) => m.name.toLowerCase()));
+  if (!used.has(base)) return base;
+  for (let i = 2; i < 100; i++) if (!used.has(`${base}-${i}`)) return `${base}-${i}`;
+  return base;
+};
+const applyAppPreset = (k) => {
+  addApp = APP_PRESETS[k] ? k : "claude";
+  const p = APP_PRESETS[addApp];
+  drafts["d-name"] = nextFreeName(p.base);
+  drafts["d-family"] = p.family;
+  drafts["d-strength"] = String(p.strength);
+  drafts["d-cost"] = p.cost;
+  drafts["d-account"] = p.account;
+  drafts["d-wake"] = p.wake;
+  drafts["d-model"] = "";
+  drafts["d-skills"] = "";
+};
+
 const DIALOGS = {
   "new-project": () => `<form data-form="new-project" class="stack"><h2>New project</h2>
     ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus>`)}
@@ -982,11 +1034,10 @@ const DIALOGS = {
     <label class="check"><input type="checkbox" name="ask_usage" ${draftAttr("d-askusage")}> Ask each agent how much usage it has left when it joins</label>
     ${closeRow('<button class="primary">Create project</button>')}</form>`,
 
-  settings: () => {
-    const p = S.project, tabs = [["project", "This project"], ["team", "Team"], ["scores", "Model scores"], ["prefs", "Preferences"], ...(S.window ? [["window", "Window"]] : []), ...(S.remote ? [["devices", "Other devices"]] : [])];
-    const page = (k, html) => `<section${settingsTab === k ? "" : " hidden"}>${html}</section>`;
-    return `<form data-form="settings" class="settings"><nav class="set-tabs" aria-label="Settings">${tabs.map(([k, l]) => `<button type="button" data-act="settings-tab" data-id="${k}" aria-pressed="${settingsTab === k}">${l}</button>`).join("")}</nav>
-    <div class="set-pages">${page("project", `<div><h2>${esc(p.name)}</h2><p class="muted text">${esc(p.folder)}</p></div>
+  "project-settings": () => {
+    const p = S.project;
+    if (!p) return "";
+    return `<form data-form="project-settings" class="stack"><div><h2>${esc(p.name)}</h2><p class="muted text">${esc(p.folder)}</p></div>
       ${fold("s-basics", "Name and lead", field("Name", `<input name="name" ${draftAttr("d-name")} value="${esc(p.name)}">`) +
         field("Lead", `<select name="lead_id" ${draftAttr("d-lead")}>${options([["", `Let Swampnet choose${p.suggested_lead ? ` (suggests ${p.suggested_lead.name}${p.suggested_lead.why ? `: ${p.suggested_lead.why}` : ""})` : ""}`], ...S.agents.map((a) => [a.id, a.name])], p.lead_by_you === 0 ? "" : p.lead_id)}</select>`, "The lead turns the suggestions into one plan. Suggestions use strength, usage limits, and cached benchmark scores.") + planning())}
       ${fold("s-start", "How the agents start", `<label class="check"><input type="checkbox" name="auto" ${draftAttr("d-auto")}${p.auto ? " checked" : ""}> Automatic mode: Swampnet starts the agents by itself when there's work, with nothing to paste</label>
@@ -1007,13 +1058,20 @@ const DIALOGS = {
         SHARE.map(([k, l, note]) => `<div><label class="check"><input type="checkbox" name="share" value="${k}" ${draftAttr(`d-share-${k}`)}${(p.share || "").split(" ").includes(k) ? " checked" : ""}> ${l}</label><p class="small muted">${note}</p></div>`).join("") +
         `<p class="small muted">When you untick one, its copies are deleted there at the next update, except files that were changed there.</p>`)}
       ${fold("s-handover", "Handover", `<label class="check"><input type="checkbox" name="handover" ${draftAttr("d-handover")}${p.handover ? " checked" : ""}> Write HANDOVER.md when the project is finished or an agent reaches its usage limit</label>
-        <div><button type="button" data-act="handover">Write it now</button></div>`)}`)}
-    ${page("team", `<h2>Your team</h2><p class="muted">For every project. Changes here apply at once.</p>${teamList()}<div class="row"><button type="button" data-act="add-mate">Add another agent or account</button><button type="button" class="plain" data-act="setup">Setup steps</button></div>`)}
+        <div><button type="button" data-act="handover">Write it now</button></div>`)}
+      ${closeRow('<button class="primary">Save</button>')}</form>`;
+  },
+
+  settings: () => {
+    const tabs = [["team", "Added models"], ["scores", "Model scores"], ["prefs", "Preferences"], ...(S.window ? [["window", "Window"]] : []), ...(S.remote ? [["devices", "Other devices"]] : [])];
+    const page = (k, html) => `<section${settingsTab === k ? "" : " hidden"}>${html}</section>`;
+    return `<form data-form="settings" class="settings"><nav class="set-tabs" aria-label="Settings">${tabs.map(([k, l]) => `<button type="button" data-act="settings-tab" data-id="${k}" aria-pressed="${settingsTab === k}">${l}</button>`).join("")}</nav>
+    <div class="set-pages">${page("team", `<h2>Added models</h2><p class="muted">For every project, grouped by where each model comes from. Changes here apply at once.</p>${teamList(true)}<div class="row"><button type="button" data-act="add-mate">Add a model or account</button><button type="button" class="plain" data-act="setup">Setup steps</button></div>`)}
     ${page("scores", aaKeyBox())}
     ${page("prefs", `<h2>What you prefer</h2>${field("In every project", `<textarea name="preferences" ${draftAttr("d-prefs")} rows="14" placeholder="Simple over clever. Works offline. Ask me before adding a paid service.">${esc(S.preferences)}</textarea>`, "Agents read this before they suggest, plan or vote. Keep it short.")}`)}
     ${S.window ? page("window", `<h2>Window</h2>${windowRow(S.window)}`) : ""}
     ${S.remote ? page("devices", `<h2>Other devices</h2><p>${S.remote.url ? `On, at <code>${esc(S.remote.url)}</code>` : S.remote.problem ? esc(S.remote.problem) : "Off"}</p><p class="muted">Open Swampnet on your phone, or let agents on another computer join.</p><div><button type="button" data-act="remote">${S.remote.url ? "Change..." : "Set it up..."}</button></div>`) : ""}</div>
-    <div class="row set-foot">${["project", "prefs"].includes(settingsTab) ? '<button class="primary">Save</button>' : ""}<button type="button" class="plain" data-act="close">Close</button></div></form>`; },
+    <div class="row set-foot">${["prefs"].includes(settingsTab) ? '<button class="primary">Save</button>' : ""}<button type="button" class="plain" data-act="close">Close</button></div></form>`; },
 
   remote: () => { const r = S.remote; return r && `<form data-form="remote" class="stack"><h2>Open from other devices</h2>
     <p>Lets your phone or another computer reach this page. Anyone who gets in can direct agents that run code on this computer, so use a private network such as ZeroTier and a strong password.</p>
@@ -1040,9 +1098,9 @@ const DIALOGS = {
     <p class="small muted">Next you pick the models, and see how each agent starts. You can add a second account or another computer there too.</p>
     <div class="row"><button class="primary">Next</button><button type="button" class="plain" data-act="close">Not now</button></div></form>`,
 
-  team: () => `<div class="stack"><h2>Your team</h2><p class="muted">Pick from these for each project. Changes here count in the projects they are on.</p>
+  team: () => `<div class="stack"><h2>Added models</h2><p class="muted">Pick from these for each project, grouped by source. Changes here apply to the projects they are on.</p>
     ${teamList()}
-    <div class="row"><button class="primary" data-act="next">Done</button><button data-act="add-mate">Add another agent or account</button><button class="plain" data-act="setup">Setup steps</button></div></div>`,
+    <div class="row"><button class="primary" data-act="next">Done</button><button data-act="add-mate">Add a model or account</button><button class="plain" data-act="setup">Setup steps</button></div></div>`,
 
   pick: () => { const here = S.agents.map((a) => a.name), left = S.team.filter((m) => !here.includes(m.name)); return `<div class="stack"><h2>Add to ${esc(S.project.name)}</h2>
     ${left.length ? '<p class="small muted">Edit changes an agent for every project. To change it only here, add it and press Edit on its card.</p>' : ""}
@@ -1058,10 +1116,37 @@ const DIALOGS = {
     ${padOf(m) ? field("Launchpad preset", `<select name="preset" ${draftAttr("d-preset")}>${presetOptions(padOf(m), m.profile)}</select>`, presetWhy(padOf(m))) : ""}${agentFields(m)}${whereField(m)}
     <p class="small muted">This is for your team, so it counts in every project. To change it for one project only, press Edit on its card there.</p><div class="row"><button class="primary">Save</button><button type="button" class="plain" data-act="${mateBack}">Back</button><button type="button" class="plain danger" data-act="remove-mate" data-id="${id}" style="margin-left:auto">Remove from the team</button></div></form>`; },
 
-  "add-agent": () => `<form data-form="add-agent" class="stack"><h2>Add to your team</h2>${S.openrouter ? '<div class="row"><button type="button" data-act="local">A model on this computer...</button><button type="button" data-act="openrouter">One from OpenRouter...</button><button type="button" data-act="api">Add an API...</button></div><p class="small muted">Or fill this in for Claude Code, Antigravity and others, also for a second account.</p>' : ""}
-    ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus placeholder="gemini-2">`, "Letters, numbers and dashes.")}${agentFields()}
-    ${whereField()}
-    <div class="row"><button class="primary">Add agent</button><button type="button" class="plain" data-act="next">Cancel</button></div></form>`,
+  "add-agent": () => {
+    if (addStep === "pick" && S.openrouter) {
+      return `<div class="stack"><h2>Add a model or app</h2>
+        <p class="muted">Choose where this agent runs.</p>
+        <div class="wiz-grid">
+          <button type="button" class="wiz-card" data-act="add-app-step"><strong>An app on this computer</strong><span class="small muted">Claude Code, Antigravity, or paste into any app</span></button>
+          <button type="button" class="wiz-card" data-act="openrouter"><strong>OpenRouter</strong><span class="small muted">Free and cheap models with daily spend limits</span></button>
+          <button type="button" class="wiz-card" data-act="api"><strong>An API / free tier (BYOK)</strong><span class="small muted">Z.AI, Google AI Studio, Groq, NVIDIA NIM &amp; more via OpenCode</span></button>
+          <button type="button" class="wiz-card" data-act="local"><strong>A local model</strong><span class="small muted">Local Model Launchpad, Ollama, or LM Studio</span></button>
+        </div>
+        <div class="row"><button type="button" class="plain" data-act="next">Cancel</button></div></div>`;
+    }
+    const p = APP_PRESETS[addApp] || APP_PRESETS.claude;
+    const fam = drafts["d-family"] ?? p.family;
+    const nameVal = drafts["d-name"] ?? nextFreeName(p.base);
+    return `<form data-form="add-agent" class="stack"><h2>Add an app</h2>
+      <div class="wiz-pills" role="group" aria-label="App">${Object.entries(APP_PRESETS).map(([k, x]) => `<button type="button" data-act="add-preset" data-id="${k}" aria-pressed="${addApp === k}">${esc(x.label)}</button>`).join("")}</div>
+      <div class="two">${field("Name", `<input name="name" ${draftAttr("d-name")} value="${esc(nameVal)}" required autofocus>`)}
+        ${field("Model (optional)", `<input name="model" ${draftAttr("d-model")} value="${esc(drafts["d-model"] || "")}" placeholder="${esc(p.modelHint)}">`)}</div>
+      <div class="two">${field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(HOW, drafts["d-wake"] ?? p.wake)}</select>`)}
+        ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(drafts["d-account"] ?? p.account)}" placeholder="Any name" autocomplete="off">`, "Same name shares usage.")}</div>
+      ${fam === "gemini" ? `<p class="small muted">${AGY}</p>` : addApp === "other" ? `<p class="small muted">Paste the start message into any app with a terminal. Auto-start supports Claude Code, Antigravity, and OpenCode (plus custom CLIs via <code>watch --run</code>).</p>` : ""}
+      <details class="group-fold"><summary><h3>More options</h3></summary><div class="stack">
+        <div class="three">${field("Model family", `<select name="family" ${draftAttr("d-family")}>${options(Object.entries(NAMES).filter(([k]) => k !== "you"), fam)}</select>`)}
+          ${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, drafts["d-strength"] ?? p.strength)}</select>`)}
+          ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), drafts["d-cost"] ?? p.cost)}</select>`)}</div>
+        ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(drafts["d-skills"] || "")}" placeholder="${esc(S.usual[fam] || "Nothing special")}">`, "Comma-separated, empty for defaults, or none.")}
+        ${whereField()}
+      </div></details>
+      <div class="row"><button class="primary">Add agent</button>${S.openrouter ? '<button type="button" class="plain" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Cancel</button></div></form>`;
+  },
 
   planners: () => `<form data-form="planners" class="stack"><h2>Who plans</h2>
     <p>These agents suggest how to do the work and check the plan. The others only build and review, which saves time and usage.</p>
@@ -1365,6 +1450,12 @@ const ACTS = {
   "project-menu": (id, b) => { const r = b.getBoundingClientRect(); projectMenu(+id, r.left, r.bottom + 4); },
   planners: () => show("planners"),
   "planners-auto": async () => { if (await send("update_project", { project: current, planners: [] })) close(); },
+  "project-settings": async (id) => {
+    $("menu").hidePopover();
+    const pid = +id;
+    if (pid !== current) { tab = "project"; choose(pid); await heard(() => S.project?.id === pid); }
+    if (S.project?.id === pid) show("project-settings");
+  },
   rename: (id) => { $("menu").hidePopover(); show("rename", +id); },
   archive: async (id) => {
     $("menu").hidePopover();
@@ -1383,10 +1474,13 @@ const ACTS = {
   "change-team": () => { stash = Object.fromEntries(Object.entries(drafts).filter(([k]) => k.startsWith("d-"))); next = ["new-project"]; show("team"); },
   setup: () => { next = next.filter((k) => k === "new-project"); show("setup"); if (S.openrouter) lookLocal(); },
   team: () => { next = next.filter((k) => k !== "team"); show("team"); }, pick: () => show("pick"), mate: (id, b) => { mateBack = b?.dataset.back || "team"; show("mate", +id); needOffers(mate(+id)); if (mate(+id)?.runs_on === "launchpad" && !local && S.openrouter) lookLocal(); },
-  "add-mate": (id) => { next = [id || "team", ...next]; show("add-agent"); },
+  "add-mate": (id) => { next = [id || "team", ...next]; addStep = S.openrouter ? "pick" : "app"; show("add-agent"); applyAppPreset("claude"); drawDialog(); },
+  "add-app-step": () => { addStep = "app"; applyAppPreset(addApp); drawDialog(); },
+  "add-back": () => { addStep = "pick"; drawDialog(); },
+  "add-preset": (id) => { applyAppPreset(id); drawDialog(); },
   "pick-one": async (id) => { const m = mate(+id); if (await send("pick", { project: current, members: [m.id], folders: { [id]: drafts[`d-there-${id}`] || "" } })) toast(`${m.name} is on this project.`); },
   "remove-mate": (id, b) => twice(b, "Press again to remove", async () => { if (await send("remove_agent", { id: +id })) show("team"); }),
-  settings: () => { settingsTab = "project"; show("settings"); }, "add-agent": () => { next = ["team"]; show("add-agent"); }, "add-task": () => show("add-task"),
+  settings: () => { settingsTab = "team"; show("settings"); }, "add-agent": () => { next = ["team"]; addStep = S.openrouter ? "pick" : "app"; show("add-agent"); applyAppPreset("claude"); drawDialog(); }, "add-task": () => show("add-task"),
   remote: async () => { const r = await send("remote_choices"); if (!r) return; if (!r.addresses.length) return toast("This computer isn't on a network right now."); addresses = r.addresses; show("remote"); },
   model: async (id) => { models = await send("model_choices", { agent: +id }); if (models) show("model", +id); },
   "model-save": async (_, b) => { if (await send("model_save", { ...modelFields(b.form), agent: +b.form.dataset.id })) { toast("Saved."); close(); } },
@@ -1521,7 +1615,7 @@ const bytes = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n >= 1e6 ? `${Mat
 function projectMenu(id, x, y) {
   const p = S.projects.find((q) => q.id === id), m = $("menu");
   if (!p) return;
-  m.innerHTML = [["rename", "Rename"], ["archive", p.archived ? "Restore" : "Archive"], ["delete-project", "Delete..."]]
+  m.innerHTML = [["project-settings", "Settings..."], ["rename", "Rename"], ["archive", p.archived ? "Restore" : "Archive"], ["delete-project", "Delete..."]]
     .map(([k, l]) => `<button role="menuitem" class="plain${k === "delete-project" ? " danger" : ""}" data-act="${k}" data-id="${id}">${l}</button>`).join("");
   m.showPopover();
   m.style.left = `${Math.max(8, Math.min(x, innerWidth - m.offsetWidth - 8))}px`;
@@ -1584,7 +1678,8 @@ const FORMS = {
     if (r) { toast(`${r.name} is on your team.`); ACTS.next(); }
   },
   server: async (d) => { const r = await send("local_server", { address: d.address }); if (r) { delete drafts["d-address"]; local = r; drawDialog(); } },
-  settings: async (d, f) => { if (!d.name.trim()) return toast("Give the project a name."); if (d.preferences.trim() !== S.preferences && !await send("preferences", { text: d.preferences })) return; if (await send("update_project", { ...d, project: current, lead_id: +d.lead_id || null, share: new FormData(f).getAll("share"), auto: f.auto.checked, ask_me: f.ask_me.checked, ask_usage: f.ask_usage.checked, handover: f.handover.checked, commands: f.commands.checked, ask_other: f.ask_other.checked, retry: f.retry.checked })) close(); },
+  "project-settings": async (d, f) => { if (!d.name.trim()) return toast("Give the project a name."); if (await send("update_project", { ...d, project: current, lead_id: +d.lead_id || null, share: new FormData(f).getAll("share"), auto: f.auto.checked, ask_me: f.ask_me.checked, ask_usage: f.ask_usage.checked, handover: f.handover.checked, commands: f.commands.checked, ask_other: f.ask_other.checked, retry: f.retry.checked })) close(); },
+  settings: async (d) => { if (d.preferences.trim() !== S.preferences && !await send("preferences", { text: d.preferences })) return; close(); },
   remote: async (d, f) => { const r = await send("set_remote", { ...d, agents: f.agents.checked, on: true }); if (r) { delete drafts["d-password"]; $("dialog-body")._html = null; S.remote = r; drawDialog(); if (r.url) toast("Other devices can connect now."); } },
   openrouter: async (d) => { if (await send("openrouter_key", { key: d.key })) { delete drafts["d-orkey"]; S.openrouter.on = true; drawDialog(); loadOffers(); } },
   "add-agent": async (d) => {

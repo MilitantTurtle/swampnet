@@ -256,6 +256,20 @@ pre .a { background: var(--add); } pre .d { background: var(--del); } pre .h { c
 @media (max-width: 560px) { .two, .three, .pick { grid-template-columns: 1fr; } .page { padding: var(--s4); } #composer { flex-wrap: wrap; } #composer textarea { flex: 1; } .stages li:not(.now) { display: none; } #top .push { margin-left: 0; } .settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; } .set-tabs { flex-direction: row; border: 0; padding: 0 0 8px; } .set-foot { grid-column: 1; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 .offers { max-height: 46vh; overflow: auto; } .offer { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: 8px 0; border-top: 1px solid var(--line); }
+.team-list { display: grid; gap: 10px; }
+.team-group { display: grid; }
+.team-group-head { margin: 0; font-size: 13px; font-weight: 700; display: flex; align-items: baseline; gap: 6px; }
+.team-group-body { padding: 0 14px 4px; }
+.team-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; border-top: 1px solid var(--line); }
+.team-info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.team-acts { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: nowrap; }
+.team-wake { width: 134px; flex: none; }
+@media (max-width: 560px) { .team-row { flex-direction: column; align-items: stretch; } .team-acts { justify-content: flex-end; } .team-wake { flex: 1; width: auto; } .wiz-grid { grid-template-columns: 1fr; } }
+.wiz-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.wiz-card { display: grid; gap: 4px; text-align: left; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: inherit; cursor: pointer; font: inherit; }
+.wiz-card:hover { border-color: var(--accent); background: var(--raised); }
+.wiz-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.wiz-pills button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent, #3ad6b5) 18%, transparent); border-color: var(--accent, #3ad6b5); color: var(--accent, #3ad6b5); font-weight: 600; }
 .free-tag, .meta-tag { display: inline-block; font-size: 11px; font-weight: 600; line-height: 1.4; padding: 0 6px; border-radius: 4px; margin-left: 6px; vertical-align: middle; }
 .free-tag { background: color-mix(in srgb, var(--accent, #3ad6b5) 18%, transparent); color: var(--accent, #3ad6b5); border: 1px solid color-mix(in srgb, var(--accent, #3ad6b5) 40%, transparent); }
 .meta-tag { background: var(--wash); color: var(--muted); border: 1px solid var(--line); font-weight: 500; }
