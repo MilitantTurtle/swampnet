@@ -2,25 +2,27 @@
 
 Claude Code can't list its models, so its own short names are used: `opus` is always its newest Opus. Antigravity's come from
 `agy models`, which names what the account that is signed in can use. Swampnet remembers them for each account; see signin.py.
-The suggestions are only starting points. Their order follows the public scores and prices at the start of 2027.
+The suggestions are only starting points, for when there is no score for a thinking level; the page uses that first
+(`suggestedStrength` in app.js). Their order follows the public scores and prices at the start of 2027.
 """
 import re
 
 from .signin import OTHER_MODELS
 from .swamp import LEVELS, find, has_commands, listed_models, quick, who_is_signed_in
 
-# (words in the name, strength, cost), the first that fits
-SUGGEST = [(r"fable", 6, "very_high"), (r"opus", 6, "high"), (r"sonnet", 4, "medium"), (r"haiku", 2, "low"),
-           (r"carbon", 6, "very_high"), (r"neon", 5, "high"), (r"argon", 5, "high"), (r"helium|hydrogen", 4, "medium"), (r"gpt-oss|lite", 2, "low"), (r"flash", 3, "low"),
-           (r"\bpro\b", 4, "medium")]
+# (words in the name, strength when it thinks little, medium, or high and more, cost), the first that fits
+SUGGEST = [(r"fable", (5, 5, 6), "very_high"), (r"opus", (6, 6, 6), "high"), (r"sonnet", (5, 5, 5), "medium"), (r"haiku", (2, 2, 3), "low"),
+           (r"carbon", (5, 5, 6), "very_high"), (r"neon", (4, 5, 6), "high"), (r"argon", (4, 5, 5), "high"), (r"helium|hydrogen", (3, 4, 5), "medium"),
+           (r"gpt-oss|lite", (2, 2, 2), "low"), (r"flash", (2, 3, 3), "low"), (r"\bpro\b", (3, 4, 4), "medium")]
+OTHERS = ((3, 4, 4), "medium")
 CLAUDE = [("Opus", "The one to start with for most work"), ("Sonnet", "Lighter tasks that are clearly described"), ("Haiku", "Small, simple jobs"),
           ("Fable", "The hardest and longest tasks. On some plans it is billed to usage credits, and Claude Code doesn't ask first when Swampnet starts it")]
 
 
 def suggest(name, levels):
-    strength, cost = next(((s, c) for words, s, c in SUGGEST if re.search(words, name, re.I)), (4, "medium"))
-    want = "high" if strength >= 5 else "medium"
-    return dict(strength=strength, cost=cost, levels=levels, effort=want if want in levels else "")
+    strengths, cost = next(((s, c) for words, s, c in SUGGEST if re.search(words, name, re.I)), OTHERS)
+    want = "high" if strengths[2] >= 5 else "medium"      # thinking more pays off for the strong ones
+    return dict(strength=strengths[1 if want == "medium" else 2], cost=cost, levels=levels, effort=want if want in levels else "")
 
 
 def agent_name(model, app):

@@ -676,6 +676,7 @@ function show(kind, id) {
   open = { kind, id }; undoing = null;
   $("dialog").dataset.kind = kind;
   $("dialog-body")._html = null;
+  if (["agent", "mate", "add-agent"].includes(kind) && !ratings && S.openrouter) loadRatings();
   drawDialog();
   if (!$("dialog").open) $("dialog").showModal();
   $("dialog").scrollTop = 0;
@@ -780,6 +781,7 @@ function agentFields(a, auto = true) {
     <div class="three">${field("Strength", `<select name="strength" ${draftAttr("d-strength")}>${options(STRENGTHS, f.strength)}</select>`)}
       ${field("Cost to run", `<select name="cost" ${draftAttr("d-cost")}>${options(Object.entries(COST_NAMES), f.cost)}</select>`)}
       ${field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(a ? account(a)?.name : "")}" placeholder="Any name" autocomplete="off">`)}</div>
+    ${a ? formNote(f) : ""}
     <p class="small muted">The account is only a name for counting usage. Agents with the same name share one figure on the Usage page. Leave it empty for free models. Which sign-in an agent really uses is the one in its own app, on the computer where it runs.</p>
     ${followsField(f)}
     ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(f.skills || "")}" placeholder="${esc(usual(f) || "Nothing special")}">`, "Special things that others may not be able to do, separated by commas. Leave it empty for the usual ones of its app, or type none.")}
@@ -1114,6 +1116,67 @@ const offerOf = (model) => (offers || []).find((m) => `openrouter/${m.id}` === m
 const withOffer = (d) => offerOf(d.model) ? { ...d, context: offerOf(d.model).context } : d;
 const EFFORTS = { none: "Not at all", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Very high", max: "The most it can" };
 const inOwnApp = (a) => ["claude", "gemini"].includes(drafts["d-family"] ?? a.family) && !a.runs_on && !(drafts["d-model"] ?? a.model ?? "").includes("/");
+/* ---- a model's score at one thinking level ---- */
+const THINKING = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const APP_MODEL = /claude|gemini|opus|sonnet|haiku|fable|neon|helium|hydrogen|carbon|argon/;
+/* The name under which a model is scored. "Opus" and "gemini-neon-latest" mean the newest one of that kind. */
+function scoredName(model) {
+  const raw = String(model || "").toLowerCase().replace(/^(openrouter|local)\//, "").replace(/^~/, "").split(":")[0].replace(/\(.*/, "").trim();
+  if (!raw || ratingFor([raw]) || aaEffortsFor([raw]).length) return raw;
+  const parts = (s) => s.split("/").pop().split(/[^a-z0-9.]+/).filter((w) => w && w !== "latest"), want = parts(raw);
+  if (!/latest$/.test(raw) && !APP_MODEL.test(raw) || !want.some((w) => /^[a-z]{3,}$/.test(w) && !/^(claude|gemini|gpt)$/.test(w) || /latest$/.test(raw))) return raw;
+  const version = (s) => parts(s).map((w) => /^v?\d+(\.\d+)*$/.test(w) ? w.replace("v", "").split(".").map(Number) : []).flat();
+  const newer = (a, b) => { const x = version(a), y = version(b), i = [...Array(Math.max(x.length, y.length)).keys()].find((n) => x[n] !== y[n]); return i == null ? 0 : (x[i] ?? -1) - (y[i] ?? -1); };
+  const plain = (s) => s.toLowerCase().replace(/\s*\(.*/, "");
+  return [...Object.keys(ratings?.scores || {}), ...(ratings?.aa_models || []).map((x) => plain(x.name))]
+    .filter((s) => { const has = parts(s); return want.every((w) => has.includes(w)) && has.every((w) => want.includes(w) || /^(claude|gemini|gpt|v?\d+(\.\d+)*)$/.test(w)); })
+    .sort((a, b) => newer(b, a))[0] || raw;
+}
+/* Its Swampnet average, and that of each level. There are only public scores for each level on the intelligence index, so a level's
+   average is the model's own, lowered as much as that score is below its best one. Hence "about". Levels are never mixed with other lists. */
+function levelScores(model) {
+  const name = scoredName(model), rt = name && ratingFor([name]);
+  if (!rt) return { name, best: null, levels: {} };
+  const { avg, est } = swampInfo(rt), rows = aaEffortsFor([name]).filter((x) => x.score != null && THINKING.includes(x.effort));
+  const top = Math.max(...rows.map((x) => x.score));
+  return { name, best: avg, about: est, levels: avg == null ? {} : Object.fromEntries(rows.map((x) => [x.effort, { avg: Math.round(avg * x.score / top), about: est || x.score !== top }])) };
+}
+/* The level whose score counts for `effort`: itself, or the nearest one below it that has a score. */
+const levelUsed = (levels, effort) => THINKING.slice(0, THINKING.indexOf(effort) + 1).reverse().find((x) => levels[x]);
+function suggestedStrength(model, effort, ownApp = false) {
+  if (!model || !ratings) return null;
+  const { levels } = levelScores(model), use = levelUsed(levels, effort);
+  if (use) return 1 + [20, 35, 55, 72, 88].filter((step) => levels[use].avg >= step).length;
+  const usual = ownApp && effort && ratings.app_strengths?.find(([words]) => new RegExp(words, "i").test(model));
+  return usual ? usual[1][["none", "minimal", "low"].includes(effort) ? 0 : effort === "medium" ? 1 : 2] : null;
+}
+const levelName = (e) => (EFFORTS[e] || e).toLowerCase();
+const thinkingAt = (e) => ({ none: "no thinking", max: "the most thinking" }[e] || `${levelName(e)} thinking`);
+/* One line about the score at this level. `now`: the strength that is chosen; `act`: attributes for the button that takes the suggested one. */
+function levelNote(model, effort, now, act, ownApp = false) {
+  if (!model || !S.openrouter) return "";
+  if (!ratings) return '<p class="small muted level-note">Looking up its score...</p>';
+  const { name, best, about, levels } = levelScores(model), use = levelUsed(levels, effort), any = Object.keys(levels).length, swe = sweFor([name]);
+  const of = (x) => `<strong>${x.about ? "about " : ""}${x.avg}</strong> of 100`, whole = { avg: best, about };
+  const maker = swe ? `${sweText(swe).replace(" · self-reported", "")}${swe.self_reported ? ` by its maker's own test${swe.source ? ` (<a href="${esc(swe.source)}" target="_blank" rel="noopener">source</a>)` : ""}` : ""}` : "";
+  const text = best == null ? (maker ? `No Swampnet avg for this model. ${maker}.` : "No score found for this model.")
+    : use === effort && use ? `Swampnet avg ${of(levels[use])} with ${thinkingAt(use)}.`
+    : use ? `No score with ${thinkingAt(effort)}. With ${thinkingAt(use)}: Swampnet avg ${of(levels[use])}.`
+    : `Swampnet avg ${of(whole)}${any ? ` at its best level${effort ? `, no score with ${thinkingAt(effort)}` : ""}` : ", with no score for each thinking level"}.${any || ratings.aa_on ? "" : " A free Artificial Analysis key adds those, under Settings, Model scores."}`;
+  const want = suggestedStrength(model, effort, ownApp);
+  const same = sweNorm(name) === sweNorm(String(model).replace(/\(.*/, "")) || !any && best == null;
+  return `<p class="small muted level-note">${same ? "" : `${esc(name.split("/").pop())}: `}${text}${want && want !== +now ? ` Suggested strength: ${want}. <button type="button" class="link" data-act="use-strength" ${act}>Use ${want}</button>` : ""}</p>`;
+}
+/* The page for changing an agent: its strength goes along with the level or model if it was the suggested one. One that the owner chose stays. */
+const formSuggests = (a) => suggestedStrength(drafts["d-model"] ?? a.model, runsAt(a), inOwnApp(a));
+const runsAt = (a) => (drafts["d-effort"] ?? a.effort) || offerOf(drafts["d-model"] ?? a.model)?.effort || "";
+function followStrength() {
+  const a = open.kind === "mate" ? mate(open.id) : byId(open.id), want = a && formSuggests(a);
+  const follows = drafts["d-strength-auto"] ?? (a && +a.strength === suggestedStrength(a.model, a.effort || offerOf(a.model)?.effort || "", inOwnApp(a)));
+  if (want && follows) { drafts["d-strength"] = String(want); drafts["d-strength-auto"] = true; }
+}
+const SCORES_BY = '<p class="small muted">Scores: <a href="https://artificialanalysis.ai/" target="_blank" rel="noopener">Artificial Analysis</a>, compared with the best model. Levels are estimated from its intelligence index.</p>';
+const formNote = (a) => levelNote(drafts["d-model"] ?? a.model, runsAt(a), drafts["d-strength"] ?? a.strength, `data-id="${formSuggests(a)}"`, inOwnApp(a)).replace("</p>", ` Scores: <a href="https://artificialanalysis.ai/" target="_blank" rel="noopener">Artificial Analysis</a>.</p>`);
 const effortField = (a) => {
   if (inOwnApp(a)) return field("How hard it thinks", `<select name="effort" ${draftAttr("d-effort")}>${options([["", "As the app does by itself"], ...["low", "medium", "high", "xhigh", "max"].map((e) => [e, EFFORTS[e]])], drafts["d-effort"] ?? a.effort ?? "")}</select>`, "Counts when Swampnet starts it. If the model doesn't have this level, it gets the next lower one. More thinking uses more of your limit.");
   const m = offerOf(drafts["d-model"] ?? a.model), now = drafts["d-effort"] ?? a.effort ?? "", can = [...new Set([...(m?.efforts || []), ...(now ? [now] : [])])];
@@ -1125,6 +1188,13 @@ const modelSelect = (f) => {
 };
 
 const modelLabel = (name) => esc(name).replace(/\(TEE\)/g, '<abbr class="hint" title="Trusted Execution Environment: same model inside a hardware-encrypted enclave for extra privacy. Usually much more expensive.">(TEE)</abbr>');
+const offerSuggests = (m) => suggestedStrength(m.id, drafts[`d-ore-${m.id}`] || m.effort);
+/* How hard an OpenRouter model should think, where its score differs by level. */
+function offerLevel(m) {
+  if (!(m.efforts?.length > 1) || !Object.keys(levelScores(m.id).levels).length) return "";
+  const at = drafts[`d-ore-${m.id}`] || m.effort, want = offerSuggests(m);
+  return `<div class="offer-level"><select ${draftAttr(`d-ore-${esc(m.id)}`)} aria-label="How hard ${esc(m.name)} thinks">${options([["", `Thinking: as usual${m.effort ? ` (${levelName(m.effort)})` : ""}`], ...THINKING.filter((e) => m.efforts.includes(e)).map((e) => [e, `Thinking: ${levelName(e)}`])], drafts[`d-ore-${m.id}`] || "")}</select>${levelNote(m.id, at, want, "").replace("</p>", want ? ` Strength ${want} of 6.</p>` : "</p>")}</div>`;
+}
 function pickModel(o) {
   const find = (drafts["d-find"] || "").toLowerCase().split(/\s+/).filter(Boolean), only = drafts["d-onlyfree"], level = LEVELS.find(([k]) => k === drafts["d-level"]);
   const sort = drafts["d-sort"] ?? localStorage.orSort ?? "both";
@@ -1145,8 +1215,8 @@ function pickModel(o) {
     <p class="small muted">${o.free_left != null ? `${o.free_left} of ${o.free_limit} free requests left today. One task can take dozens. ` : ""}${o.new ? "OpenRouter says you haven't bought credit yet, so paid models won't answer. " : ""}Some companies behind free models may train on what you send. You choose that in OpenRouter's privacy settings.</p>
     <div class="row" style="flex-wrap:wrap"><input type="search" ${draftAttr("d-find")} placeholder="deepseek flash" aria-label="Find a model" autofocus style="flex:1;min-width:140px"><select ${draftAttr("d-level")} aria-label="Good for" style="width:auto;flex:none">${options([["", "Any level"], ...LEVELS.map(([k, l]) => [k, k === "unrated" ? l : `For ${k.replace("_", " ")} tasks`])], "")}</select><select ${draftAttr("d-sort")} aria-label="Sort by" style="width:auto;flex:none">${options([["", "Sort: Free, newest"], ["value", "Sort: Best value"], ["both", "Sort: Swampnet avg"], ["coding", "Sort: Coding score"], ["score", "Sort: Intel score"], ["swe", "Sort: SWE-bench"], ["cost", "Sort: Cheapest"], ["cost-desc", "Sort: Costliest"], ["context", "Sort: Context"]], sort)}</select><select ${draftAttr("d-rateby")} aria-label="Rate by" style="width:auto;flex:none">${options([["both", "Rate: Both"], ["coding", "Rate: Coding"], ["intel", "Rate: Intel"]], rateBy())}</select><label class="check" style="white-space:nowrap"><input type="checkbox" ${draftAttr("d-onlyfree")}> Only free</label></div>
     <p class="small muted">Scores are Artificial Analysis's v5 coding agent and intelligence indices, compared with the best model. Real benchmark sorts stay exact; Swampnet avg fills a missing intel or coding score from engineering_index and marks it est. Not rated doesn't mean weak: those start as medium, or easy if small. Swampnet also counts how well each one's own tasks go.</p>
-    <div class="offers">${offers ? list.slice(0, 60).map((m) => { const again = S.team.some((a) => a.model === `openrouter/${m.id}`); return `<div class="offer"><div><strong>${modelLabel(m.name)}</strong>${m.free ? `<span class="free-tag">Free</span>` : valueText(m) ? `<span class="meta-tag">${valueText(m)}</span>` : ""}<div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div>${aaEffortLine(m.id)}</div>
-      <button type="button" class="${again ? "btn-added" : "btn-add"}" data-act="openrouter-add" data-id="${esc(m.id)}" aria-label="Add ${esc(m.name)}">${again ? "Add another" : "Add"}</button></div>`; }).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
+    <div class="offers">${offers ? list.slice(0, 60).map((m) => { const again = S.team.some((a) => a.model === `openrouter/${m.id}`); return `<div class="offer"><div><strong>${modelLabel(m.name)}</strong>${m.free ? `<span class="free-tag">Free</span>` : valueText(m) ? `<span class="meta-tag">${valueText(m)}</span>` : ""}<div class="small muted"><strong>${levelOf(m)}</strong>. ${priceOf(m)}, remembers ${room(m.context)} tokens</div>${aaEffortLine(m.id)}${offerLevel(m)}</div>
+      <button type="button" class="${again ? "btn-added" : "btn-add"}" data-act="openrouter-add" data-id="${esc(m.id)}" data-effort="${esc(drafts[`d-ore-${m.id}`] || "")}" data-strength="${offerSuggests(m) || ""}" aria-label="Add ${esc(m.name)}">${again ? "Add another" : "Add"}</button></div>`; }).join("") || "<p>Nothing matches.</p>" : "<p>Loading the list...</p>"}${list.length > 60 ? `<p class="small muted">${list.length - 60} more. Type a name to narrow it down.</p>` : ""}</div>
     <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain danger" data-act="openrouter-forget">Remove the key</button><button type="button" class="primary" data-act="next" style="margin-left:auto">Done</button></div></div>`;
 }
 
@@ -1197,18 +1267,24 @@ async function loadAppModels(k) {
 }
 const appRows = (k) => [...(appModels[k]?.models || []), { model: "", name: APP_PRESETS[k].base, usual: true, strength: APP_PRESETS[k].strength, cost: APP_PRESETS[k].cost, levels: [], effort: "", about: `Whatever ${APP_PRESETS[k].label} is set to` }]
   .map((m) => ({ ...m, key: m.model.replace(/[^\w.]+/g, "-") || "usual" }));
-const picked = (m) => ({ ...m, strength: drafts[`d-ams-${m.key}`] ?? m.strength, cost: drafts[`d-amc-${m.key}`] ?? m.cost, effort: drafts[`d-ame-${m.key}`] ?? m.effort });
-const tickedRows = (k) => [...appRows(k).filter((m) => drafts[`d-am-${m.key}`]).map(picked),
-  ...((drafts["d-model"] || "").trim() ? [{ model: drafts["d-model"].trim(), name: drafts["d-model"].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^(gemini|claude)-(?=.)|^-|-$/g, "") || APP_PRESETS[k].base, strength: drafts["d-strength"], cost: drafts["d-cost"], effort: "" }] : [])];
+const picked = (m) => {
+  const effort = drafts[`d-ame-${m.key}`] ?? m.effort;
+  return { ...m, effort, strength: drafts[`d-ams-${m.key}`] ?? suggestedStrength(m.model, effort, true) ?? m.strength, cost: drafts[`d-amc-${m.key}`] ?? m.cost };
+};
+/* A model that was typed, because it isn't in the list. */
+const typedRow = (k) => (drafts["d-model"] || "").trim() ? { model: drafts["d-model"].trim(), key: "typed", typed: true, name: drafts["d-model"].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^(gemini|claude)-(?=.)|^-|-$/g, "") || APP_PRESETS[k].base, strength: APP_PRESETS[k].strength, cost: APP_PRESETS[k].cost, levels: ["low", "medium", "high", "xhigh", ...(k === "claude" ? ["max"] : [])], effort: "" } : null;
+const tickedRows = (k) => [...appRows(k).filter((m) => drafts[`d-am-${m.key}`]), typedRow(k)].filter(Boolean).map(picked);
+const rowChoices = (k, m, now = picked(m)) => `<div class="three">${field("Strength", `<select ${draftAttr(`d-ams-${m.key}`)}>${options(STRENGTHS, now.strength)}</select>`)}${field("Cost to run", `<select ${draftAttr(`d-amc-${m.key}`)}>${options(Object.entries(COST_NAMES).filter(([c]) => c !== "free"), now.cost)}</select>`)}
+      ${m.levels.length ? field("How hard it thinks", `<select ${draftAttr(`d-ame-${m.key}`)}>${options([...(k === "claude" || m.typed ? [["", "As it does by itself"]] : []), ...m.levels.map((e) => [e, EFFORTS[e] || e])], now.effort)}</select>`) : ""}</div>
+      ${levelNote(m.model, now.effort, now.strength, `data-drop="d-ams-${m.key}"`, true)}`;
 function appModelRow(k, m) {
   const on = !!drafts[`d-am-${m.key}`], now = picked(m), fam = APP_PRESETS[k].family, known = appModels[k]?.accounts || [];
   const have = S.team.some((t) => t.family === fam && !t.runs_on && t.model.toLowerCase() === m.model.toLowerCase());
   const level = (v) => (STRENGTHS.find(([n]) => n === +v)?.[1] || "").replace(/^\d, /, "").replace(/ \(.*/, "").replace(/^(basic|extreme)$/, "$1 tasks");
   const where = known.length > 1 && m.accounts ? (m.accounts.length === known.length ? "On all your accounts" : `Only on ${m.accounts.join(" and ")}`) : "";
   return `<div class="app-model${on ? " on" : ""}"><label class="check"><input type="checkbox" ${draftAttr(`d-am-${m.key}`)}> <span><strong>${m.usual ? "Its usual model" : esc(m.model)}</strong>${have ? '<span class="meta-tag">On your team</span>' : ""}${where ? `<span class="meta-tag">${esc(where)}</span>` : ""}
-      <span class="small muted app-model-about">${[m.about ? esc(m.about) + (/[.?]$/.test(m.about) ? "" : ".") : "", on ? "" : `Suggested for ${level(m.strength)}, ${costLabel(m.cost)} cost${m.effort ? `, ${EFFORTS[m.effort].toLowerCase()} thinking` : ""}.`, m.small ? "Uses a small limit of its own, so it gets easy tasks unless you allow more on the Usage page." : ""].filter(Boolean).join(" ")}</span></span></label>
-    ${on ? `<div class="three">${field("Strength", `<select ${draftAttr(`d-ams-${m.key}`)}>${options(STRENGTHS, now.strength)}</select>`)}${field("Cost to run", `<select ${draftAttr(`d-amc-${m.key}`)}>${options(Object.entries(COST_NAMES).filter(([c]) => c !== "free"), now.cost)}</select>`)}
-      ${m.levels.length ? field("How hard it thinks", `<select ${draftAttr(`d-ame-${m.key}`)}>${options([...(k === "claude" ? [["", "As it does by itself"]] : []), ...m.levels.map((e) => [e, EFFORTS[e] || e])], now.effort)}</select>`) : ""}</div>` : ""}</div>`;
+      <span class="small muted app-model-about">${[m.about ? esc(m.about) + (/[.?]$/.test(m.about) ? "" : ".") : "", on ? "" : `Suggested for ${level(now.strength)}, ${costLabel(m.cost)} cost${m.effort ? `, ${EFFORTS[m.effort].toLowerCase()} thinking` : ""}.`, m.small ? "Uses a small limit of its own, so it gets easy tasks unless you allow more on the Usage page." : ""].filter(Boolean).join(" ")}</span></span></label>
+    ${on ? rowChoices(k, m, now) : ""}</div>`;
 }
 
 const DIALOGS = {
@@ -1342,12 +1418,13 @@ const DIALOGS = {
     const foot = (label, off = false) => `<div class="row dialog-foot">${S.openrouter ? '<button type="button" class="plain" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Cancel</button><button class="primary" style="margin-left:auto"${off ? " disabled" : ""}>${label}</button></div>`;
     const more = (html) => `<details class="group-fold" data-fold="add-app-more"${folded("add-app-more", false) ? " open" : ""}><summary><h3>More options</h3></summary><div class="stack">${html}</div></details>`;
     if (addApp !== "other") {
-      const r = appModels[addApp], n = tickedRows(addApp).length, other = field(r?.models.length ? "Another model" : "Model", `<input name="model" ${draftAttr("d-model")} value="${esc(drafts["d-model"] || "")}" placeholder="${esc(p.modelHint)}">`, "Its name, if it isn't in the list.");
+      const r = appModels[addApp], n = tickedRows(addApp).length, other = field(r?.models.length ? "Another model" : "Model", `<input name="model" ${draftAttr("d-model")} value="${esc(drafts["d-model"] || "")}" placeholder="${esc(p.modelHint)}">`, "Its name, if it isn't in the list.") + (typedRow(addApp) ? `<div class="app-model on">${rowChoices(addApp, typedRow(addApp))}</div>` : "");
       return `<form data-form="add-agent" class="stack"><h2>Add an app</h2>${tabs}
         <p class="muted">Tick the models you want. Each becomes an agent of its own, and they share your account's usage.</p>
         ${!r ? "<p>Looking up the models...</p>" : ""}${r?.problem ? `<p class="small late">${esc(r.problem)}</p>` : ""}
         ${addApp === "gemini" && r?.accounts?.length ? `<p class="small muted">${r.signed_in ? `Antigravity is signed in with ${esc(r.signed_in)} now. ` : ""}An agent waits while you're signed in with an account that doesn't have its model. To see the models of another account, switch to it in Antigravity and <button type="button" class="link" data-act="add-look">look again</button>.</p>` : ""}
         <div class="app-models">${appRows(addApp).map((m) => appModelRow(addApp, m)).join("")}</div>
+        ${S.openrouter && ratings && n ? SCORES_BY : ""}
         ${r && !r.models.length ? other : ""}
         ${addApp === "gemini" ? starts : `<div class="two">${starts}${acc}</div>`}
         ${drafts["d-wake"] === "self" ? `<p class="small late">When you paste, Swampnet can't choose the model. Pick it in ${esc(p.label)} yourself.</p>` : ""}
@@ -1864,6 +1941,10 @@ const ACTS = {
   setup: () => { next = next.filter((k) => k === "new-project"); show("setup"); if (S.openrouter) lookLocal(); },
   team: () => { next = next.filter((k) => k !== "team"); show("team"); }, pick: () => show("pick"), mate: (id, b) => { mateBack = b?.dataset.back || "team"; show("mate", +id); needOffers(mate(+id)); if (mate(+id)?.runs_on === "launchpad" && !local && S.openrouter) lookLocal(); },
   "add-mate": (id) => { next = [id || "team", ...next]; addStep = S.openrouter ? "pick" : "app"; show("add-agent"); applyAppPreset("claude"); drawDialog(); },
+  "use-strength": (want, b) => {
+    if (b.dataset.drop) delete drafts[b.dataset.drop]; else { drafts["d-strength"] = want; drafts["d-strength-auto"] = true; }
+    $("dialog-body")._html = null; drawDialog();
+  },
   "add-app-step": () => { addStep = "app"; applyAppPreset(addApp); drawDialog(); },
   "add-back": () => { addStep = S.openrouter ? "pick" : "app"; show("add-agent"); },
   "add-preset": (id) => { applyAppPreset(id); drawDialog(); },
@@ -1986,10 +2067,10 @@ const ACTS = {
   "right-number": (id, b) => { const a = S.accounts.find((a) => a.id === +id); send("update_account", { id: +id, [b.dataset.field]: a[b.dataset.field] }); },
   "agent-log": async (id) => { const r = await send("agent_log", { id: +id }); if (r) { logOpen.clear(); agentLog = r.log; show("log", +id); logEnd(); } },
   openrouter: async () => { show("openrouter"); if (!ratings) loadRatings(); if (S.openrouter.on) loadOffers(); },
-  "openrouter-add": async (id) => { const r = await send("openrouter_add", { project: 0, model: id }); if (r) toast(`${r.name} is on your team.`); },
+  "openrouter-add": async (id, b) => { const r = await send("openrouter_add", { project: 0, model: id, effort: b.dataset.effort, strength: +b.dataset.strength || 0 }); if (r) toast(`${r.name} is on your team.`); },
   "openrouter-forget": (_, b) => twice(b, "Press again to remove", async () => { if (await send("openrouter_key", { key: "" })) { offers = null; close(); toast("The key is gone from Swampnet."); } }),
-  "aa-save": async () => { const key = ($("d-aakey")?.value ?? drafts["d-aakey"] ?? "").trim(); if (!key) return toast("Paste an API key first."); const r = await send("aa_key", { key }); if (r) { delete drafts["d-aakey"]; ratings = r; toast("Artificial Analysis key saved."); drawDialog(); } },
-  "aa-forget": (_, b) => twice(b, "Press again to remove", async () => { const r = await send("aa_key", { key: "" }); if (r) { ratings = r; toast("Artificial Analysis key removed."); drawDialog(); } }),
+  "aa-save": async () => { const key = ($("d-aakey")?.value ?? drafts["d-aakey"] ?? "").trim(); if (!key) return toast("Paste an API key first."); const r = await send("aa_key", { key }); if (r) { delete drafts["d-aakey"]; ratings = { ...ratings, ...r }; toast("Artificial Analysis key saved."); drawDialog(); } },
+  "aa-forget": (_, b) => twice(b, "Press again to remove", async () => { const r = await send("aa_key", { key: "" }); if (r) { ratings = { ...ratings, ...r }; toast("Artificial Analysis key removed."); drawDialog(); } }),
   "get-window": () => send("get_window"),
   "open-window": () => send("open_window"),
   "use-browser": () => send("use_browser"),
@@ -2182,7 +2263,7 @@ const FORMS = {
         if (!r) break;
         names.push(name);
         for (const k of ["d-am-", "d-ams-", "d-amc-", "d-ame-"]) delete drafts[k + m.key];      // after an error, only the rest are still ticked
-        if (!m.key) delete drafts["d-model"];
+        if (m.typed) delete drafts["d-model"];
       }
       if (names.length) toast(`${names.join(" and ")} ${names.length > 1 ? "are" : "is"} on your team.`);
       if (!r || !names.length) { $("dialog-body")._html = null; return drawDialog(); }
@@ -2392,7 +2473,10 @@ document.addEventListener("submit", (e) => {
 document.addEventListener("input", (e) => {
   const k = e.target.dataset?.draft;
   if (k) drafts[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
-  if (/^d-am-/.test(k || "") || open?.kind === "add-agent" && ["d-model", "d-wake"].includes(k)) drawDialog();
+  const editing = ["agent", "mate"].includes(open?.kind);
+  if (editing && k === "d-strength") drafts["d-strength-auto"] = false;
+  if (editing && ["d-effort", "d-model"].includes(k)) followStrength();
+  if (editing && ["d-effort", "d-model", "d-strength"].includes(k) || /^d-(am[se]?|ore)-/.test(k || "") || open?.kind === "add-agent" && ["d-model", "d-wake"].includes(k)) drawDialog();
   if (k === "d-rateby") localStorage.rateBy = drafts[k];
   if (k === "d-sort") localStorage.orSort = drafts[k];
   if (k === "d-api-sort" || /^d-oc-sort-/.test(k || "")) localStorage.apiSort = drafts[k];
@@ -2411,6 +2495,8 @@ document.addEventListener("change", (e) => {
     const m = offerOf(x.value);
     drafts["d-effort"] = "";
     for (const k of ["family", "strength", "cost", "account"]) if (k !== "family" || NAMES[m.family]) { drafts[`d-${k}`] = String(m[k]); $(`d-${k}`).value = m[k]; }
+    drafts["d-strength-auto"] = true;
+    followStrength();
     drawDialog();
   }
   if (["d-place", "d-when", "d-until"].includes(x.id)) return drawDialog();
@@ -2480,7 +2566,7 @@ async function loadOCProviders(force = false) {
 }
 async function loadRatings(refresh = false) {
   const r = await send("model_ratings", refresh ? { refresh: true } : {});
-  if (r) ratings = r;
+  if (r) ratings = { ...ratings, ...r };
   if (open) drawDialog();
 }
 const needOffers = (a) => { if (isOffer(a) && !offers?.length && S.openrouter?.on) loadOffers(); };

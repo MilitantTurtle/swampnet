@@ -309,9 +309,18 @@ class ModelsOfAccounts(base.Project):
         self.assertEqual(self.hub.saw_models(TWO, HELIUM + "claude-opus-5-5-high\tClaude Opus 5.5 (High)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n"), "Google 2")
         got = appmodels.antigravity(self.hub, look=False)["models"]
         self.assertEqual([(m["model"], m["name"], m["accounts"], m["effort"], m["small"]) for m in got],
-                         [("Gemini Neon", "neon", ["Google"], "high", False), ("Gemini Helium", "helium", ["Google", "Google 2"], "medium", False),
+                         [("Gemini Neon", "neon", ["Google"], "high", False), ("Gemini Helium", "helium", ["Google", "Google 2"], "high", False),
                           ("Claude Opus 5.5", "google-opus", ["Google 2"], "high", True)])
         self.assertNotIn("gemini-4-neon", json.dumps(self.state()))
+
+    def test_what_is_suggested_fits_the_thinking_level(self):
+        every = list(swamp.LEVELS)
+        got = {n: appmodels.suggest(n, every) for n in ("Gemini Helium", "Haiku", "Opus", "Something new")}
+        self.assertEqual({n: (s["effort"], s["strength"]) for n, s in got.items()},
+                         {"Gemini Helium": ("high", 5), "Haiku": ("medium", 2), "Opus": ("high", 6), "Something new": ("medium", 4)})
+        for words, strengths, cost in appmodels.SUGGEST:
+            self.assertEqual(list(strengths), sorted(strengths), words)
+        self.assertEqual(appmodels.suggest("Opus", ["low"])["effort"], "")
 
 
 class Switching(test_watcher.Watcher):

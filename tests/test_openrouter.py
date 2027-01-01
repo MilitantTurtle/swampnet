@@ -137,6 +137,14 @@ class OpenRouter(unittest.TestCase):
         self.assertEqual((self.account(openrouter.PAID)["left_pct"], self.account(openrouter.FREE)["left_pct"]), (75, 80))
         self.assertEqual(self.account(openrouter.FREE)["resets_at"] % 86400, 0)
 
+    def test_adding_one_with_a_thinking_level(self):
+        self.router.save_key("sk-or-good")
+        for effort, strength in (("low", 2), ("max", 0)):          # the second isn't one of its levels
+            self.router.add(self.pid, "deepseek/deepseek-v9-flash", effort, strength)
+        a, b = self.agent("deepseek-v9-flash"), self.agent("deepseek-v9-flash-2")
+        self.assertEqual((a["effort"], a["strength"], b["effort"]), ("low", 2, ""))
+        self.assertGreater(b["strength"], 0)
+
     def test_levels_come_from_the_score_or_are_a_guess(self):
         raw = [model("a/best", benchmarks=score(60)), model("a/good:batch", benchmarks=score(42)), model("a/good:free", "0", "0"), model("a/fine", benchmarks=score(25)),
                model("a/weak", benchmarks=score(5)), model("a/new", benchmarks={"artificial_analysis": None}), model("a/new-mini")]

@@ -277,7 +277,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         return self._send(200, appmodels.claude() if data["app"] == "claude" else appmodels.antigravity(hub))
                     if data["action"] == "model_ratings":
                         aa_key = unlock(app.settings.get("aa_api_key") or "")
-                        return self._send(200, dict(app.ratings.get(bool(data.get("refresh")), aa_key=aa_key), aa_on=bool(aa_key)))
+                        return self._send(200, dict(app.ratings.get(bool(data.get("refresh")), aa_key=aa_key), aa_on=bool(aa_key), app_strengths=[x[:2] for x in appmodels.SUGGEST]))
                     if data["action"] == "aa_key":
                         key = str(data.get("key") or "").strip()
                         if not key:
@@ -303,7 +303,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                     if data["action"].startswith("openrouter_"):
                         o = app.openrouter
                         return self._send(200, {"openrouter_key": lambda: o.save_key(data["key"]), "openrouter_daily": lambda: o.save_daily(data["daily"]),
-                                                "openrouter_models": o.choices, "openrouter_add": lambda: o.add(data["project"], data["model"]),
+                                                "openrouter_models": o.choices, "openrouter_add": lambda: o.add(data["project"], data["model"], data.get("effort"), data.get("strength")),
                                                 }[data["action"]]() or {})
                     if data["action"] == "remote_choices":
                         return self._send(200, {"addresses": remote.addresses()})

@@ -445,3 +445,7 @@ dialog .tabs button[aria-pressed=true], :root[data-accents="calm"] dialog .tabs 
 .app-model .check input { margin-top: 4px; flex: none; }
 .app-model-about { display: block; }
 .app-model .three { margin: 8px 0 2px 24px; }
+.app-model .level-note { margin: 6px 0 0 24px; }
+.offer-level { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 6px; }
+.offer-level select { width: auto; flex: none; }
+.offer-level .level-note { margin: 0; flex: 1 1 220px; }

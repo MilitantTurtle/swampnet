@@ -201,6 +201,8 @@ class RatingsTests(unittest.TestCase):
         self.assertEqual(got["glm46"]["resolved"], 68.2)
         self.assertEqual(got["glm53flash"], {"resolved": 65.3, "board": "lite", "self_reported": False, "label": "glm-5.3-flash"})
         self.assertTrue(got["glm47flash"]["self_reported"])
+        self.assertEqual((got["gemini38flash"]["board"], got["gemini38flash"]["self_reported"]), ("deepswe", True))      # with where it was read
+        self.assertTrue(got["gemini38flash"]["source"].startswith("https://deepmind.google/"))
         self.assertEqual(got["glm47flash"]["resolved"], 59.2)
         self.assertEqual(ratings.swe_norm("accounts/fireworks/models/deepseek-v4p1-flash"), "deepseekv41flash")
         self.assertEqual(ratings.swe_norm("accounts/fireworks/models/glm-5p3-flash"), "glm53flash")

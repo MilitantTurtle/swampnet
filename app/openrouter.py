@@ -200,8 +200,8 @@ class OpenRouter:
                 self.listed_at = time.time()
             return {"models": self.models}
 
-    def add(self, project, model):
-        """Put a model on the project's team, with sensible starting points."""
+    def add(self, project, model, effort="", strength=0):
+        """Put a model on the project's team, with sensible starting points. `strength`: what the page suggests for that thinking level."""
         m = next((x for x in self.choices()["models"] if x["id"] == model), None)
         if not m:
             raise Oops("That model isn't on OpenRouter's list any more.")
@@ -209,7 +209,7 @@ class OpenRouter:
         taken = self.app.hub.names(project)
         name = next(n for n in [name] + [f"{name}-{i}" for i in range(2, 100)] if n not in taken)
         self.app.hub.human_call("add_agent", dict(
-            {k: m[k] for k in ("family", "context", "strength", "cost", "account")}, project=project, name=name, model=OPENROUTER + m["id"], wake="watcher"))
+            {k: m[k] for k in ("family", "context", "strength", "cost", "account")}, **({"strength": int(strength)} if strength else {}), effort=effort if effort in m["efforts"] else "", project=project, name=name, model=OPENROUTER + m["id"], wake="watcher"))
         self.refresh()
         return {"name": name}
 
