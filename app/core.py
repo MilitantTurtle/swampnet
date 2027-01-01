@@ -1444,6 +1444,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
             self._save_before(p, t, path)
         self.ready.discard(t["id"])
         self._set("tasks", t["id"], status="doing", started_at=time.time(), baseline=json.dumps(manifest), busy=0, tick_at=time.time())
+        self._save_start(p, t, manifest)
         self._post(p["id"], a["name"], f"{a['name']} {'is working out what' if self._unclear(t) else 'started'} task {t['num']}{' needs' if self._unclear(t) else ''}: {t['title']}", kind="event")
         self._bump()
         return self._one("SELECT * FROM tasks WHERE id=?", t["id"])
@@ -1485,6 +1486,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
             if not hard:
                 raise Oops("Add how hard it is: --basic, --easy, --medium, --hard, --very_hard or --extreme.")
             cols["difficulty"] = hard
+        self.db.execute("DELETE FROM at_start WHERE task_id=?", (t["id"],))
         self._set("tasks", t["id"], files=json.dumps(scope), guess=0, status="todo", started_at=None, baseline="{}", tick_at=None, busy=0,
                   note="" if t["note"].startswith("You are taking this over") else t["note"], **cols)
         t = self._one("SELECT * FROM tasks WHERE id=?", t["id"])
@@ -1659,6 +1661,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         again = t["recheck"]
         self._set("tasks", t["id"], status="done", done_at=(again and t["done_at"]) or time.time(), note=notes, baseline="{}", checked=1, recheck="", since="", early="")
         self.db.execute("DELETE FROM saved WHERE task_id=? AND before IS after", (t["id"],))
+        self.db.execute("DELETE FROM at_start WHERE task_id=?", (t["id"],))
         self._post(p["id"], who, f"{who} {'checked' if again else 'approved'} task {t['num']}{' again, and it is right' if again else ''}: {t['title']}" + (f"\n{notes}" if notes else ""), kind="event")
         if t["fixes"] and not again:
             self._after_fix(p, t)
@@ -2183,8 +2186,7 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
                            p["id"], t["id"], *ACTIVE):
             if files.scopes_overlap([new], json.loads(o["files"])):
                 raise Oops(f"Task {o['num']} is using {new}. Work around it, or run: " + self._cmd(a, f'stuck {t["num"]} "I need {new}"'))
-        for path in files.in_scope(json.loads(t["baseline"]), [new]):
-            self._save_before(p, t, path)
+        self._add_file(p, t, new)
         self._set("tasks", t["id"], files=json.dumps(json.loads(t["files"]) + [new]))
         self._post(p["id"], a["name"], f"{a['name']} added {new} to task {t['num']}.", kind="event")
         return f"You may now change {new}." + CARRY_ON
@@ -2633,8 +2635,11 @@ class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skil
         elif do == "drop":
             if t["status"] in ("done", "undone"):
                 raise Oops("That task is already done.")
+            if t["baseline"] != "{}":          # what it did so far stays, and isn't another task's work
+                self._settle_baselines(p, self._save_after(p, t))
             self._set("tasks", t["id"], status="dropped", asked_id=None, done_at=time.time(), baseline="{}")
-            self.db.execute("DELETE FROM saved WHERE task_id=?", (t["id"],))
+            for table in ("saved", "at_start"):
+                self.db.execute(f"DELETE FROM {table} WHERE task_id=?", (t["id"],))
             self._post(p["id"], self.human, f"{self.human} dropped task {t['num']}: {t['title']}", kind="event")
             self._check_finished(p)
         else:

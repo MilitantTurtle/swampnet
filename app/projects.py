@@ -131,7 +131,8 @@ class Projects:
             p = self._project(pid)
             for t in self._all("SELECT id FROM tasks WHERE project_id=?", p["id"]):
                 self.ready.discard(t["id"])
-                self.db.execute("DELETE FROM saved WHERE task_id=?", (t["id"],))
+                for table in ("saved", "at_start"):
+                    self.db.execute(f"DELETE FROM {table} WHERE task_id=?", (t["id"],))
                 low = self._one("SELECT MIN(0, (SELECT COALESCE(MIN(task_id),0) FROM results), (SELECT COALESCE(MIN(task_id),0) FROM reviews)) m")["m"]
                 for table in ("results", "reviews"):         # a later task may get the same number
                     self.db.execute(f"UPDATE {table} SET task_id=? WHERE task_id=?", (low - 1, t["id"]))
