@@ -76,7 +76,14 @@ class Watcher(unittest.TestCase):
         self.web.shutdown()
         self.web.server_close()
         self.hub.db.close()
-        self.tmp.cleanup()
+        for left in range(20, -1, -1):       # on Windows an app that is just ending still holds its folder for a moment
+            try:
+                self.tmp.cleanup()
+                break
+            except OSError:
+                if not left:
+                    raise
+                time.sleep(0.25)
 
     def stand_in(self, name):
         stand_ins.stand_in(self.bin, name, STAND_IN)
