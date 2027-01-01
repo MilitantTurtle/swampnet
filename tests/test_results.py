@@ -405,6 +405,12 @@ class Other(unittest.TestCase):
         self.assertEqual(swamp.why_failed({"name": "APIError", "data": {"message": "Provider returned error", "statusCode": 429, "responseBody": json.dumps(body)}}), said)
         self.assertEqual(swamp.why_failed({"message": "No such file"}), ("No such file", ""))
         self.assertEqual(swamp.why_failed({"data": {"message": "odd", "responseBody": "<html>"}})[0], "odd")
+        self.assertEqual(swamp.why_failed({"data": {"message": "No endpoints found that support image input", "statusCode": 404}}),
+                         ("This model can't read images. No endpoints found that support image input", 404))
+        self.assertEqual(swamp.why_failed({"data": {"message": "No endpoints found that support tool use", "statusCode": 404}}),
+                         ("No provider endpoint supports that request. No endpoints found that support tool use", 404))
+        self.assertEqual(swamp.why_failed({"data": {"message": "Model not found", "statusCode": 404}}),
+                         ("The provider doesn't have this model. Model not found", 404))
 
     def test_claude_usage_keeps_each_limit(self):
         event = {"rate_limit_info": {"unifiedWindows": {"five_hour": {"utilization": 0.2, "resetsAt": 5}, "seven_day": {"utilization": 0.83, "resetsAt": 9}}}}

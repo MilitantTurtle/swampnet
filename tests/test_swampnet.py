@@ -212,6 +212,22 @@ class Planning(Project):
         self.hub.human_call("bring_back", dict(id=a["id"]))
         self.assertIn("propose", self.run_as("claude", "next"))
 
+    def test_image_input_404_retries_instead_of_setting_aside(self):
+        self.build(dict(self.T1, owner="qwen", difficulty="medium"))
+        self.run_as("qwen", "next")
+        self.run_as("qwen", "failed", "This model can't read images. No endpoints found that support image input", "404")
+        a = self.agent("qwen")
+        self.assertEqual((a["aside"], a["fails"]), ("", 1))
+        self.assertIsNotNone(a["retry_at"])
+        self.assertTrue(any("read images" in x for x in self.said()))
+        self.pass_time(120)
+        prompt = self.run_as("qwen", "next")
+        self.assertIn("IMAGES: You can't read images directly.", prompt)
+        self.assertIn("say claude", prompt)
+        self.run_as("gemini", "failed", "The provider doesn't have this model. Model not found", "404")
+        g = self.agent("gemini")
+        self.assertEqual((g["state"], g["retry_at"]), ("aside", None))
+
     def test_an_aside_agent_gives_its_tasks_to_others(self):
         self.build(dict(self.T1, owner="auto", difficulty="hard"), dict(self.T2, owner="auto", difficulty="hard"))
         t = self.task(1)

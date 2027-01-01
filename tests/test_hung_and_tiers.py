@@ -75,6 +75,34 @@ class HungWatchdogTests(unittest.TestCase):
         t = self.hub._one("SELECT * FROM tasks WHERE id=?", self.tid)
         self.assertEqual(t["owner_id"], self.backup["id"])
 
+    def test_hung_alert_dedupes_heartbeat_rounding_jitter(self):
+        now = time.time()
+        self.hub._set("agents", self.worker["id"], ran_at=now - 10 * 3600, heard_at=now - 61 * 60, last_seen=now)
+        self.hub.state(self.pid)
+        # Simulate heard_at drifting by +1s from integer silence rounding
+        self.hub._set("agents", self.worker["id"], heard_at=now - 61 * 60 + 1)
+        alerts = [m for m in self.hub.state(self.pid)["messages"] if "no log activity" in m["body"]]
+        self.assertEqual(len(alerts), 1)
+
+    def test_lingering_watcher_after_stop_is_closed_once_silent(self):
+        badge = self.agent("worker")["badge"]
+        self.hub._set("agents", self.worker["id"], wake="watcher")
+        with self.hub.lock:
+            self.hub._idle(self.hub._badge(badge), "Nothing right now.")
+        # Still within grace window
+        self.assertEqual(self.hub._running(badge, ["30"])["text"], "")
+        # Past grace window on server, but app still printing output
+        self.hub.stopped_at[self.worker["id"]] = time.time() - core.IDLE_END_SECS - 5
+        self.assertEqual(self.hub._running(badge, ["10"])["text"], "")
+        # Past grace window AND app silent for IDLE_END_SECS
+        self.assertEqual(self.hub._running(badge, [str(core.IDLE_END_SECS + 1)])["text"], "stop")
+        msgs = [m["body"] for m in self.hub.state(self.pid)["messages"] if "stayed open" in m["body"]]
+        self.assertEqual(len(msgs), 1)
+        # Active agent (not asleep) is never stopped even if silent
+        self.hub._set("agents", self.worker["id"], asleep=0)
+        self.hub.stopped_at[self.worker["id"]] = time.time() - core.IDLE_END_SECS - 5
+        self.assertEqual(self.hub._running(badge, [str(core.IDLE_END_SECS + 1)])["text"], "")
+
 
 class TierTests(unittest.TestCase):
     def test_five_cost_tiers_and_six_strength_levels(self):

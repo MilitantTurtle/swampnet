@@ -651,9 +651,16 @@ def why_failed(error):
             text = f"{more.get('provider_name') or 'Its provider'} said: {said}"
     except (ValueError, KeyError, TypeError, AttributeError):
         pass
+    low = str(text).lower()
+    no_image = bool(re.search(r"support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images", low))
+    no_cap = not no_image and "no endpoints found that support" in low
     kind = {429: "The model is busy or out of requests for now. ", 402: "The account has no credit for this. ", 401: "The sign-in or key wasn't accepted. ",
             403: "The provider doesn't allow this. ", 404: "The provider doesn't have this model. "}.get(status, "")
-    if not kind and ("rate-limit" in str(error.get("type")) or "rate-limited" in str(text)):
+    if no_image:
+        kind = "This model can't read images. "
+    elif no_cap and status == 404:
+        kind = "No provider endpoint supports that request. "
+    elif not kind and ("rate-limit" in str(error.get("type")) or "rate-limited" in low):
         kind = "The model is busy or out of requests for now. "
     elif not kind and isinstance(status, int) and status >= 500:
         kind = "The company running the model has a problem. "

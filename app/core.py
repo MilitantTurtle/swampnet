@@ -144,6 +144,8 @@ HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or 
 FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
+RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
+IDLE_END_SECS = 120             # close a watcher app that stays silent this long after next returned STOP
 SEEN_RECENTLY = 20 * 60   # silence after which an agent counts as away...
 SEEN_RECENTLY_LOCAL = 60 * 60   # ...and for free local models, which are slower
 DIFF_LIMIT = 24000
@@ -216,7 +218,9 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self.waiting, self.polling = {}, {}        # agents in any waiting call; those in the free poller
         self.left, self.answered_at = {}, {}       # when an agent last ended such a call; when a project last got an answer about its plan
         self.began, self.goal_at = time.time(), {}  # when Swampnet started; when each project got its goal
-        self.hung_warned = {}                      # (agent_id, task_id, last_active) already posted in chat
+        self.hung_warned = {}                      # (agent_id, task_id) -> last_active already warned about
+        self.stopped_at = {}                       # agent_id -> time next() returned STOP to a watcher
+        self.no_vision = set()                     # agent ids that hit an image-input error at runtime
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
@@ -711,6 +715,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         return text
 
     def _deliver(self, a, unread, todo):
+        self.stopped_at.pop(a["id"], None)
         parts = []
         if unread:
             parts.append(self._mail_text(a, unread))
@@ -729,6 +734,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         self._set("agents", a["id"], asleep=1)
         self.db.commit()
         if a["wake"] == "watcher":
+            self.stopped_at[a["id"]] = time.time()
             return self._ok(f"STOP. {why} End your turn now. You will be started again when there is work.")
         return self._ok(f"{why}\n\nWHAT TO DO\nRun this command in the background, then end your turn:\n{self._cmd(a, 'wait')}\n"
                         "It finishes by itself when there is work for you. Do not check on it.")
@@ -828,6 +834,13 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
                 return self._ok("stop")
             if self.loaded and not self._model_ready(a):        # another model took its place: it must not answer for this one
                 return self._ok("stop")
+            # Close a watcher app (e.g. OpenCode stuck on an orphaned PTY child) that never exited after STOP
+            silence = max(0, int(args[0])) if args else 0
+            stopped = self.stopped_at.get(a["id"])
+            if stopped and a["asleep"] and args and silence >= IDLE_END_SECS and now - stopped >= IDLE_END_SECS:
+                self.stopped_at.pop(a["id"], None)
+                self._post(a["project_id"], "Swampnet", f"{a['name']} stayed open after finishing its turn; closed its lingering app so it can pick up new work.", kind="event")
+                return self._ok("stop")
             # OpenCode keeps trying for hours when a day's free requests are gone, so end that run
             left = from_openrouter(a) and (self._account(a) or {}).get("left_pct")
             return self._ok("stop" if left == 0 and self._is_out(a) else "")
@@ -886,10 +899,11 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             if not info:
                 continue
             last, t = info
-            key = (a["id"], t["id"], int(last))
-            if key in self.hung_warned:
+            key = (a["id"], t["id"])
+            prev = self.hung_warned.get(key)
+            if prev is not None and abs(last - prev) < 60:
                 continue
-            self.hung_warned[key] = True
+            self.hung_warned[key] = last
             self._post(p["id"], "Swampnet", f"{a['name']} has had no log activity on task {t['num']} for over an hour. Stop & retry it, or pass the task on.", kind="event")
 
     def _last_task(self, a, p):
@@ -1104,6 +1118,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         if not args[1:] and a["aside"]:    # the owner opened its watcher again
             self._bring_back(a)
         if args[1:]:                       # each start is a new conversation
+            self.stopped_at.pop(a["id"], None)
             self._set("agents", a["id"], ctx_used=None, ctx_full=None, ctx_short=0, ran_at=time.time(), heard_at=None)
         if args[1:] and from_openrouter(a):
             return json.dumps({"model": a["model"], "context": a["context"], "effort": a["effort"],
@@ -1133,6 +1148,27 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             self._set("agents", a["id"], trouble=self._reason(args), trouble_at=time.time())
         return ""
 
+    def _vision_teammate(self, a, p):
+        """Best non-aside, available teammate that can read images (prefers automatic watchers over paste)."""
+        cands = [g for g in self._agents(p["id"], joined=True)
+                 if g["id"] != a["id"] and not g["aside"] and not self._is_out(g)
+                 and "read images" in {x.lower() for x in self._can_do(g)}]
+        if not cands:
+            return None
+        cands.sort(key=lambda g: (0 if g["wake"] == "watcher" else 1, -(g["strength"] or 0), g["name"]))
+        return cands[0]
+
+    def _vision_hint(self, a, p):
+        """Short prompt hint when this agent can't read images itself."""
+        can_img = "read images" in {x.lower() for x in self._can_do(a)}
+        if a["id"] not in self.no_vision and (can_img or self.vision_for(a) is not False):
+            return ""
+        mate = self._vision_teammate(a, p)
+        if not mate:
+            return "\n\nIMAGES: You can't read images directly. Do not open image files yourself."
+        return (f"\n\nIMAGES: You can't read images directly. Do not open image files yourself; ask {mate['name']} instead:\n"
+                + self._cmd(a, f'say {mate["name"]} "Please read path/to/image.png and describe what you see."'))
+
     def _do_failed(self, a, p, args):
         """Its app stopped with an error. It is tried again after a while, and set aside when that keeps failing."""
         self._clock_off(owner=a["id"])
@@ -1140,13 +1176,19 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             self._check_limits(p)
             return ""
         why, fails = self._reason(args), a["fails"] + 1
-        hopeless = (args[1:] or [""])[0].isdigit() and int(args[1]) in HOPELESS
+        code = int(args[1]) if (args[1:] or [""])[0].isdigit() else None
+        is_image_err = bool(re.search(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images", why, re.I))
+        if is_image_err:
+            self.no_vision.add(a["id"])
+        hopeless = code in HOPELESS and not (code == 404 and RETRYABLE_404_RE.search(why))
         again = time.time() + RETRY[fails - 1] if p["retry"] and not hopeless and fails <= len(RETRY) else None
         self._set("agents", a["id"], trouble=why, trouble_at=a["trouble_at"] or time.time(), fails=fails, retry_at=again)
         if fails >= 3 or not again:
             self._put_aside(p, a, f"{why}" + (f" It failed {fails} times." if fails > 1 else ""))
         elif fails == 1:
-            self._post(p["id"], "Swampnet", f"{a['name']} ran into a problem: {why} It is tried again by itself.", kind="alert")
+            mate = self._vision_teammate(a, p) if is_image_err else None
+            tip = f" It can ask {mate['name']} to read images instead." if mate else ""
+            self._post(p["id"], "Swampnet", f"{a['name']} ran into a problem: {why}{tip} It is tried again by itself.", kind="alert")
         return ""
 
     @staticmethod
@@ -1391,7 +1433,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
             text += f"\n\nNOTE FROM {self.human.upper()}:\n{t['note']}"
         if t["progress"]:
             text += f"\n\nYOUR LAST PROGRESS NOTE ({_ago(t['progress_at'])}):\n{t['progress']}"
-        text += self._read_if_needed(p) + self._needs_text(a, t)
+        text += self._read_if_needed(p) + self._needs_text(a, t) + self._vision_hint(a, p)
         return (text + "\n\nWHAT TO DO\nDo the task now. Check in every 4-5 steps with a short note so you pick up "
                 f"urgent messages from {self.human} and don't lose progress:\n"
                 + self._cmd(a, f'note {n} "what is done and what is left"') + "\nWhen it is finished, run:\n"
@@ -1509,6 +1551,7 @@ class Hub(Undo, Checks, Usage, Team, Sync, Projects, Speed, skills.Skills, Estim
         strays = json.loads(t["strays"])
         if strays:
             text += "\nCHANGED OUTSIDE THE TASK'S FILES (may be someone else):\n" + "\n".join("- " + s for s in strays[:20]) + "\n"
+        text += self._vision_hint(a, p)
         return (text + f"\nCHANGES\n{diff}\n\nWHAT TO DO\nLook for real mistakes: wrong behaviour, missing parts, broken cases. "
                 "Ignore style. Do not edit the files yourself.\nIf it is right, run:\n" + self._cmd(a, f'approve {n} "what you checked"')
                 + "\nIf it has mistakes, run:\n" + self._cmd(a, f'reject {n} "each mistake and where it is"')
