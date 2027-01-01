@@ -4,7 +4,7 @@ One place for Claude Code, Antigravity, models on your own computer and other AI
 
 <img src="docs/screenshots/overview.png" alt="A project being built: agents and their usage on the left, the conversation in the middle, tasks on the right">
 
-<details>
+<details open>
 <summary><b>More screenshots</b></summary>
 
 **You approve the plan before anyone builds**
