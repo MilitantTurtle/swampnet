@@ -229,7 +229,7 @@ function drawTop() {
   const ownBar = WINDOW === "own" && !!S.windows;
   document.body.classList.toggle("own-win", ownBar);
   document.body.classList.toggle("win-max", ownBar && winMaxed);
-  const winBtns = ownBar ? `<div class="win-controls"><button type="button" class="plain win-btn" data-act="win-min" aria-label="Minimize" title="Minimize">&#8722;</button><button type="button" class="plain win-btn" data-act="win-max" aria-label="Maximize or restore" title="${winMaxed ? "Restore" : "Maximize"}">${winMaxed ? "&#10064;" : "&#9633;"}</button><button type="button" class="plain win-btn win-close" data-act="win-close" aria-label="Close" title="Close">&#10005;</button></div>` : "";
+  const winBtns = ownBar ? `<div class="win-controls"><button type="button" class="plain win-btn" data-act="win-min" aria-label="Minimize" title="Minimize"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10" stroke="currentColor" stroke-width="1" shape-rendering="crispEdges"/></svg></button><button type="button" class="plain win-btn" data-act="win-max" aria-label="Maximize or restore" title="${winMaxed ? "Restore" : "Maximize"}">${winMaxed ? '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 2.5V.5h7v7h-2" fill="none" stroke="currentColor" stroke-width="1" shape-rendering="crispEdges"/><rect x="0.5" y="2.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1" shape-rendering="crispEdges"/></svg>' : '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1" shape-rendering="crispEdges"/></svg>'}</button><button type="button" class="plain win-btn win-close" data-act="win-close" aria-label="Close" title="Close"><svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9" stroke="currentColor" stroke-width="1"/></svg></button></div>` : "";
   const at = p ? STAGES.findIndex(([k]) => k === (p.phase === "approval" ? "agreeing" : p.phase)) : -1;
   put($("top"), `${S.projects.length ? `<button class="plain" data-act="side" aria-expanded="${side}" aria-label="Projects and agents" title="Projects and agents">&#9776;</button>` : ""}<div class="brand"><img src="icon.svg" alt="">Swampnet</div>` + (p ? `
     ${side ? "" : `<strong id="here">${esc(p.name)}</strong>`}
@@ -995,7 +995,9 @@ const watchOutBox = (slug) => {
   if (!slug) return "";
   if (!ratings?.watch_out?.[slug]) loadWatchOut(slug);
   const t = watchOutText(slug);
-  return t ? `<div class="watch-out" title="${esc(t)}"><strong>⚠ Watch out:</strong> ${esc(t)}</div>` : "";
+  if (!t) return "";
+  const key = `watch-${slug}`, isOpen = folded(key, false);
+  return `<details class="watch-fold" data-fold="${esc(key)}"${isOpen ? " open" : ""}><summary><span>&#9888; Watch out</span><span class="watch-hint">${isOpen ? "Hide" : "Click to read caveat"}</span></summary><div class="watch-body">${esc(t)}</div></details>`;
 };
 const customSlugOf = (text) => String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32).replace(/-$/, "");
 
@@ -1046,7 +1048,18 @@ const apiModelMeta = (short, target) => {
 };
 const flCatLabel = (c) => ({ permanent: "Permanent free", renewable: "Daily/monthly free", trial_credit: "Trial credit", local: "Local" }[c] || "");
 const flCardLabel = (s) => ({ no: "No card", registration: "Sign-up", phone_verification: "Phone check", credit_card: "Card needed" }[s] || "");
-const flLimits = (fl) => [fl?.rate_limit, fl?.daily_limit].map((x) => String(x || "").trim()).filter((x) => x && !/^see provider$/i.test(x)).join(" · ");
+const flLimits = (fl) => {
+  const seen = [], parts = [fl?.rate_limit, fl?.daily_limit].map((x) => String(x || "").trim()).filter((x) => x && !/^see provider$/i.test(x));
+  for (const p of parts) {
+    const cleaned = seen.length && /^varies by model\b/i.test(p) && seen.some((s) => /^varies by model\b/i.test(s))
+      ? p.replace(/^varies by model\s*(?:\([^)]*\))?\.?\s*/i, "").trim()
+      : p;
+    const norm = cleaned.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    if (!norm || seen.some((s) => { const sn = s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); return sn === norm || sn.includes(norm); })) continue;
+    seen.push(cleaned);
+  }
+  return seen.join(" · ");
+};
 const isOffer = (a) => (a?.model || "").startsWith("openrouter/");
 const offerOf = (model) => (offers || []).find((m) => `openrouter/${m.id}` === model);
 const withOffer = (d) => offerOf(d.model) ? { ...d, context: offerOf(d.model).context } : d;
@@ -1338,9 +1351,10 @@ const DIALOGS = {
     const flSlug = isCustom ? customFlSlug : (prov.flSlug || "");
     const fl = flSlug ? ratings?.free_llm?.[flSlug] : null;
     const cmd = ocCmd("login", target);
+    const shortCmd = `opencode auth login ${target}`;
     const account = drafts["d-api-account"] ?? prov.account;
-    const tabs = `<div class="tabs" style="margin-bottom:4px"><button type="button" data-act="api-tab" data-tab="connected" aria-pressed="${apiTab === "connected"}">Connected${totalAdded ? ` (${totalAdded})` : ""}</button><button type="button" data-act="api-tab" data-tab="connect" aria-pressed="${apiTab === "connect"}">Connect a provider</button><button type="button" data-act="api-tab" data-tab="best" aria-pressed="${apiTab === "best"}">Best free right now</button><button type="button" data-act="api-tab" data-tab="value" aria-pressed="${apiTab === "value"}">Best value</button></div>`;
-    const credit = `<p class="small muted">Free-tier limits &amp; uptime from <a href="https://free-llm.com" target="_blank" rel="noopener">free-llm.com</a> · Scores: <a href="https://artificialanalysis.ai/" target="_blank" rel="noopener">Artificial Analysis</a> (via OpenRouter${ratings?.aa_on ? " + API v2" : ""}) &amp; SWE-bench · Pricing: models.dev.</p>`;
+    const tabs = `<div class="tabs"><button type="button" data-act="api-tab" data-tab="connected" aria-pressed="${apiTab === "connected"}">Connected${totalAdded ? ` (${totalAdded})` : ""}</button><button type="button" data-act="api-tab" data-tab="connect" aria-pressed="${apiTab === "connect"}">Connect a provider</button><button type="button" data-act="api-tab" data-tab="best" aria-pressed="${apiTab === "best"}">Best free right now</button><button type="button" data-act="api-tab" data-tab="value" aria-pressed="${apiTab === "value"}">Best value</button></div>`;
+    const credit = `<div class="api-credit"><p class="small muted">Free-tier limits &amp; uptime from <a href="https://free-llm.com" target="_blank" rel="noopener">free-llm.com</a> · Scores: <a href="https://artificialanalysis.ai/" target="_blank" rel="noopener">Artificial Analysis</a> (via OpenRouter${ratings?.aa_on ? " + API v2" : ""}) &amp; SWE-bench · Pricing: models.dev.</p></div>`;
 
     const customModelSection = (sc, flObj) => {
       const sk = sc.slug;
@@ -1486,7 +1500,7 @@ const DIALOGS = {
       if (!totalAdded) {
         return `<div class="stack"><h2>Connected providers</h2>${tabs}
           <p class="muted">No providers connected yet. Connect one to browse its models.</p>
-          <div class="row">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Done</button><button type="button" class="primary" data-act="api-tab" data-tab="connect" style="margin-left:auto">Connect a provider</button></div></div>`;
+          <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Done</button><button type="button" class="primary" data-act="api-tab" data-tab="connect" style="margin-left:auto">Connect a provider</button></div></div>`;
       }
       const matchOffer = (short) => {
         if (!offers?.length) return null;
@@ -1504,7 +1518,7 @@ const DIALOGS = {
         const headTag = sFl?.category === "permanent" ? `<span class="free-tag">Free</span>` : sFl?.category === "trial_credit" ? `<span class="meta-tag">Trial credit</span>` : sFl?.category === "renewable" ? `<span class="free-tag">Free tier</span>` : `<span class="meta-tag">Custom</span>`;
         const limits = flLimits(sFl);
         const body = isOpen ? `<div class="stack" style="gap:8px">
-          ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
+          ${limits ? `<div class="small limits-line"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
           ${watchOutBox(sFlSlug)}
           ${customModelSection(sc, sFl)}
         </div>` : "";
@@ -1551,7 +1565,7 @@ const DIALOGS = {
           }).join("");
           body = `<div class="stack" style="gap:8px">
             <div class="row" style="justify-content:space-between;flex-wrap:wrap"><span class="small muted">${n} model${n === 1 ? "" : "s"} in OpenCode</span><div class="row"><button type="button" class="plain" data-act="oc-reload" data-target="${esc(id)}">Reload</button><button type="button" class="plain" data-act="copy-logout" data-target="${esc(id)}" title="Copy command to log out">Log out</button></div></div>
-            ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
+            ${limits ? `<div class="small limits-line"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
             ${watchOutBox(pFlSlug)}
             ${!st || st.loading ? `<p class="small muted">Loading models…</p>`
               : st.error ? `<p class="small late">${esc(st.error)}</p>`
@@ -1580,18 +1594,22 @@ const DIALOGS = {
       const limits = flLimits(fl);
       const keySite = fl?.website || "";
       const headTag = fl?.category === "permanent" ? `<span class="free-tag">Free</span>` : fl?.category === "trial_credit" ? `<span class="meta-tag">Trial credit</span>` : fl?.category === "renewable" ? `<span class="free-tag">Free tier</span>` : "";
-      const infoCard = `<div class="prov-card"><div class="row" style="justify-content:space-between"><div><strong>${esc(cName || "Custom OpenAI-compatible API")}</strong>${headTag}</div><div class="row">${statusDot}</div></div>
-        ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
+      const hasInfo = !!(keySite || fl?.key_help_url || limits || flSlug);
+      const infoCard = hasInfo ? `<div class="prov-card">
+        <div class="step-head"><div class="row" style="gap:8px;flex-wrap:nowrap"><span class="step-num">1</span><span class="small muted step-label">Get your API key</span></div><div class="row">${statusDot}</div></div>
+        <div class="row" style="justify-content:space-between"><div><strong>${esc(cName || "Custom OpenAI-compatible API")}</strong>${headTag}</div></div>
+        ${limits ? `<div class="small limits-line"><strong>Limits:</strong> ${esc(limits)}</div>` : ""}
         ${watchOutBox(flSlug)}
-        ${(keySite || fl?.key_help_url) ? `<div class="row">${keySite ? `<a class="btn primary" href="${esc(keySite)}" target="_blank" rel="noopener">Open key page ↗</a>` : ""}${fl?.key_help_url ? `<a class="btn" href="${esc(fl.key_help_url)}" target="_blank" rel="noopener">Setup guide ↗</a>` : ""}</div>` : ""}</div>`;
-      const editForm = `<form data-form="custom-api" class="stack">
+        ${(keySite || fl?.key_help_url) ? `<div class="row">${keySite ? `<a class="btn outline-accent" href="${esc(keySite)}" target="_blank" rel="noopener">Open key page ↗</a>` : ""}${fl?.key_help_url ? `<a class="btn" href="${esc(fl.key_help_url)}" target="_blank" rel="noopener">Setup guide ↗</a>` : ""}</div>` : ""}</div>` : "";
+      const editForm = `<div class="prov-card">${hasInfo ? `<div class="step-head"><div class="row" style="gap:8px;flex-wrap:nowrap"><span class="step-num">2</span><span class="small muted step-label">Enter provider details &amp; key</span></div></div>` : ""}
+        <form data-form="custom-api" class="stack">
           <div class="two">${field("Name", `<input name="name" ${draftAttr("d-custom-name")} required value="${esc(cName)}" placeholder="UncensoredLabs">`)}
             ${field("Base URL", `<input name="base_url" ${draftAttr("d-custom-url")} required value="${esc(cUrl)}" placeholder="https://example.com/v1">`)}</div>
           ${field("API key", `<input type="password" name="key" ${draftAttr("d-custom-key")} autocomplete="off" placeholder="Paste your API key" required>`, "Stored locked with Windows DPAPI. Never written to OpenCode.")}
           <input type="hidden" name="slug" value="">
           <input type="hidden" name="fl_slug" value="${esc(flSlug)}">
           <div class="row"><button class="primary">Save provider</button></div>
-        </form>`;
+        </form></div>`;
       return `<div class="stack"><h2>Add an API</h2>${tabs}
         ${field("Provider", provSelect)}
         ${infoCard}
@@ -1604,19 +1622,23 @@ const DIALOGS = {
     const badges = [isSub ? `<span class="meta-tag">Subscription</span>` : provFreeTag(prov) ? `<span class="free-tag">Free</span>` : "", fl?.category ? `<span class="meta-tag">${esc(flCatLabel(fl.category))}</span>` : "",
       !isSub && fl?.signup ? `<span class="meta-tag">${esc(flCardLabel(fl.signup))}</span>` : ""].filter(Boolean).join("");
     const limits = flLimits(fl);
-    const infoCard = `<div class="prov-card"><div class="row" style="justify-content:space-between"><div><strong>${esc(prov.label)}</strong>${badges}</div><div class="row">${statusDot}</div></div>
-      ${limits ? `<div class="limit-note"><strong>Limits:</strong> ${esc(limits)}</div>` : isSub ? `<div class="small muted">Uses your existing subscription quota.</div>` : ""}
+    const infoCard = `<div class="prov-card">
+      <div class="step-head"><div class="row" style="gap:8px;flex-wrap:nowrap"><span class="step-num">1</span><span class="small muted step-label">Get your API key</span></div><div class="row">${statusDot}</div></div>
+      <div><strong>${esc(prov.label)}</strong>${badges}</div>
+      ${limits ? `<div class="small limits-line"><strong>Limits:</strong> ${esc(limits)}</div>` : isSub ? `<div class="small muted">Uses your existing subscription quota.</div>` : ""}
       ${watchOutBox(prov.flSlug || "")}
-      <div class="row"><a class="btn primary" href="${esc(prov.keyUrl)}" target="_blank" rel="noopener">Open the key page ↗</a>${fl?.key_help_url ? `<a class="btn" href="${esc(fl.key_help_url)}" target="_blank" rel="noopener">Setup guide ↗</a>` : ""}</div></div>`;
+      <div class="row"><a class="btn outline-accent" href="${esc(prov.keyUrl)}" target="_blank" rel="noopener">Open key page ↗</a>${fl?.key_help_url ? `<a class="btn" href="${esc(fl.key_help_url)}" target="_blank" rel="noopener">Setup guide ↗</a>` : ""}</div></div>`;
+    const step2Card = `<div class="prov-card">
+      <div class="row" style="gap:8px;flex-wrap:nowrap"><span class="step-num">2</span><span>Run this in ${S.windows ? "Command Prompt" : "a terminal"} and paste your <strong>${esc(prov.label)}</strong> key</span></div>
+      <div class="cmd-box"><code title="${esc(cmd)}">${esc(shortCmd)}</code><button type="button" data-act="copy-api">Copy</button></div>
+      <p class="small muted">Copies the full OpenCode command. OpenCode keeps the key — Swampnet never sees it (only needed for APIs or local models, not Claude Code or Antigravity).</p></div>`;
     return `<div class="stack"><h2>Add an API</h2>${tabs}
       ${field("Provider", provSelect)}
       ${infoCard}
       ${target === "openrouter" ? `<p class="small muted">Tip: Swampnet also has its built-in <strong>Models from OpenRouter</strong> button if you want Swampnet to track daily dollar limits automatically.</p>` : ""}
-      <p>Run this in ${S.windows ? "Command Prompt" : "a terminal"} and paste your <strong>${esc(prov.label)}</strong> key:</p>
-      <div class="row" style="flex-wrap:nowrap"><code style="flex:1;overflow-wrap:anywhere">${esc(cmd)}</code><button type="button" data-act="copy-api">Copy</button></div>
-      <p class="small muted">OpenCode keeps the key. Swampnet never sees it. OpenCode is only needed for APIs or local models — not for Claude Code or Antigravity.</p>
+      ${step2Card}
       ${credit}
-      <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Skip</button><button type="button" class="primary" data-act="api-check" style="margin-left:auto">I've signed in — Check models</button></div></div>`;
+      <div class="row dialog-foot">${S.openrouter ? '<button type="button" data-act="add-back">Back</button>' : ""}<button type="button" class="primary" data-act="api-check" style="margin-left:auto"><span class="step-num step-num-on">3</span>I've signed in — Check models</button></div></div>`;
   },
 
   pasting: (id) => { const a = byId(id); return a && `<div class="stack"><h2>Paste this into ${who(a)}</h2><p>Open its app in the project folder, <code>${esc(S.project.folder)}</code>, and paste this in. ${POLLS} Swampnet no longer starts it in this project. The others stay as they are.</p>${inOpenCode(a) ? `<p class="small muted">${OPENCODE}</p>` : ""}
@@ -2212,7 +2234,10 @@ document.addEventListener("toggle", (e) => {
     const nextVal = e.target.open ? "1" : "0";
     const changed = localStorage[`fold-${k}`] !== nextVal;
     localStorage[`fold-${k}`] = nextVal;
-    if (changed && k.startsWith("conn-") && open?.kind === "api" && apiTab === "connected") {
+    if (k.startsWith("watch-")) {
+      const h = e.target.querySelector(".watch-hint");
+      if (h) h.textContent = e.target.open ? "Hide" : "Click to read caveat";
+    } else if (changed && k.startsWith("conn-") && open?.kind === "api" && apiTab === "connected") {
       if (e.target.open && e.target.dataset?.ocFold && !ocModelsCache[e.target.dataset.ocFold]) loadOCProviderModels(e.target.dataset.ocFold);
       else drawDialog();
     } else if (changed && k.startsWith("local-oc-") && open?.kind === "local") {
