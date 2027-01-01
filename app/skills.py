@@ -1,16 +1,16 @@
 """Special things that only some agents can do, such as making images.
 
-What an agent can do is in `agents.skills`: words separated by commas, "" for what its app can usually do, or "none".
+What an agent can do is in `agents.skills`: words separated by commas, "" for what its app can usually do (abilities.py), or "none".
 What a task needs is in `tasks.needs`. It goes to an agent that can do it. These things don't always work (Antigravity's
 image maker has limits of its own, for example), so there is always a way out: a simple version that says it is one.
 """
 import json
 import struct
 
-from .files import Oops
+from .abilities import ABILITIES, entry
+from .files import Oops, matches
+from .signin import OTHER_MODELS
 
-USUAL = {"claude": "search the web, read images", "gemini": "make images, search the web, read images",
-         "gpt": "search the web, read images"}      # Claude Code, Antigravity and Codex
 PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
@@ -23,24 +23,32 @@ def _split(text):
     return out[:10]
 
 
-def can_do(agent, extra_vision=None):
-    """What an agent can do. The usual things belong to an app, so a model that runs in OpenCode doesn't get them.
+def own_app(agent):
+    """Does it run in its maker's app? The usual things belong to an app, so a model that runs in OpenCode doesn't get them."""
+    return not agent["runs_on"] and "/" not in (agent["model"] or "")
+
+
+def usual(agent, extra_vision=None, missing=("no paid plan",)):
+    """What it can do as far as Swampnet knows. `missing`: which of the "unless" in abilities.py hold for it.
     `extra_vision`: optional bool from ratings DB or Launchpad profile `mmproj`/vision flag."""
-    said = _split(agent["skills"])
-    if [x.lower() for x in said] == ["none"]:
-        return []
-    if said:
-        return said
-    own_app = not agent["runs_on"] and "/" not in (agent["model"] or "")
-    out = _split(USUAL.get(agent["family"])) if own_app else []
-    if extra_vision is True and "read images" not in (x.lower() for x in out):
+    missing = set(missing) | ({"other model"} if OTHER_MODELS.search(agent["model"] or "") else set())
+    out = [x["what"] for x in ABILITIES.get(agent["family"], ()) if x.get("unless") not in missing] if own_app(agent) else []
+    if extra_vision is True and "read images" not in out:
         out.append("read images")
     return out
 
 
-def able(agent, needs, extra_vision=None):
-    has = {x.lower() for x in can_do(agent, extra_vision)}
-    return all(n.lower() in has for n in needs)
+def can_do(agent, extra_vision=None, missing=("no paid plan",)):
+    """What an agent can do: what its owner says, or else the usual things."""
+    said = _split(agent["skills"])
+    if [x.lower() for x in said] == ["none"]:
+        return []
+    return said or usual(agent, extra_vision, missing)
+
+
+def tool(agent, what, part="tool"):
+    """What its app calls the tool for this, or (`part` "how") how to use it. "" when that isn't known."""
+    return entry(agent["family"], what).get(part, "") if own_app(agent) else ""
 
 
 def _picture_size(b):
@@ -82,9 +90,38 @@ def about(path, data):
 
 
 class Skills:
+    def _missing(self, a):
+        """Which of the "unless" in abilities.py hold for this agent now."""
+        out, p = set(), self._one("SELECT commands FROM projects WHERE id=?", a["project_id"])
+        if p and not p["commands"] and a["wake"] == "watcher":
+            out.add("edits only")
+        acc = self._one("SELECT plan FROM accounts WHERE id=?", a["account_id"]) if a["account_id"] else None
+        if not acc or acc["plan"] in ("", "free", "unknown", "key"):      # with an API key each image costs extra
+            out.add("no paid plan")
+        return out
+
+    def _usual(self, a):
+        """What is ticked for it when its owner hasn't chosen."""
+        return usual(a, self.vision_for(a), self._missing(a))
+
+    def _do_account(self, a, p, args):
+        """Its watcher says which plan its app is signed in with, such as "plus"."""
+        acc = self._account(a)
+        if acc:
+            self._set("accounts", acc["id"], plan=args[0].strip().lower()[:40])
+        return ""
+
+    def _do_picture(self, a, p, args):
+        """May it put a picture here? Its own command then copies it (see `picture` in swamp.py). Answers with the project's folder."""
+        t = self._one("SELECT * FROM tasks WHERE owner_id=? AND status IN ('doing','changes')", a["id"])
+        if not t:
+            raise Oops("You have no task in progress.")
+        if not any(matches(args[0], x) for x in json.loads(t["files"])):
+            raise Oops(f"{args[0]} isn't one of the files of task {t['num']}. They are: {', '.join(json.loads(t['files']))}")
+        return p["folder"]
+
     def _can_do(self, a):
-        extra = self.vision_for(a) if hasattr(self, "vision_for") else None
-        out = can_do(a, extra)
+        out = can_do(a, self.vision_for(a), self._missing(a))
         if a["id"] in getattr(self, "no_vision", ()):        # its model turned a picture down
             out = [x for x in out if x.lower() != "read images"]
         return out
@@ -94,16 +131,18 @@ class Skills:
         return all(n.lower() in has for n in needs)
 
     def _known(self, p):
-        """{ability: [names]} for everyone in the project who isn't set aside."""
+        """{ability: [agents]} for everyone in the project who isn't set aside."""
         out = {}
         for a in self._agents(p["id"], joined=True):
             for x in () if a["aside"] else self._can_do(a):
-                out.setdefault(x.lower(), []).append(a["name"])
+                out.setdefault(x.lower(), []).append(a)
         return out
 
     def _known_text(self, p):
-        known = self._known(p)
-        return "WHAT ONLY SOME OF THE TEAM CAN DO\n" + "\n".join(f"- {x}: {', '.join(who)}" for x, who in known.items()) + "\n\n" if known else ""
+        """For the planners, with the name of the tool where there is one: "make images: neon (with Nano Banana)"."""
+        known, name = self._known(p), lambda a, x: a["name"] + (f" (with {tool(a, x)})" if tool(a, x) else "")
+        return ("WHAT ONLY SOME OF THE TEAM CAN DO\n" + "\n".join(f"- {x}: {', '.join(name(a, x) for a in who)}" for x, who in known.items())
+                + "\nUse these where they make the result better. If a task should use such a tool, say so in its details.\n\n" if known else "")
 
     def _check_needs(self, p, t):
         """A task can only ask for what somebody can do."""
@@ -125,8 +164,12 @@ class Skills:
         if not self._able(a, needs):
             return (f"\n\nTHIS TASK NEEDS SOMEONE WHO CAN: {what}\nNobody who can is free, so make a simple version that works in its place, for example "
                     f"a background drawn with code. Don't say that it is more than that. When it is finished, run this in place of the usual done:\n{simple}")
-        return (f"\n\nTHIS TASK NEEDS YOU TO: {what}\nUse your app's own tool for it. If that saves files somewhere else, copy them into the "
-                "project, to the files listed above. Look at the result before you finish.\nIf the tool is missing or fails twice, don't keep trying. Make a simple "
+        how = " ".join(filter(None, (tool(a, n, "how") for n in needs))) or "Use your app's own tool for it."
+        if "make images" in (n.lower() for n in needs):
+            how += (" To bring a saved image into the project, to one of the files listed above, run:\n" + self._cmd(a, 'picture "path/to/the saved image" path/in/project.jpg')
+                    + "\nWithout the first path it lists the newest saved images.")
+        return (f"\n\nTHIS TASK NEEDS YOU TO: {what}\n{how}\nIf a tool saves other files somewhere else, copy them into the "
+                "project too. Look at the result before you finish.\nIf the tool is missing or fails twice, don't keep trying. Make a simple "
                 "version that works in its place, for example a background drawn with code. Never say that you used the tool when you didn't. "
                 f"Then run this in place of the usual done:\n{simple}")
 

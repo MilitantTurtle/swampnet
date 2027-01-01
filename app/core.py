@@ -90,7 +90,7 @@ COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents
            # busy: seconds its agent has worked on it. tick_at: since when it is at it now. See speed.py.
            ("tasks", "busy", "REAL DEFAULT 0"), ("tasks", "tick_at", "REAL"),
            # skills, needs and simple: see skills.py
-           ("agents", "skills", "TEXT DEFAULT ''"), ("tasks", "needs", "TEXT DEFAULT '[]'"), ("tasks", "simple", "INTEGER DEFAULT 0"),
+           ("agents", "skills", "TEXT DEFAULT ''"), ("accounts", "plan", "TEXT DEFAULT ''"), ("tasks", "needs", "TEXT DEFAULT '[]'"), ("tasks", "simple", "INTEGER DEFAULT 0"),
            # guess: its agent still has to judge how hard it is
            ("tasks", "guess", "INTEGER DEFAULT 0"),
            # now_: what it runs on, and who says so ("app" or "says"). did_: what a task was done with ("you" when its owner corrected it)
@@ -149,7 +149,7 @@ QUIET = 5 * 60            # seconds an agent's app may be silent before the page
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
 HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or message) during building before flagging as hung
-FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed", "blocked"}      # not sent by the agent itself
+FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed", "blocked", "account"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
@@ -2713,7 +2713,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
                 self.changed.wait(end - time.time())
             self._settle_accounts()
             self.db.commit()
-            out = {"rev": self.rev, "human": self.human, "preferences": self.preferences(), "now": time.time(), "families": FAMILIES, "usual": skills.USUAL, "team": self.team(),
+            out = {"rev": self.rev, "human": self.human, "preferences": self.preferences(), "now": time.time(), "families": FAMILIES, "usual": skills.ABILITIES, "team": self.team(),
                    "projects": self._all("SELECT id,name,phase,paused,archived FROM projects ORDER BY id DESC"),
                    "accounts": [{k: v for k, v in x.items() if k not in ("models", "models_at")} for x in self._all("SELECT * FROM accounts ORDER BY name")], "project": None, "loaded": self.loaded["name"] if self.loaded else ""}
             p = self._one("SELECT * FROM projects WHERE id=?", pid) if pid else None
@@ -2752,7 +2752,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
                 a["hung_task"] = hung[1]["id"] if hung else None
             speeds = self._speeds()
             for a in agents:
-                a["can"] = self._can_do(a)
+                a["can"], a["usual"] = self._can_do(a), self._usual(a)
                 a["speed"] = speeds.get(model_of(a).lower())
             p["then_hold"] = json.loads(p["then_hold"]) if p["then_hold"] else None
             planning = [a["id"] for a in self._planners(p)]

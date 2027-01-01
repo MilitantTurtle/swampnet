@@ -2,6 +2,13 @@
 
 Swampnet shows this before you update. Older versions are described in the [commits](https://github.com/MilitantTurtle/swampnet/commits/main).
 
+## 0.37.0
+
+- **Can also do** is filled in for Claude Code, Antigravity and Codex, as ticks that you can change
+- The planners know which tool it is, such as Nano Banana for images in Antigravity, and the agent is told how to use it
+- Antigravity can put its images into the project without needing permission for other commands
+- Claude Code is no longer given web searches where it isn't allowed to do them
+
 ## 0.36.0
 
 - Save points: the whole project is saved before and after each task, and when you press **Save now**. Go back to any of them with **Save points**, above the tasks

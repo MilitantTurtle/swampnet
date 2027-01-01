@@ -1,14 +1,18 @@
 """What only some agents can do, and pictures."""
+import contextlib
+import io
 import json
 import os
+import shutil
 import struct
 import sys
 import unittest
 import zlib
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_swampnet as base  # noqa: E402
-from app import skills  # noqa: E402
+from app import skills, swamp  # noqa: E402
 
 
 def png(w, h, shade=0):
@@ -38,14 +42,64 @@ class Skills(base.Project):
 
     def test_what_an_agent_can_do(self):
         a = dict(skills="", family="gemini", model="", runs_on="")
-        self.assertEqual(skills.can_do(a), ["make images", "search the web", "read images"])
+        self.assertEqual(skills.can_do(a), ["make images", "search the web", "read images", "read PDFs", "watch videos", "listen to audio"])
+        self.assertNotIn("watch videos", skills.can_do(dict(a, model="Claude Opus 5.6")))
+        self.assertIn("make images", skills.can_do(dict(a, model="Claude Opus 5.6")))
         self.assertEqual(skills.can_do(dict(a, model="openrouter/google/gemini")), [])
         self.assertEqual(skills.can_do(dict(a, model="openrouter/google/gemini"), extra_vision=True), ["read images"])
         self.assertEqual(skills.can_do(dict(a, model="openrouter/google/gemini"), extra_vision=False), [])
         self.assertEqual(skills.can_do(dict(a, skills="none")), [])
         self.assertEqual(skills.can_do(dict(a, skills="none"), extra_vision=True), [])
         self.assertEqual(skills.can_do(dict(a, family="qwen", skills="Make Sounds, make sounds")), ["Make Sounds"])
-        self.assertEqual(skills.can_do(dict(skills="", family="claude", model="", runs_on="")), ["search the web", "read images"])
+        self.assertEqual(skills.can_do(dict(skills="", family="claude", model="", runs_on="")), ["search the web", "read images", "read PDFs"])
+
+    def test_the_list_follows_the_project_and_the_plan(self):
+        can = lambda name: self.hub._can_do(self.hub._agent(self.agent(name)["id"]))  # noqa: E731
+        self.assertIn("search the web", can("claude"))
+        self.hub._set("projects", self.pid, commands=0)
+        self.hub._set("agents", self.agent("claude")["id"], wake="watcher")
+        self.assertNotIn("search the web", can("claude"))           # nobody is there to allow it
+        self.change("claude", skills="search the web")
+        self.assertIn("search the web", can("claude"))              # its owner knows better
+        self.change("qwen", family="gpt", model="", account="ChatGPT")
+        self.assertNotIn("make images", can("qwen"))
+        for plan, has in (("plus", True), ("free", False), ("key", False)):
+            self.run_as("qwen", "account", plan)
+            self.assertEqual("make images" in can("qwen"), has, plan)
+            self.assertEqual("make images" in next(a for a in self.state()["agents"] if a["name"] == "qwen")["usual"], has)
+
+    def test_a_saved_picture_is_brought_into_the_project(self):
+        home = os.path.join(self.dir, "..", os.path.basename(self.dir) + "-home")
+        brain = os.path.join(home, ".gemini", "antigravity-cli", "brain", "talk")
+        os.makedirs(brain)
+        self.addCleanup(shutil.rmtree, home, True)
+        saved, other = os.path.join(brain, "pond_1.jpg"), os.path.join(home, "private.jpg")
+        for f in (saved, other):
+            with open(f, "wb") as out:
+                out.write(b"\xff\xd8\xff\xe0 pond")
+        self.build(PICTURE)
+        text = self.run_as("gemini", "next")
+        self.assertIn("Nano Banana", text)
+        self.assertIn(' picture "path/to/the saved image"', text)
+
+        def picture(*args):
+            said = io.StringIO()
+            with mock.patch.dict(os.environ, HOME=home, USERPROFILE=home), mock.patch.object(swamp, "my_copy", lambda b: None), contextlib.redirect_stdout(said), \
+                    mock.patch.object(swamp, "call", lambda d, *a: self.hub.agent_call(d["badge"], d["cmd"], d["args"])):
+                try:
+                    return swamp.picture(self.badges["gemini"], list(args)), said.getvalue()
+                except ValueError as e:
+                    return 1, str(e)
+        self.assertIn(os.path.realpath(saved), picture()[1])
+        self.assertEqual(picture(other, "art/a.jpg")[0], 1)         # only what an image maker saved
+        self.assertIn("isn't one of the files", picture(saved, "src/a.jpg")[1])
+        self.assertEqual(picture(saved, "art/../../a.jpg")[0], 1)
+        self.assertEqual(picture(saved, "art/a.py")[0], 1)
+        self.assertEqual(os.listdir(os.path.join(self.dir, "art")) if os.path.isdir(os.path.join(self.dir, "art")) else [], [])
+        self.assertEqual(picture(saved, "art/a.jpg"), (0, "Saved as art/a.jpg.\n"))
+        self.assertIn("It is a JPG file", picture(saved, "art/a.png")[1])
+        with open(os.path.join(self.dir, "art", "a.jpg"), "rb") as f:
+            self.assertEqual(f.read(), b"\xff\xd8\xff\xe0 pond")
 
     def test_launchpad_and_external_vision(self):
         self.hub.launchpad_models = lambda: [
@@ -86,6 +140,8 @@ class Skills(base.Project):
     def test_the_planners_know_and_the_task_goes_to_one_that_can(self):
         self.build(PICTURE)
         self.assertEqual(self.owner(), "gemini")
+        p = self.hub._project(self.pid)
+        self.assertIn("- make images: gemini (with Nano Banana)", self.hub._known_text(p))
         text = self.run_as("gemini", "next")
         self.assertIn("THIS TASK NEEDS YOU TO: make images", text)
         self.assertIn("--simple", text)

@@ -798,8 +798,32 @@ const AGY = "Antigravity starts through its command line, agy. Google's FAQ allo
 const inOpenCode = (a) => a.watch?.includes(" watch opencode");
 const OPENCODE = "<strong>In OpenCode:</strong> version 2 goes on by itself when the wait command finishes. Everything stays in one conversation, which OpenCode shortens when it is full. For a model that remembers little, let Swampnet start it, so that each start is a new conversation. The agent uses the model you picked in OpenCode.";
 
-// The special things that an app can usually do. A model that runs in OpenCode has none.
-const usual = (f) => f.runs_on || (drafts["d-model"] ?? f.model ?? "").includes("/") ? "" : S.usual[drafts["d-family"] ?? f.family] || "";
+/* What an agent can also do, as ticks. They start as what Swampnet knows about its app (S.usual) and about this agent (f.usual). As long as
+   nobody changes them nothing is saved, so that they follow a new model or a later version of the list. */
+const COMMON = ["make images", "search the web", "read images", "read PDFs"];
+const listed = (f) => inOwnApp(f) ? S.usual[drafts["d-family"] ?? f.family] || [] : [];
+const usual = (f) => f.usual && (drafts["d-family"] ?? f.family) === f.family && (drafts["d-model"] ?? f.model) === f.model ? f.usual
+  : listed(f).filter((x) => x.unless !== "no paid plan" && !(x.unless === "other model" && /claude|opus|sonnet|haiku|\bgpt/i.test(drafts["d-model"] ?? f.model ?? ""))).map((x) => x.what);
+const words = (text) => (text || "").split(",").map((x) => x.trim()).filter(Boolean);
+const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+const canKey = (what) => `d-can-${what.replace(/\W+/g, "-")}`;
+function canState(f) {
+  const known = listed(f), rows = [...COMMON, ...known.map((x) => x.what).filter((x) => !COMMON.includes(x))];
+  const said = words(f.skills), now = !said.length ? usual(f) : same(said[0], "none") && said.length === 1 ? [] : said;
+  return { known, rows: rows.map((what) => ({ what, on: drafts[canKey(what)] ?? now.some((x) => same(x, what)) })), other: drafts["d-can-other"] ?? now.filter((x) => !rows.some((r) => same(r, x))).join(", ") };
+}
+function skillsOf(f) {
+  const { rows, other } = canState(f), out = [...rows.filter((r) => r.on).map((r) => r.what), ...words(other)], base = usual(f);
+  return out.length === base.length && out.every((x) => base.some((y) => same(x, y))) ? "" : out.join(", ") || "none";
+}
+const resetCan = () => { for (const k of Object.keys(drafts)) if (k.startsWith("d-can-")) delete drafts[k]; };
+function canField(f) {
+  const { known, rows, other } = canState(f), notes = known.filter((x) => x.note).map((x) => x.note), app = { claude: "Claude Code", gemini: "Antigravity", gpt: "Codex" }[drafts["d-family"] ?? f.family];
+  return `<fieldset class="can"><legend>Can also do</legend>
+    <div class="can-list">${rows.map(({ what, on }) => { const t = known.find((x) => x.what === what)?.tool; return `<label class="check"><input type="checkbox" ${draftAttr(canKey(what))}${on ? " checked" : ""}> <span>${esc(what[0].toUpperCase() + what.slice(1))}${t ? ` <span class="muted">with ${esc(t)}</span>` : ""}</span></label>`; }).join("")}</div>
+    <input ${draftAttr("d-can-other")} value="${esc(other)}" placeholder="Anything else, separated by commas" aria-label="Anything else it can do, separated by commas">
+    <p class="small muted">The planners see this, and tasks that need it go to an agent that can. ${known.length ? `The ticks follow the documentation of ${app}, and not each of them was tried. ` : "Swampnet has no list for this one. It only knows for some models whether they can read images. "}${notes.map(esc).join(" ")}</p></fieldset>`;
+}
 
 const followsField = (a) => (drafts["d-family"] ?? a.family) !== "gemini" || (drafts["d-model"] ?? a.model ?? "").includes("/") ? "" : field("Google account it works with", `<select name="own_account" ${draftAttr("d-own")}>${options([["", "Whichever Antigravity is signed in with"], ["1", "Only the account named here"]], drafts["d-own"] ?? (a.own_account ? "1" : ""))}</select>`, "With the first, one agent is enough for all your accounts. Swampnet sees which one you switched to, and adds new ones to the Usage page. It counts when Swampnet starts the agent.");
 
@@ -814,7 +838,7 @@ function agentFields(a, auto = true) {
     ${a ? formNote(f) : ""}
     <p class="small muted">The account is only a name for counting usage. Agents with the same name share one figure on the Usage page. Leave it empty for free models. Which sign-in an agent really uses is the one in its own app, on the computer where it runs.</p>
     ${followsField(f)}
-    ${field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(f.skills || "")}" placeholder="${esc(usual(f) || "Nothing special")}">`, "Special things that others may not be able to do, separated by commas. Leave it empty for the usual ones of its app, or type none.")}
+    ${canField(f)}
     ${field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(HOW, wakeChoice(a))}</select>`,
       "Follow project setting uses the Automatic / I paste toggle on each project. Always auto or Always paste overrides it for this agent.")}
     <p class="small muted">${AGY}</p>`;
@@ -1284,7 +1308,7 @@ const applyAppPreset = (k) => {
   drafts["d-account"] = p.account;
   drafts["d-wake"] = p.wake;
   drafts["d-model"] = "";
-  drafts["d-skills"] = "";
+  resetCan();
   for (const k of Object.keys(drafts)) if (k.startsWith("d-am")) delete drafts[k];
   if (addApp !== "other") loadAppModels(addApp);
 };
@@ -1507,7 +1531,7 @@ const DIALOGS = {
     const tabs = `<div class="wiz-pills" role="group" aria-label="App">${Object.entries(APP_PRESETS).map(([k, x]) => `<button type="button" data-act="add-preset" data-id="${k}" aria-pressed="${addApp === k}">${esc(x.label)}</button>`).join("")}</div>`;
     const starts = field("How it starts", `<select name="wake" ${draftAttr("d-wake")}>${options(HOW, drafts["d-wake"] ?? p.wake)}</select>`);
     const acc = field("Account", `<input name="account" ${draftAttr("d-account")} value="${esc(drafts["d-account"] ?? p.account)}" placeholder="Any name" autocomplete="off">`, "Same name shares usage.");
-    const skills = field("Can also do", `<input name="skills" ${draftAttr("d-skills")} value="${esc(drafts["d-skills"] || "")}" placeholder="${esc(S.usual[fam] || "Nothing special")}">`, "Comma-separated, empty for defaults, or none.");
+    const skills = canField({ family: fam });
     const foot = (label, off = false) => `<div class="row dialog-foot">${S.openrouter ? '<button type="button" class="plain" data-act="add-back">Back</button>' : ""}<button type="button" class="plain" data-act="next">Cancel</button><button class="primary" style="margin-left:auto"${off ? " disabled" : ""}>${label}</button></div>`;
     const more = (html) => `<details class="group-fold" data-fold="add-app-more"${folded("add-app-more", false) ? " open" : ""}><summary><h3>More options</h3></summary><div class="stack">${html}</div></details>`;
     if (addApp !== "other") {
@@ -2336,7 +2360,7 @@ const FORMS = {
     next = [...["claude", "antigravity", "codex"].filter((k) => picked.includes(k) && !onTeam[k]()).map((k) => `models-${{ antigravity: "gemini", codex: "gpt" }[k] || k}`), ...["local", "openrouter", "api"].filter((k) => picked.includes(k)), "team", ...next];
     ACTS.next();
   },
-  mate: async (d, f) => { if (d.preset && d.preset !== mate(+f.dataset.id).profile && !await send("local_preset", { id: +f.dataset.id, profile: d.preset })) return; if (await send("update_agent", { ...withOffer(d), id: +f.dataset.id })) { d.elsewhere && !mate(+f.dataset.id).connected ? (await heard(() => mate(+f.dataset.id).machine), show("mate", +f.dataset.id)) : ACTS[mateBack](); } },
+  mate: async (d, f) => { if (d.preset && d.preset !== mate(+f.dataset.id).profile && !await send("local_preset", { id: +f.dataset.id, profile: d.preset })) return; if (await send("update_agent", { ...withOffer(d), skills: skillsOf((f.dataset.form === "mate" ? mate : byId)(+f.dataset.id)), id: +f.dataset.id })) { d.elsewhere && !mate(+f.dataset.id).connected ? (await heard(() => mate(+f.dataset.id).machine), show("mate", +f.dataset.id)) : ACTS[mateBack](); } },
   api: async (d) => {
     const target = drafts["d-api-target"] || "zai", prov = apiProv(target), short = d.model.trim();
     const meta = apiModelMeta(short, target), rt = ratingFor(short, prov.scorePrefix || "");
@@ -2372,7 +2396,7 @@ const FORMS = {
       b.disabled = true;
       for (const m of tickedRows(addApp)) {
         const name = nextFreeName(m.name, names);
-        r = await send("add_agent", { ...d, project: 0, name, family: APP_PRESETS[addApp].family, model: m.model, strength: m.strength, cost: m.cost, effort: m.effort });
+        r = await send("add_agent", { ...d, skills: skillsOf({ family: APP_PRESETS[addApp].family }), project: 0, name, family: APP_PRESETS[addApp].family, model: m.model, strength: m.strength, cost: m.cost, effort: m.effort });
         if (!r) break;
         names.push(name);
         for (const k of ["d-am-", "d-ams-", "d-amc-", "d-ame-"]) delete drafts[k + m.key];      // after an error, only the rest are still ticked
@@ -2381,13 +2405,13 @@ const FORMS = {
       if (names.length) toast(`${names.join(" and ")} ${names.length > 1 ? "are" : "is"} on your team.`);
       if (!r || !names.length) { $("dialog-body")._html = null; return drawDialog(); }
       if (names.length > 1) return ACTS.next();
-    } else r = await send("add_agent", { ...d, project: 0 });
+    } else r = await send("add_agent", { ...d, skills: skillsOf({ family: d.family }), project: 0 });
     if (!r) return;
     if (!d.elsewhere) return ACTS.next();
     await heard(() => mate(r.id));
     mateBack = "team"; show("mate", r.id);
   },
-  agent: async (d, f) => { if ("there" in d && d.there.trim() !== (byId(+f.dataset.id).want_folder || "") && !await send("there", { id: +f.dataset.id, folder: d.there })) return; if (await send("update_agent", { ...withOffer(d), id: +f.dataset.id })) close(); },
+  agent: async (d, f) => { if ("there" in d && d.there.trim() !== (byId(+f.dataset.id).want_folder || "") && !await send("there", { id: +f.dataset.id, folder: d.there })) return; if (await send("update_agent", { ...withOffer(d), skills: skillsOf((f.dataset.form === "mate" ? mate : byId)(+f.dataset.id)), id: +f.dataset.id })) close(); },
   "add-task": async (d, f) => { if (await send("add_task", { ...d, project: current, owner_id: +d.owner_id || null, risky: f.risky.checked, files: d.files.split(",").map((x) => x.trim()).filter(Boolean) })) close(); },
 };
 
@@ -2616,7 +2640,8 @@ document.addEventListener("change", (e) => {
   if (x.id === "d-family") {           // sensible starting points for each family
     const base = S.families[x.value] || S.families.other;
     for (const k of ["strength", "cost", ...(open.kind !== "agent" || S.project.auto ? [] : ["wake"])]) { drafts[`d-${k}`] = String(base[k]); $(`d-${k}`).value = base[k]; }
-    if ($("d-skills")) $("d-skills").placeholder = usual({ family: x.value }) || "Nothing special";
+    resetCan();
+    drawDialog();
   }
   if (x.dataset.mateWake) { const m = mate(+x.dataset.mateWake); send("update_agent", { id: m.id, family: m.family, strength: m.strength, cost: m.cost, model: m.model, account: account(m)?.name || "", wake: x.value }); }
   if (x.dataset.option) send("set_option", { name: x.dataset.option, on: x.checked });

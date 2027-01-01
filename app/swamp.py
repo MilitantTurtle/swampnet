@@ -41,6 +41,7 @@ TRIES = 3            # starts in a row on the same work before the watcher gives
 RUNNING = []                 # the app a watcher has started
 OFFLINE = "Swampnet is not running. Tell the user to open Swampnet, then end your turn."
 
+PICTURES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 IN_SANDBOX = ("--sandbox", "workspace-write", "-c", "approval_policy=never")      # Codex's, without asking anyone
 
 # Each is the app's own command line, signed in by its owner and otherwise left alone.
@@ -843,8 +844,13 @@ def codex_limits(answer):
 
 
 def codex_usage(badge, exe):
-    """Tell Swampnet what is left of the plan that Codex is signed in with. This uses no model."""
-    limits = codex_limits(ask_codex(exe, "account/rateLimits/read").get("account/rateLimits/read") or {})
+    """Tell Swampnet which plan Codex is signed in with, and what is left of it. This uses no model."""
+    said = ask_codex(exe, "account/rateLimits/read", "account/read")
+    account = (said.get("account/read") or {}).get("account") or {}
+    plan = "key" if account.get("type") == "apiKey" else account.get("planType")
+    if plan:
+        tell(badge, "account", str(plan))
+    limits = codex_limits(said.get("account/rateLimits/read") or {})
     if limits:
         tell(badge, "usage", json.dumps(limits))
 
@@ -1759,6 +1765,42 @@ def window(badge):
         time.sleep(0.5)
 
 
+def made_pictures():
+    """The pictures that Antigravity and Codex saved in their own folders, newest first."""
+    roots = [os.path.expanduser("~/.gemini/antigravity-cli/brain"), os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "generated_images")]
+    found = [os.path.realpath(os.path.join(d, n)) for root in roots for d, _, names in os.walk(root) for n in names if n.lower().endswith(PICTURES)]
+    return sorted(found, key=os.path.getmtime, reverse=True)
+
+
+def picture(badge, args):
+    """Copy a picture that an app's image maker saved into the project. Some apps may run no other command that could do it."""
+    made = made_pictures()
+    if len(args) < 2:
+        print("The newest saved images:\n" + "\n".join(f"- {datetime.fromtimestamp(os.path.getmtime(x)):%H:%M:%S}  {x}" for x in made[:5]) if made else "No saved images were found.")
+        return 0 if made else 1
+    saved, rel = os.path.realpath(os.path.expanduser(args[0])), args[1].replace("\\", "/")
+    if saved not in made:
+        print("That isn't an image that Antigravity or Codex saved in its own folder. Run the command without any path to see them.")
+        return 1
+    with open(saved, "rb") as f:
+        data = f.read()
+    kind = next((k for start, k in ((b"\x89PNG\r\n", ".png"), (b"\xff\xd8\xff", ".jpg"), (b"RIFF", ".webp"), (b"GIF8", ".gif")) if data.startswith(start)), "")
+    if not kind or not rel.lower().endswith(PICTURES):
+        print("Both have to be pictures: .jpg, .png, .webp or .gif.")
+        return 1
+    reply = call({"badge": badge, "cmd": "picture", "args": [rel]})
+    if not reply["ok"]:
+        print(reply["text"])
+        return 1
+    place = my_copy(badge)
+    to = safe(place.folder if place else reply["text"], rel)
+    os.makedirs(os.path.dirname(to), exist_ok=True)
+    with open(to, "wb") as f:
+        f.write(data)
+    print(f"Saved as {rel}." + ("" if rel.lower().replace(".jpeg", ".jpg").endswith(kind) else f" It is a {kind[1:].upper()} file whatever its name says, so a name that ends in {kind} is better if the task allows it."))
+    return 0
+
+
 def main(argv):
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(encoding="utf-8", errors="replace")
@@ -1806,6 +1848,8 @@ def main(argv):
             print(f"Could not read the plan file: {e}")
             return 1
     try:
+        if cmd == "picture":
+            return picture(badge, args)
         place, left = my_copy(badge), []
         if place and cmd in ("done", "stuck", "refuse"):
             left = place.push()

@@ -39,6 +39,7 @@ class Team:
         for m in out:
             m["connected"] = bool(m["machine"]) and time.time() - (m["last_seen"] or 0) < CONNECTED
             m["watch"] = self._watch_app(m)
+            m["usual"] = self._usual(m)
         return out
 
     def gui_pick(self, d):

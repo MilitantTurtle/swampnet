@@ -26,7 +26,7 @@ if a == ["app-server"]:
         ask = json.loads(line)
         levels = [{"reasoningEffort": x} for x in ("low", "medium", "high", "ultra")]
         model = lambda name, **k: dict(model=name.lower(), displayName=name, supportedReasoningEfforts=levels, description="About it.", **k)
-        answer = {"initialize": {}, "account/read": {"account": {"type": "chatgpt"} if signed else None, "requiresOpenaiAuth": not os.environ.get("OTHER_PROVIDER")},
+        answer = {"initialize": {}, "account/read": {"account": {"type": "chatgpt", "planType": "plus"} if signed else None, "requiresOpenaiAuth": not os.environ.get("OTHER_PROVIDER")},
             "model/list": {"data": [model("GPT-6.3-Astra"), model("GPT-6.2-Sol"), model("GPT-6.1-Sol"), model("GPT-5-Luna", upgrade="x"), model("GPT-6-Secret", hidden=True)]}}
         if signed:
             answer["account/rateLimits/read"] = {"rateLimits": {}, "rateLimitsByLimitId": {"codex": {
@@ -80,6 +80,7 @@ class Codex(test_watcher.Watcher):
         self.assertIn("agents.max_threads=1", args)               # this stand-in is as old as the ones that call it that
         self.assertFalse([x for x in args if "dangerously" in x or "danger-full" in x])
         self.until(lambda: [(a["short_left"], a["left_pct"]) for a in self.hub.state(self.pid)["accounts"] if a["name"] == "OpenAI"] == [(70, 55)])
+        self.assertEqual([a["plan"] for a in self.hub.state(self.pid)["accounts"] if a["name"] == "OpenAI"], ["plus"])
         self.assertEqual((self.row()["now_model"], self.row()["now_effort"]), ("GPT 6.2 Sol", "high"))
         self.assertIn("on it", [m["body"] for m in self.hub.state(self.pid)["messages"] if m["kind"] == "output"])
 
