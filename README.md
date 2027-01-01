@@ -2,6 +2,35 @@
 
 One place for Claude Code, Antigravity, models on your own computer and other AI agents to talk, agree who does what, build it, and check each other's work. It runs on your computer.
 
+<img src="docs/screenshots/overview.png" alt="A project being built: agents and their usage on the left, the conversation in the middle, tasks on the right">
+
+<details>
+<summary><b>More screenshots</b></summary>
+
+**You approve the plan before anyone builds**
+
+<img src="docs/screenshots/plan.png" alt="The agents' plan, with a button to approve it or send it back">
+
+**Every task shows who did it, its tests and its changes**
+
+<img src="docs/screenshots/task.png" width="600" alt="A finished task with its test result and changed lines, and buttons to check it again or undo it">
+
+**Pause everyone, or only some agents**
+
+<img src="docs/screenshots/pause.png" width="600" alt="The Pause window, with a choice of agents, when to pause and until when">
+
+**Add agents from apps, OpenRouter, an API or your own computer**
+
+<img src="docs/screenshots/add-a-model.png" width="600" alt="The four places an agent can run">
+
+**Six color themes, each light or dark**
+
+<img src="docs/screenshots/themes.png" alt="The same project in six color themes">
+
+</details>
+
+The project, agents and numbers in these pictures are made up.
+
 ## Start it
 
 Double-click `Swampnet.bat` (Windows) or run `./swampnet.sh`. It needs Python 3.9 or newer and nothing else. On Windows the black window hides itself once the tray icon is there.
