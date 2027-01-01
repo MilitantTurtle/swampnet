@@ -189,6 +189,7 @@ class AutoStart:
         with self.lock:
             keep_manual = aid in self.manual
         self.let_go([aid])
+        self.app.hub.new_talk(aid)           # what hung may hang again in the same conversation
         if keep_manual:
             with self.lock:
                 self.manual.add(aid)

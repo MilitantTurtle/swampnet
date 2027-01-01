@@ -48,6 +48,9 @@ HARNESSES = {
     "antigravity": ["agy", "-p", "{prompt}", "--mode", "accept-edits", "--settings", "{settings}"],
 }
 
+# How each app is told to go on with an earlier conversation. All three keep what was said when they are ended in the middle.
+CARRY_ON = {"opencode": "--session", "claude": "--resume", "antigravity": "--conversation"}
+
 # Where their installers put them, since they aren't always on the PATH of an app opened from a menu.
 INSTALLED = {"opencode": ["Programs/OpenCode/opencode-cli.exe", "~/.opencode/bin/opencode"], "goose": ["Programs/Goose/resources/bin/goose.exe"],
              "agy": ["agy/bin/agy.exe", "~/.local/bin/agy"], "claude": ["~/.local/bin/claude.exe", "~/.local/bin/claude"]}
@@ -590,6 +593,16 @@ def chosen_model(reply, given, env):
     return ["--model", model], env
 
 
+def antigravity_options(exe, given):
+    """Newer versions can report what they do, and with it the conversation they are in."""
+    try:
+        about = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    known = about.stdout + about.stderr
+    return ["--output-format", "stream-json"] if b"output-format" in known and "--output-format" not in given else []
+
+
 def opencode_options(exe, given):
     """Options that not every OpenCode has. OpenCode 2 shares one background server that keeps the settings it was first
     started with. Each agent needs its own model and key, so each run gets a server of its own. Its JSON output says how
@@ -615,6 +628,26 @@ MIDWAY = threading.Event()               # the app is reporting what it does, an
 
 
 SAID = [""]                              # the last thing the app said
+
+
+TALK = [""]                              # the conversation the app is in, once Swampnet knows it
+
+
+RESUMED, GOING = threading.Event(), threading.Event()      # this run goes on with an earlier conversation; the app has done something in it
+
+
+ENDING = threading.Event()               # we are ending the app, so an error that it reports now isn't one
+
+
+def talk(badge, which):
+    """Tell Swampnet which conversation the app is in, so that it can go on there if it's stopped."""
+    if which and not TALK[0] and tell(badge, "talk", which):
+        TALK[0] = which
+
+
+def lost():
+    """Did it fail to go on with the earlier conversation? Then it simply starts a new one."""
+    return RESUMED.is_set() and not GOING.is_set()
 
 
 def say(text):
@@ -685,7 +718,7 @@ def block(kind, text):
         print(f"\n[{kind}]\n{text}\n[/{kind}]", flush=True)
 
 
-DETAIL_KEYS = ("path", "filePath", "file", "command", "cmd", "pattern", "query", "url", "description", "prompt")
+DETAIL_KEYS = ("path", "filePath", "file", "command", "commandline", "cmd", "pattern", "query", "url", "description", "prompt")
 
 
 def tool_detail(tool, state):
@@ -710,6 +743,10 @@ def show(line, badge):
         event = json.loads(line)
         kind = event.get("type")
         MIDWAY.clear() if kind == "result" else MIDWAY.set()
+        if kind == "assistant":
+            GOING.set()
+        if not lost() or kind == "system":
+            talk(badge, event.get("session_id"))
         if kind == "system" and event.get("subtype") == "init" and event.get("permissionMode") in ("default", "manual"):
             NO_AUTO.set()                    # with -p that refuses even edits
         elif kind == "assistant":
@@ -732,7 +769,7 @@ def show(line, badge):
         elif kind == "result" and event.get("is_error"):
             said = event.get("result") or "Claude Code stopped with an error."
             print(said, flush=True)
-            if tell(badge, "failed", said):
+            if not lost() and not ENDING.is_set() and tell(badge, "failed", said):
                 FAILED.set()
         elif kind == "rate_limit_event" and claude_usage(event):
             call({"badge": badge, "cmd": "usage", "args": [json.dumps(claude_usage(event))]}, 10)
@@ -761,6 +798,9 @@ class OpenCodeOutput:
             event = json.loads(line)
             kind, part = event.get("type"), event.get("part") or {}
             MIDWAY.clear() if kind == "error" else MIDWAY.set()
+            if kind != "error":
+                GOING.set()
+                talk(self.badge, event.get("sessionID"))
             if kind == "text":
                 block("message", part.get("text"))
                 if (part.get("text") or "").strip():
@@ -776,7 +816,7 @@ class OpenCodeOutput:
             elif kind == "error":
                 said, status = why_failed(event.get("error") or {})
                 print("Error:", said, flush=True)
-                if tell(self.badge, "failed", said, status):
+                if not lost() and not ENDING.is_set() and tell(self.badge, "failed", said, status):
                     FAILED.set()
             elif kind == "retry" and event.get("attempt", 0) >= 3:      # it goes on trying for a minute or more
                 tell(self.badge, "trouble", why_failed(event.get("error") or {})[0])
@@ -796,6 +836,42 @@ class OpenCodeOutput:
             self.shortened, self.peak = self.shortened + 1, used
         self.peak = max(self.peak, used)
         call({"badge": self.badge, "cmd": "context", "args": [used, self.full, self.shortened]}, 10)
+
+
+class AntigravityOutput:
+    """Prints what Antigravity reports. A text comes in pieces, which are put together."""
+
+    def __init__(self, badge):
+        self.badge, self.text = badge, {}
+
+    def show(self, line):
+        try:
+            event = json.loads(line)
+            kind = event["event"]
+            about = event.get(kind) or {}
+            MIDWAY.clear() if kind == "result" else MIDWAY.set()
+            if kind == "result":
+                wrong = about.get("error")
+                if wrong:
+                    say("Error: " + str(wrong.get("message") or wrong if isinstance(wrong, dict) else wrong))
+                return
+            if kind == "step_update" and about.get("step_type") != "user_input":
+                GOING.set()
+            talk(self.badge, event.get("conversation_id") or about.get("conversation_id"))
+            at, done = about.get("step_index"), about.get("state") == "DONE"
+            if about.get("step_type") == "agent_response":
+                self.text[at] = self.text.get(at, "") + (about.get("text_delta") or "")
+                text = self.text.pop(at) if done else ""
+                block("message", text)
+                if text.strip():
+                    SAID[0] = " ".join(text.split())[-240:]
+                    tell(self.badge, "output", text[:4000])
+            elif about.get("step_type") == "tool" and done:
+                info = about.get("tool_info") or {}
+                detail = tool_detail(about.get("tool_name"), {"input": {k.lower(): v for k, v in (info.get("parameters") or {}).items()}})
+                print(f"  [{about.get('tool_name')}] {detail}".rstrip(), flush=True)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            say(line)
 
 
 def end(proc):
@@ -835,13 +911,14 @@ def ended_by_hand(code):
 def run(badge, argv, folder, env):
     """Run the app until it finishes. Returns True if the owner stopped the project meanwhile."""
     reads = None                             # what turns the app's own report into plain lines
-    if "stream-json" in argv:
+    if "stream-json" in argv and "--settings" in argv:
+        reads = AntigravityOutput(badge).show
+    elif "stream-json" in argv:
         reads = functools.partial(show, badge=badge)
     elif "--format" in argv and "json" in argv:
         reads = OpenCodeOutput(badge, env).show
-    auto, says, plain = "auto" in argv, {}, not reads and "--settings" in argv
-    if plain:                                # Antigravity: plain text
-        reads = say
+    auto, says, plain = "auto" in argv, {}, "--settings" in argv
+    reads = reads or (say if plain else None)      # an older Antigravity: plain text
     if auto and plain:
         says = dict(stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
     proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, env=env, start_new_session=os.name != "nt",
@@ -854,6 +931,9 @@ def run(badge, argv, folder, env):
         if auto and NO_AUTO.is_set():
             print("Its auto mode isn't available here, so it may only edit files. Starting it again.", flush=True)
             return True
+        if not stopped and lost():
+            print("\nIts earlier conversation isn't there any more, so it starts a new one.", flush=True)
+            return False
         if not stopped and not FAILED.is_set() and ended_by_hand(proc.returncode) and tell(badge, "ended"):
             print("\nIts app was closed while it worked. It stays stopped until you press Try again in Swampnet.", flush=True)
             FAILED.set()
@@ -888,6 +968,7 @@ def follow(badge, proc, reads, auto=False):
                 return True
             try:
                 if call({"badge": badge, "cmd": "running", "args": [int(time.time() - heard[0])] if reads else []}, 10)["text"] == "stop":
+                    ENDING.set()
                     end(proc)
                     return True
             except (OSError, ValueError, KeyError):
@@ -914,8 +995,8 @@ class Both:
 
 
 def watch(badge, args):
-    """Poll for free and start the agent's own app only when there is work.
-    Each start is a fresh conversation, which suits small context windows."""
+    """Poll for free and start the agent's own app only when there is work. Each start is a fresh conversation, which suits
+    small context windows, unless the last one was stopped in the middle of its work."""
     if args and args[0] == "--run" and len(args) > 1 and any("{prompt}" in a for a in args[1:]):
         template = args[1:]
     elif args and args[0] in HARNESSES:
@@ -948,10 +1029,15 @@ def watch(badge, args):
     prompt = ("You take your work from a terminal command. Each time you run it, it prints one job. Do that job yourself, then "
               "run the same command again to get the next job. Keep going until it prints STOP. Run it exactly as written, "
               f"never in a loop or a script. It prints everything you need, so don't look in the folder it is in. The command is: {command()} {badge} next")
+    again = ("You were stopped in the middle of your work, and may go on now. Files may have changed meanwhile. Run your command again, exactly as written. "
+             "It prints any messages for you and the job you have now, which may be another one. Do that job yourself, then run the same command again "
+             f"to get the next job, and keep going until it prints STOP. The command is: {command()} {badge} next")
     argv = [exe] + [a.replace("{prompt}", prompt).replace("{tools}", f"Bash({command()} {badge}:*)").replace("{settings}", settings) for a in template[1:]]
     can_auto = args[0] in ("claude", "antigravity") and has_auto(exe, template[0])
     if args[0] == "opencode":
         argv += opencode_options(exe, args)
+    if args[0] == "antigravity":
+        argv += antigravity_options(exe, args)
     print("Watching for work. Waiting costs nothing. Keep this running; press Ctrl+C to stop.", flush=True)
     if allowed["text"]:
         print(allowed["text"], flush=True)
@@ -982,13 +1068,23 @@ def watch(badge, args):
             more, its_env = chosen_model(allowed["text"], args, env) if template[0] == "opencode" else ([], env)
             titled = [reply.get("title") or x if x == "Swampnet" else x for x in argv]
             auto = can_auto and allowed["text"] == "auto" and not NO_AUTO.is_set()
-            FAILED.clear()
-            MIDWAY.clear()
-            SAID[0] = ""
+            for flag in (FAILED, MIDWAY, GOING, RESUMED, ENDING):
+                flag.clear()
+            SAID[0] = TALK[0] = ""
+            if reply.get("resume") and args[0] in CARRY_ON:
+                titled = [again if x == prompt else x for x in titled]
+                more = [*more, CARRY_ON[args[0]], reply["resume"]]
+                RESUMED.set()
+                print("It goes on with the conversation it was in.", flush=True)
             if run(badge, (in_auto(titled, template[0], badge) if auto else titled) + more, place.folder if place else reply["folder"], its_env):
                 if not (auto and NO_AUTO.is_set()):
                     print("\nStopped from Swampnet. Waiting until it may work again.", flush=True)
                 last = None
+            elif lost():
+                tell(badge, "talk", "", "lost")
+                last = None
+            else:
+                tell(badge, "talk")
             if FAILED.is_set():
                 last = None                  # Swampnet knows, and says when to try again
         except OSError as e:

@@ -14,10 +14,11 @@ import subprocess
 import threading
 import time
 
-from . import checks, files, handover, recheck, routing, skills, sync, undo, usage, who
+from . import checks, files, handover, pause, recheck, routing, skills, sync, undo, usage, who
 from .checks import Checks, model_of
 from .estimate import REVIEW, WRITING, Estimate
 from .files import Oops
+from .pause import Pause
 from .places import Places
 from .projects import Projects
 from .recheck import Recheck
@@ -111,7 +112,7 @@ COLUMNS = [("agents", "folder", "TEXT"), ("agents", "command", "TEXT"), ("agents
            ("tasks", "checked", "INTEGER DEFAULT 1"), ("tasks", "check_now", "INTEGER DEFAULT 0"), ("tasks", "check_why", "TEXT DEFAULT ''"),
            ("tasks", "pass_id", "INTEGER"), ("tasks", "fix_num", "INTEGER"), ("tasks", "undone_at", "REAL"),
            ("reviews", "author_model", "TEXT DEFAULT ''"), ("reviews", "reviewer_model", "TEXT DEFAULT ''"), ("reviews", "overruled", "INTEGER DEFAULT 0"),
-           *recheck.COLUMNS]
+           *recheck.COLUMNS, *pause.COLUMNS]
 
 FAMILIES = {   # defaults offered when an agent is added; everything can be changed
     "claude": dict(strength=5, cost="high", wake="self"),
@@ -143,7 +144,7 @@ QUIET = 5 * 60            # seconds an agent's app may be silent before the page
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
 HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or message) during building before flagging as hung
-FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output"}      # not sent by the agent itself
+FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
@@ -205,7 +206,7 @@ def _ago(at):
     return "just now" if mins < 1 else f"{mins} min ago" if mins < 90 else f"{mins // 60} h ago"
 
 
-class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
+class Hub(Undo, Checks, Recheck, Pause, Usage, Team, Sync, Projects, Speed, skills.Skills, Estimate, who.Who, Places, Rules):
     def __init__(self, db_path, command="python swamp.py", human="You", wait_seconds=30, preferences_path=None):
         self.command, self.human, self.wait_seconds = command, human, wait_seconds
         self.preferences_path = preferences_path
@@ -368,6 +369,12 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
             self.db.commit()
             self._bump()
 
+    def new_talk(self, aid):
+        """Its app starts a new conversation the next time."""
+        with self.lock:
+            self._set("agents", aid, talk="")
+            self.db.commit()
+
     def all_asleep(self):
         with self.lock:
             self.db.execute("UPDATE agents SET asleep=1 WHERE wake='watcher' AND machine IS NULL AND project_id IN (SELECT id FROM projects WHERE auto=1)")
@@ -377,7 +384,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
         """Names of the agents that are at work now."""
         with self.lock:
             rows = self._all("SELECT DISTINCT a.* FROM agents a JOIN tasks t ON t.owner_id=a.id JOIN projects p ON p.id=t.project_id"
-                             " WHERE t.status='doing' AND p.paused=0")
+                             " WHERE t.status='doing' AND p.paused=0 AND a.hold<>'now'")
             return [a["name"] for a in rows if self._awake(a)]
 
     def _post(self, project_id, sender, body, recipient="all", kind="chat"):
@@ -437,7 +444,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
 
     def _team(self, p):
         """Everyone who has joined and may use credits now."""
-        return [a for a in self._agents(p["id"], joined=True) if not self._is_out(a)]
+        return self._not_held([a for a in self._agents(p["id"], joined=True) if not self._is_out(a)])
 
     def _here(self, a):
         """Whether planning can count on this agent now, or should go on without it."""
@@ -549,6 +556,8 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
                     out = self._ok(text)
                     if cmd in ("note", "grow") and self._project(a["project_id"])["paused"]:
                         out["text"] += "\n\n" + self._idle(a, f"{self.human} has stopped all work. Stop now, even if the task is not finished.")["text"]
+                    elif cmd in ("note", "grow") and self._agent(a["id"])["hold"] == "now":
+                        out["text"] += "\n\n" + self._idle(a, f"{self.human} has paused you. Stop now, even if the task is not finished. It stays yours.")["text"]
                     elif cmd in ("note", "grow"):   # the moments a busy agent looks up
                         mail = [m for m in self._unread(a) if self._wakes([m])]
                         if mail:
@@ -690,6 +699,8 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
                         return self._idle(a, f"{self.human} has paused the project. Stop working.")
                     try:
                         self._tick(p)
+                        if self._agent(a["id"])["hold"] == "now":
+                            return self._idle(a, f"{self.human} has paused you. What you were working on stays yours.")
                         question = self._asks_usage(a, p)
                         if question:
                             self.db.commit()
@@ -833,10 +844,11 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
                         a = self._badge(badge)
                     self._tick(p)
                     self.db.commit()
+                    a = self._badge(badge)
                     what = "" if p["paused"] else self._pending(a, p)
                     left = deadline - time.time()
                     if what or left <= 0:
-                        return dict(self._ok(what), folder=p["folder"], title=self._run_title(a, p))
+                        return dict(self._ok(what), folder=p["folder"], title=self._run_title(a, p), resume=self._unfinished_talk(a, p, what) if what else "")
                     self.changed.wait(min(left, 2))
                     if gone and gone():      # its window was closed, or it was stopped
                         if self.waiting[aid] == 1:
@@ -863,8 +875,13 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
             self.db.commit()
             if heard and (now - heard > QUIET) != silent:
                 self._bump()
-            if self._project(a["project_id"])["paused"]:
+            if self._project(a["project_id"])["paused"] or a["hold"] == "now":
                 return self._ok("stop")
+            if a["rush"]:                      # once, and not if it has read the message meanwhile
+                self._set("agents", a["id"], rush=0)
+                self.db.commit()
+                if a["rush"] > a["read_upto"]:
+                    return self._ok("stop")
             if self.loaded and not self._model_ready(a):        # another model took its place: it must not answer for this one
                 return self._ok("stop")
             # Close a watcher app (e.g. OpenCode stuck on an orphaned PTY child) that never exited after STOP
@@ -872,6 +889,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
             stopped = self.stopped_at.get(a["id"])
             if stopped and a["asleep"] and args and silence >= IDLE_END_SECS and now - stopped >= IDLE_END_SECS:
                 self.stopped_at.pop(a["id"], None)
+                self._set("agents", a["id"], talk="")
                 self._post(a["project_id"], "Swampnet", f"{a['name']} stayed open after finishing its turn; closed its lingering app so it can pick up new work.", kind="event")
                 return self._ok("stop")
             # OpenCode keeps trying for hours when a day's free requests are gone, so end that run
@@ -883,6 +901,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
     def _tick(self, p):
         """Everything that can change by itself. `p` is brought up to date."""
         self._settle_accounts()
+        self._settle_pauses(p)
         self._bring_back_due(p)
         self._check_limits(p)
         if p["phase"] in ("proposing", "drafting", "agreeing"):
@@ -917,7 +936,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
     def _hung_info(self, a, p, now=None):
         """(last_active, task) if an awake agent on an active building task has had no real activity for HUNG_AFTER."""
         now = time.time() if now is None else now
-        if p["phase"] != "building" or p["paused"] or a["aside"] or a["trouble"] or self._is_out(a) or not self._awake(a):
+        if p["phase"] != "building" or p["paused"] or a["hold"] == "now" or a["aside"] or a["trouble"] or self._is_out(a) or not self._awake(a):
             return None
         t = self._one("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND status IN ('doing','changes') ORDER BY status, num", p["id"], a["id"])
         if not t:
@@ -966,6 +985,8 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
                     why = routing.wary(self._account(a), routing.STRENGTH_FOR[t["difficulty"]])
                     if why:
                         self._pass_on(p, t, a, why)
+                continue
+            if a["hold"] == "now":             # its tasks wait for it
                 continue
             idle = self.polling.get(a["id"]) or not self._awake(a)
             for t in self._all("SELECT * FROM tasks WHERE project_id=? AND owner_id=? AND why<>'chosen by you' AND refusals='[]' AND status IN ('todo','doing','changes')",
@@ -1120,7 +1141,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
 
     def _due(self, a, p):
         """A short label for what this agent would be given now, or ''. Changes nothing."""
-        if self._is_out(a) or (a["retry_at"] or 0) > time.time():
+        if a["hold"] == "now" or self._is_out(a) or (a["retry_at"] or 0) > time.time():
             return ""
         unread = self._unread(a)
         if self._wakes(unread):
@@ -1158,7 +1179,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
             self._bring_back(a)
         if args[1:]:                       # each start is a new conversation
             self.stopped_at.pop(a["id"], None)
-            self._set("agents", a["id"], ctx_used=None, ctx_full=None, ctx_short=0, ran_at=time.time(), heard_at=None)
+            self._set("agents", a["id"], rush=0, ctx_used=None, ctx_full=None, ctx_short=0, ran_at=time.time(), heard_at=None)
         if args[1:] and from_openrouter(a):
             return json.dumps({"model": a["model"], "context": a["context"], "effort": a["effort"],
                                "via": a["badge"] if self.openrouter_key() and not a["machine"] else ""})
@@ -1573,7 +1594,7 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
                     and not self._is_out(current) and (self._awake(current) or not waited)):
                 continue
             author = self._agent(t["owner_id"])
-            others = [a for a in agents if a["id"] != t["owner_id"] and not self._is_out(a)]
+            others = self._not_held([a for a in agents if a["id"] != t["owner_id"] and not self._is_out(a)])
             ranked = self._rank(others, self._review_need(t), author["family"] if author else None, work=False)
             if not ranked:
                 if current:
@@ -2509,7 +2530,8 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
     def gui_pause(self, d):
         """Stop all projects, pause just this one (when `one` is true), or resume this one."""
         if not d["paused"]:
-            self._set("projects", self._project(d["project"])["id"], archived=0)
+            self._set("projects", self._project(d["project"])["id"], archived=0, then_hold="")
+            self._release([a for a in self._agents(d["project"]) if a["hold"]])
         targets = [self._project(d["project"])] if not d["paused"] or d.get("one") else self._all("SELECT id FROM projects WHERE paused=0")
         msg = "Resumed the project." if not d["paused"] else "Paused this project." if d.get("one") else "Stopped all work."
         for p in targets:
@@ -2684,12 +2706,16 @@ class Hub(Undo, Checks, Recheck, Usage, Team, Sync, Projects, Speed, skills.Skil
                 a["setup"] = m["badge"] if m else a["badge"]      # one setup command does for all of a member's projects
                 a["ready"] = bool(m) and any(x["id"] == m["id"] and x["connected"] for x in out["team"])
                 hung = self._hung_info(a, p, out["now"])
+                a["job"] = (self._job_of(a, p) or {}).get("text", "")
+                a["hold_until"] = json.loads(a["hold_until"]) if a["hold_until"] else None
+                del a["talk"]
                 a["hung_since"] = hung[0] if hung else None
                 a["hung_task"] = hung[1]["id"] if hung else None
             speeds = self._speeds()
             for a in agents:
                 a["can"] = self._can_do(a)
                 a["speed"] = speeds.get(model_of(a).lower())
+            p["then_hold"] = json.loads(p["then_hold"]) if p["then_hold"] else None
             planning = [a["id"] for a in self._planners(p)]
             tasks = self._tasks(p)
             helpers = {}

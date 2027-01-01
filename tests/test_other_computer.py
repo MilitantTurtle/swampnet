@@ -16,6 +16,8 @@ from app import core, remote, server  # noqa: E402
 
 # Stands in for `agy`: notes the folder it was started in.
 STAND_IN = """import os, sys, time
+if sys.argv[1:] == ["--help"]:
+    sys.exit()
 with open({ran!r} + ".part", "w") as f:
     f.write(os.getcwd())
 os.replace(f.name, {ran!r})

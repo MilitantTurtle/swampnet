@@ -268,6 +268,15 @@ function drawAlert() {
       const all = S.projects.every((x) => x.paused || x.archived);
       remind(`stop-${p.id}-${all}`, `Stopped${all ? ", in every project" : ""}. Agents that a watcher started are ended within a few seconds. The others stop at their next step. Press Resume to carry on here.`);
     }
+    const held = S.agents.filter((a) => a.hold === "now"), soon = S.agents.filter((a) => a.hold === "after");
+    if (!p.paused && p.phase !== "finished" && (held.length || soon.length || p.then_hold)) {
+      const groups = new Map();
+      for (const a of held) { const k = a.hold_until ? `until ${a.hold_until.agent} finishes ${a.hold_until.text}` : ""; groups.set(k, [...(groups.get(k) || []), a.name]); }
+      const said = [...groups].map(([k, n]) => `${names(n)} ${n.length > 1 ? "are" : "is"} paused${k ? ` ${k}` : ""}.`);
+      if (soon.length) said.push(`${names(soon.map((a) => a.name))} ${soon.length > 1 ? "pause" : "pauses"} after the work in hand.`);
+      if (p.then_hold) said.push(`${names(p.then_hold.agents.map((id) => byId(id)?.name).filter(Boolean))} will be paused when ${p.then_hold.job.agent} finishes ${p.then_hold.job.text}.`);
+      rows.push(`<div>${esc(said.join(" "))} <button data-act="release">${held.length ? "Resume" : "Don't pause"}</button></div>`);
+    }
     if (p.phase === "approval") rows.push(`<div>The plan is ready for you to approve.${tab !== "project" ? ' <button data-act="tab" data-id="project">See the plan</button>' : ""}</div>`);
     for (const t of S.tasks.filter((t) => t.status === "stuck")) rows.push(`<div>Task ${t.num} needs your decision. <button data-act="task" data-id="${t.id}">Look at it</button></div>`);
     for (const q of S.questions.filter((q) => q.status === "human")) rows.push(`<div>Question ${q.num} from ${esc(byId(q.asker_id)?.name)} needs your answer.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
@@ -307,6 +316,7 @@ function drawAlert() {
   put($("alert"), rows.join(""));
 }
 
+const names = (list) => list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list.at(-1)}` : list[0] || "";
 const POLLS = "You do this once. When it has no work, it runs Swampnet's own wait command in the background. That checks for news without using credits, and wakes the app when there's work.";
 const hidden = () => JSON.parse(localStorage.hidden || "[]");
 const hideButton = (keys) => `<button class="plain" data-act="hide" data-id="${keys.join(" ")}">Dismiss</button>`;
@@ -336,7 +346,7 @@ function drawAgents() {
   const cards = S.agents.map((a) => {
     const acc = account(a), t = S.tasks.find((t) => t.owner_id === a.id && ["doing", "testing", "changes"].includes(t.status));
     const r = S.tasks.find((t) => t.reviewer_id === a.id && t.status === "review");
-    const state = a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? (a.state === "working" && !a.retry_at ? "Retrying..." : `Failed.${nextTry(a)}`) : a.out && a.state !== "working" ? (a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
+    const state = a.hold === "now" && !a.aside ? "Paused" : a.aside ? `Set aside.${nextTry(a)}` : a.trouble ? (a.state === "working" && !a.retry_at ? "Retrying..." : `Failed.${nextTry(a)}`) : a.out && a.state !== "working" ? (a.out === "short" ? `Paused until ${clockAt(a.back)}, close to its 5-hour limit` : "At its usage limit") : { new: "Not joined yet", aside: "Set aside", waiting: "Waiting, using no credits", working: "Active", away: a.wake === "watcher" && !itself(a) && !a.machine ? "Watcher not running" : "Away" }[a.state];
     const all = S.passes.find((x) => x.reviewer_id === a.id && x.status === "open");
     const doing = r ? `Reviewing task ${r.num}` : all ? `Reviewing tasks ${all.tasks.join(", ")}` : t ? `Task ${t.num}: ${esc(t.title)}` : "";
     return `<div class="agent" style="${agentColor(a)}">
@@ -399,18 +409,30 @@ function drawFeed() {
   const list = S.messages.filter((m) => !quiet || !["event", "output"].includes(m.kind));
   const about = new Map();                   // the newest message about each agent in trouble
   for (const a of S.agents.filter((a) => a.aside || a.trouble)) { const m = list.findLast((m) => m.kind === "alert" && m.body.startsWith(`${a.name} `)); if (m) about.set(m.id, a); }
-  const seenKey = S.agents.map((x) => `${x.id}.${x.read_upto || 0}.${x.state}`).join(",");
+  const seenKey = S.agents.map((x) => `${x.id}.${x.read_upto || 0}.${x.state}.${x.hold}.${x.rush}`).join(",") + S.project.paused;
   const key = `${S.project.id}:${quiet}:${list.length ? list[list.length - 1].id : 0}:${[...about].map(([id, a]) => `${id}.${mend(a).length}`).join()}:${seenKey}`;
   if (el.dataset.key === key) return;
   const fresh = !el.dataset.key.startsWith(`${S.project.id}:`), low = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   el.dataset.key = key;
   const TAGS = { proposal: "Proposal", objection: "Objection", question: "Question", brief: "Goal", alert: "Problem", output: "From log" };
+  const lastSaid = list.findLast((m) => m.sender === S.human && m.kind === "chat");
+  /* What can be done about your newest message while it's still news: have it read at once, or pause whoever it asks to wait. */
+  const canDo = (m) => {
+    if (m !== lastSaid || S.project.paused || S.project.phase === "finished" || S.now - m.at > 1800) return "";
+    const to = S.agents.filter((x) => x.joined_at && x.hold !== "now" && (m.recipient === "all" || m.recipient === x.name));
+    const now = to.some((x) => x.wake === "watcher" && x.state === "working" && !x.rush && (x.read_upto || 0) < m.id);
+    const wait = to.length && /\b(wait|pause|hold (on|off|everyone|everything)|stop (work|for now|until))/i.test(m.body);
+    return (now ? ` <button class="link" data-act="send-now" data-id="${esc(m.recipient)}" title="Interrupts the work, so that this is read now">Send now</button>` : "")
+      + (wait ? ` <button class="link" data-act="pause-for" data-id="${esc(m.recipient)}">Pause ${m.recipient === "all" ? "everyone" : esc(m.recipient)}</button>` : "");
+  };
   const readNote = (m) => {
     if (m.sender !== S.human || m.kind !== "chat") return "";
     if (m.recipient !== "all") {
       const target = S.agents.find((x) => x.name === m.recipient);
       if (!target) return "";
       if ((target.read_upto || 0) >= m.id) return '<div class="msg-state">Read</div>';
+      if (target.hold === "now") return `<div class="msg-state">Queued. ${esc(target.name)} is paused and reads this after you press Resume.</div>`;
+      if (target.rush) return `<div class="msg-state">Sending now. ${esc(target.name)} is being interrupted to read this.</div>`;
       return `<div class="msg-state">Queued — ${esc(target.name)} will read this at its next step${target.state === "working" ? " (busy right now, don't worry)" : ""}</div>`;
     }
     const joined = S.agents.filter((x) => x.joined_at);
@@ -420,6 +442,7 @@ function drawFeed() {
     if (read) return `<div class="msg-state">Read by ${read} of ${joined.length} — the rest will see it at their next step</div>`;
     return `<div class="msg-state">Queued — agents will read this at their next step${joined.some((x) => x.state === "working") ? " (don't worry if they're busy)" : ""}</div>`;
   };
+  const noted = (m) => { const note = readNote(m); return note && note.replace(/<\/div>$/, `${canDo(m)}</div>`); };
   el.innerHTML = list.map((m) => {
     const a = S.agents.find((x) => x.name === m.sender), you = m.sender === S.human;
     if (m.kind === "event") return `<div class="msg event"><time>${clock(m.at)}</time><div class="body">${esc(m.body)}</div></div>`;
@@ -431,13 +454,14 @@ function drawFeed() {
     }
     return `<div class="msg ${m.kind}${you ? " you" : ""}"><div class="who"><span class="fam" style="${you ? color("you") : a ? agentColor(a) : color("other")}">${esc(m.sender)}</span>
       ${m.recipient !== "all" ? `<span class="muted">to ${esc(m.recipient)}</span>` : ""} ${TAGS[m.kind] ? `<span class="tag">${TAGS[m.kind]}</span>` : ""} <time>${clock(m.at)}</time></div>
-      ${bodyHtml}${readNote(m)}${about.has(m.id) ? `<div class="row">${mend(about.get(m.id))}</div>` : ""}</div>`;
+      ${bodyHtml}${noted(m)}${about.has(m.id) ? `<div class="row">${mend(about.get(m.id))}</div>` : ""}</div>`;
   }).join("") || '<p class="muted">Messages between you and the agents appear here.</p>';
   if (fresh || low) el.scrollTop = el.scrollHeight;
 }
 
 /* What an agent that others wait for is doing, and whether it seems stuck. Only OpenCode and Claude Code show each step to a watcher. */
 function doing(a) {
+  if (a.hold === "now") return { text: "paused" };
   if (a.aside) return { text: "set aside", stuck: true };
   if (a.trouble) return { text: `failed. ${a.trouble}${a.retry_at > S.now ? ` Next try at ${clockAt(a.retry_at)}.` : ""}`, stuck: true };
   if (a.out) return { text: a.out === "short" ? `paused until ${clockAt(a.back)}` : "at its usage limit" };
@@ -1146,6 +1170,19 @@ const applyAppPreset = (k) => {
 };
 
 const DIALOGS = {
+  pause: () => {
+    const busy = S.agents.filter((a) => a.job && a.hold !== "now"), doing = (word) => busy.map((a) => [`${word}-${a.id}`, `${word === "then" ? "When " : ""}${a.name} finishes ${a.job}`]);
+    const there = (v) => !v || !v.includes("-") || busy.some((a) => v.endsWith(`-${a.id}`));      // it may finish while this is open
+    for (const k of ["d-when", "d-until"]) if (!there(drafts[k])) delete drafts[k];
+    const when = drafts["d-when"] || "now", then = when.startsWith("then"), till = then ? "" : drafts["d-until"] || "", other = +(then ? when : till).split("-")[1];
+    const box = (a) => a.id !== other ? `${draftAttr(`d-who-${a.id}`)} checked` : then ? draftAttr(`d-also-${a.id}`) : "disabled";
+    return `<form data-form="pause" class="stack"><h2>Pause</h2>
+    <fieldset class="field" style="border:0;padding:0;margin:0"><span>Who</span><div class="stack" style="gap:6px">${S.agents.map((a) => `<label class="check"><input type="checkbox" name="who-${a.id}" ${box(a)}> ${esc(a.name)}${a.hold === "now" ? ' <span class="small muted">paused</span>' : a.job ? ` <span class="small muted">${esc(a.job)}</span>` : ""}</label>`).join("")}</div></fieldset>
+    ${field("When", `<select name="when" ${draftAttr("d-when")}>${options([["now", "Now"], ["task", "After the work each is on"], ...doing("then")], when)}</select>`)}
+    ${then ? "" : field("Until", `<select name="until" ${draftAttr("d-until")}>${options([["", "I press Resume"], ...doing("until")], till)}</select>`)}
+    <p class="small muted">They keep their tasks. Agents in Claude Code, OpenCode or a recent Antigravity go on in the same conversation. Others start again from their saved notes.</p>
+    ${closeRow('<button class="primary" autofocus>Pause</button>')}</form>`;
+  },
   "new-project": () => `<form data-form="new-project" class="stack"><h2>New project</h2>
     ${field("Name", `<input name="name" ${draftAttr("d-name")} required autofocus>`)}
     ${field("Where it goes", `<select name="place" ${draftAttr("d-place")}>${options([["new", "A new folder in my main projects folder"], ["pick", "A folder I choose"]], "new")}</select>`)}
@@ -1914,7 +1951,10 @@ const ACTS = {
   },
   "copy-shared": () => copy(S.project.shared_message, "Copied. Paste the same message into every app."),
   pause: () => send("pause", { project: current, paused: !S.project.paused }),
-  "pause-one": () => send("pause", { project: current, paused: true, one: true }),
+  "pause-one": () => show("pause"),
+  release: () => send("release", { project: current }),
+  "send-now": async (to) => { const r = await send("send_now", { project: current, to }); if (r) toast(r.said); },
+  "pause-for": (to) => to === "all" ? send("pause", { project: current, paused: true, one: true }) : send("hold", { project: current, agents: [S.agents.find((a) => a.name === to).id] }),
   skip: () => send("skip_wait", { project: current }),
   side: () => { side = !side; localStorage.side = side ? "1" : "0"; draw(); },
   choose: (id) => { tab = "project"; if (innerWidth <= 1080) side = false; choose(+id); draw(); },
@@ -2001,6 +2041,12 @@ const modelFields = (f) => ({ profile: f.profile.value, watch: f.watch.value, ag
 /* The page hears of a change a moment after it is made. */
 async function heard(yes, tries = 40) { for (let i = 0; i < tries && !yes(); i++) await new Promise((r) => setTimeout(r, 100)); }
 const FORMS = {
+  pause: async (f) => {
+    const agents = S.agents.filter((a) => f[`who-${a.id}`]).map((a) => a.id), when = f.when.startsWith("then-") ? +f.when.slice(5) : f.when, until = f.until ? +f.until.slice(6) : null;
+    if (!agents.length) return toast("Tick who has to wait.");
+    const all = when === "now" && !until && agents.length === S.agents.length;      // this also closes their watchers
+    if (await (all ? send("pause", { project: current, paused: true, one: true }) : send("hold", { project: current, agents, when, until }))) close();
+  },
   model: async (_, f) => { if (await send("model_start", { ...modelFields(f), agent: +f.dataset.id })) close(); },
   "new-project": async (d, f) => {
     const members = new FormData(f).getAll("member").map(Number);
@@ -2291,7 +2337,7 @@ document.addEventListener("change", (e) => {
     for (const k of ["family", "strength", "cost", "account"]) if (k !== "family" || NAMES[m.family]) { drafts[`d-${k}`] = String(m[k]); $(`d-${k}`).value = m[k]; }
     drawDialog();
   }
-  if (x.id === "d-place") return drawDialog();
+  if (["d-place", "d-when", "d-until"].includes(x.id)) return drawDialog();
   if (x.id === "d-family") {           // sensible starting points for each family
     const base = S.families[x.value] || S.families.other;
     for (const k of ["strength", "cost", ...(open.kind !== "agent" || S.project.auto ? [] : ["wake"])]) { drafts[`d-${k}`] = String(base[k]); $(`d-${k}`).value = base[k]; }

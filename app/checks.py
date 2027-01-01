@@ -170,6 +170,7 @@ class Checks:
         need = max([self._review_need(t) for t in tasks], default=3)
         # Someone who wrote none of it is best; whoever wrote all of it can't check it.
         able = [a for a in self._agents(p["id"], joined=True) if owners.count(a["id"]) < len(owners) and not self._is_out(a)]
+        able = self._not_held(able)
         able = [a for a in able if a["strength"] >= need] or able     # it covers a lot, so not a weak model
         ranked = self._rank(able, need, max(set(families), key=families.count) if families else None, work=False)
         ranked.sort(key=lambda x: owners.count(x[1]["id"]))
