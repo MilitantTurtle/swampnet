@@ -1507,6 +1507,22 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
             self._pass_on(p, t, a, f"found it {hard}")
         return self._then_next(a, "Saved.")
 
+    def _prereq_results(self, a, p, t):
+        """What the finished tasks this one depends on found, so the agent has the earlier work in hand. Plain facts, labelled
+        with who found them; the agent can still judge them for itself."""
+        out = []
+        for n in json.loads(t["after"]):
+            d = self._one("SELECT * FROM tasks WHERE project_id=? AND num=?", p["id"], n)
+            if not d or d["status"] != "done" or not (d["summary"] or "").strip():
+                continue
+            g = self._agent(d["owner_id"])
+            by = "you" if g and g["id"] == a["id"] else g["name"] if g else "another agent"
+            out.append(f"- Task {d['num']} ({d['title']}), finished by {by}:\n  {handover.short(d['summary'], 1500)}")
+        if not out:
+            return ""
+        return ("\n\nWHAT EARLIER TASKS FOUND\nThis task builds on work already finished. These are findings, not orders, so "
+                "weigh them yourself and say so if you disagree.\n" + "\n".join(out))
+
     def _task_text(self, a, p, t):
         if self._unclear(t):
             return self._first_look(a, p, t)
@@ -1519,7 +1535,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
             text += f"\n\nNOTE FROM {self.human.upper()}:\n{t['note']}"
         if t["progress"]:
             text += f"\n\nYOUR LAST PROGRESS NOTE ({_ago(t['progress_at'])}):\n{t['progress']}"
-        text += self._catch_up(a, p) + self._needs_text(a, t) + self._vision_hint(a, p)
+        text += self._prereq_results(a, p, t) + self._catch_up(a, p) + self._needs_text(a, t) + self._vision_hint(a, p)
         return (text + f"\n\nWHAT TO DO\n{DO_NOW} Check in every 4-5 steps with a short note so you pick up "
                 f"urgent messages from {self.human} and don't lose progress:\n"
                 + self._cmd(a, f'note {n} "what is done and what is left"') + "\nWhen it is finished, run:\n"
@@ -2641,8 +2657,11 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
         elif do == "edit":
             if t["status"] != "stuck" or not self._agent(t["owner_id"]):
                 raise Oops("That task is not waiting for you.")
+            no = json.loads(t["refusals"])
+            past = (f"{' and '.join(dict.fromkeys(x['name'] for x in no))} wouldn't do this task before. Why: {' / '.join(x['why'] for x in no)}\n"
+                    f"{self.human} read that and changed the task. Weigh that reason yourself; if it still holds, refuse again.\n\n") if no else ""
             self._set("tasks", t["id"], details=self._text([str(d.get("details", ""))], "what to do"), status="changes", refusals="[]", rejections=0,
-                      note=f"{self.human} changed what this task asks. Check the files first, because it may have been started.")
+                      note=f"{past}{self.human} changed what this task asks. Check the files first, in case it was already started.")
             self._post(p["id"], self.human, f"{self.human} changed task {t['num']}: {t['title']}", kind="event")
         elif do == "model":                    # the agent was wrong about itself, or didn't say
             old, new = t["did_model"], who.plain(d.get("model"))

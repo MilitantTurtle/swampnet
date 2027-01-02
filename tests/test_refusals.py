@@ -147,6 +147,20 @@ class Stopped(base.Project):
         self.hub.human_call("task", dict(id=t["id"], do="approve"))
         self.assertEqual(self.task(1)["status"], "done")
 
+    def test_editing_a_refused_task_keeps_the_reason(self):
+        self.build(self.T1)                                            # ask_other is off, so a refusal comes straight to Sam
+        self.assertIn("YOUR TASK: 1.", self.start("qwen"))
+        self.run_as("qwen", "refuse", "1", "antivirus evasion on an unverifiable binary")
+        self.assertEqual(self.task(1)["status"], "stuck")
+        self.hub.human_call("task", dict(id=self.task(1)["id"], do="edit", details="Build it from the safe source you already checked."))
+        t = self.task(1)
+        self.assertEqual((t["status"], t["refusals"]), ("changes", []))
+        self.assertIn("antivirus evasion on an unverifiable binary", t["note"])
+        self.assertIn("refuse again", t["note"])
+        said = self.start("qwen")
+        self.assertIn("IT CAME BACK", said)
+        self.assertIn("antivirus evasion on an unverifiable binary", said)
+
     def test_while_planning_the_others_go_on(self):
         for who in self.badges:
             self.run_as(who, "next")

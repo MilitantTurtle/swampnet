@@ -2,6 +2,11 @@
 
 Swampnet shows this before you update. Older versions are described in the [commits](https://github.com/MilitantTurtle/swampnet/commits/main).
 
+## 0.37.2
+
+- An agent now gets what its earlier, finished tasks found, when a new task depends on them, so it doesn't start a follow-up having forgotten its own work
+- When you change a task an agent wouldn't do, it now keeps the earlier reason, so the agent sees why you disagreed instead of starting blind
+
 ## 0.37.1
 
 - An agent that is asked what a correction changes for other tasks keeps its full 15 minutes when you pause it. Before, the time ran out during the pause

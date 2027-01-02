@@ -294,6 +294,21 @@ class Results(base.Project):
         self.do("qwen", 4)
         self.assertIn("risky", self.task(4)["check_why"])
 
+    def test_a_task_gets_what_its_prerequisite_found(self):
+        self.hub.human_call("update_project", dict(project=self.pid, ask_other=False))
+        self.build(job(1, owner="qwen"), job(2, after=[1], owner="qwen"))
+        self.run_as("qwen", "next")
+        self.write("src/f1.py", "v = 1\n")
+        self.run_as("qwen", "done", "1", "boiii.exe is the legitimate client, not a virus")
+        self.hub.human_call("task", dict(id=self.task(1)["id"], do="approve"))
+        self.assertEqual(self.task(1)["status"], "done")
+        prompt = self.run_as("qwen", "next")                              # task 2 depends on task 1
+        self.assertIn("YOUR TASK: 2", prompt)
+        self.assertIn("WHAT EARLIER TASKS FOUND", prompt)
+        self.assertIn("finished by you", prompt)
+        self.assertIn("not a virus", prompt)
+        self.assertNotIn("WHAT EARLIER TASKS FOUND", self.run_as("gemini", "next"))     # nothing it depends on
+
     def sent_back(self):
         """Claude's task, sent back by the agent that checks it. Returns that agent."""
         self.build(job(1, difficulty="medium", owner="claude"))
