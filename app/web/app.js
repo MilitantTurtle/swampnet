@@ -289,6 +289,7 @@ function drawAlert() {
       rows.push(`<div>${esc(said.join(" "))} <button data-act="release">${held.length ? "Resume" : "Don't pause"}</button></div>`);
     }
     if (p.phase === "approval") rows.push(`<div>The plan is ready for you to approve.${tab !== "project" ? ' <button data-act="tab" data-id="project">See the plan</button>' : ""}</div>`);
+    if (limited().length) rows.push(`<div>${limitedApps()} can only edit files here, and can't build or test. ${S.openrouter ? '<button data-act="any-command">Choose what it may do</button>' : "Choose what it may do on the computer that runs Swampnet."}</div>`);
     for (const t of S.tasks.filter((t) => t.status === "stuck")) rows.push(`<div>Task ${t.num} needs your decision. <button data-act="task" data-id="${t.id}">Look at it</button></div>`);
     for (const q of S.questions.filter((q) => q.status === "human")) rows.push(`<div>Question ${q.num} from ${esc(byId(q.asker_id)?.name)} needs your answer.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
     if (p.phase === "building") for (const t of S.tasks.filter((t) => t.status === "review" && !t.reviewer_id && !t.blocked))
@@ -349,6 +350,11 @@ const howStarted = (a) => itself(a) ? (S.auto.problems[a.id] ? (dismissed(a.id) 
 const inItsApp = (a) => a.wake !== "self" || a.aside || !(a.hold === "now" || S.project.paused) ? "" : a.state === "waiting" ? "The wait command that still runs in its app is normal. Leave it open, and it goes on when you press Resume."
   : a.state === "working" ? "Swampnet can't stop its app. It stops at its next step. To stop it now, press stop in the app too." : "";
 const runs = (a) => S.auto.running.includes(a.id), byHand = (a) => S.auto.manual.includes(a.id);
+/* Agents whose app has no auto mode where it runs, while the owner hasn't said yet whether they may run any command. */
+const AUTO_APPS = { claude: "Claude Code", gemini: "Antigravity" };
+const limited = () => S.any_asked || !S.project?.commands ? [] : S.agents.filter((a) => / watch (claude|antigravity)\b/.test(a.watch || "") && a.wake === "watcher"
+  && (a.no_auto || (!a.machine && S.no_auto.includes(a.family))));
+const limitedApps = () => { const apps = [...new Set(limited().map((a) => a.family))]; return names((apps.length ? apps : S.no_auto).map((k) => AUTO_APPS[k])) || "Claude Code"; };
 const canOpen = (a) => a.wake === "watcher" && !a.machine;
 const wakeButton = (a, look = "") => `<button class="${look}" data-act="${canOpen(a) ? "open-watcher" : "copy"}" data-id="${a.id}">${canOpen(a) ? "Start watcher" : a.wake === "watcher" ? "Copy watcher command" : "Copy start message"}</button>`;
 
@@ -1500,6 +1506,13 @@ const DIALOGS = {
     ${S.update ? LOOK() : ""}
     <div class="row"><button class="primary">Next</button><button type="button" class="plain" data-act="close">Not now</button></div></form>`,
 
+  "any-command": () => { const many = limitedApps().includes(" and "); return `<div class="stack"><h2>May ${limitedApps()} run any command?</h2>
+    <p>${many ? "They have" : "It has"} no auto mode on this computer, which would check commands first. So you choose, for every project:</p>
+    <div class="card"><strong>Only edit files</strong><p class="small">The safer choice. ${many ? "They" : "It"} can't build or test, and a run can stop halfway when ${many ? "one of them" : "it"} tries another command.</p></div>
+    <div class="card"><strong>Run any command</strong><p class="small">${many ? "They" : "It"} can build and test without asking you. <strong>Nothing checks these commands first and there is no sandbox</strong>, so a wrong one can change or delete files outside the project, which Swampnet can't undo. Keep a backup. What you forbid in the app's own settings stays forbidden.</p></div>
+    <p class="small muted">This counts for Claude Code and Antigravity wherever they have no auto mode. You can change it under How the agents start, in a project's settings.</p>
+    <div class="row"><button data-act="any-choose" data-id="no">Only edit files</button><button data-act="any-choose" data-id="yes">Run any command</button><button class="plain" data-act="next">Decide later</button></div></div>`; },
+
   team: () => `<div class="stack"><h2>Added models</h2><p class="muted">Pick from these for each project, grouped by source. Changes here apply to the projects they are on.</p>
     ${teamList()}
     <div class="row dialog-foot"><button class="primary" data-act="next">Done</button><button data-act="add-mate">Add a model or account</button><button class="plain" data-act="setup">Setup steps</button></div></div>`,
@@ -2061,6 +2074,19 @@ const ACTS = {
   },
   "change-team": () => { stash = Object.fromEntries(Object.entries(drafts).filter(([k]) => k.startsWith("d-"))); next = ["new-project"]; show("team"); },
   setup: () => { next = next.filter((k) => k === "new-project"); show("setup"); if (S.openrouter) lookLocal(); },
+  "any-command": () => show("any-command"),
+  "any-choose": async (id) => {
+    const aside = limited().some((a) => a.aside);
+    if (!await send("set_option", { name: "any_command", on: id === "yes" })) return;
+    toast(id !== "yes" ? "They only edit files." : `They may run any command from their next start.${aside ? " Press Try again for an agent that was set aside." : ""}`);
+    ACTS.next();
+  },
+  /* A step of the setup, only for someone who just added Antigravity and lets Swampnet start it. */
+  "setup-commands": async () => {
+    const mine = () => S.team.filter((m) => m.family === "gemini" && !m.machine && m.watch === "antigravity");
+    await heard(() => mine().length, 15);
+    if (!S.any_asked && mine().some((m) => m.wake !== "self")) show("any-command"); else ACTS.next();
+  },
   team: () => { next = next.filter((k) => k !== "team"); show("team"); }, pick: () => show("pick"), mate: (id, b) => { mateBack = b?.dataset.back || "team"; show("mate", +id); needOffers(mate(+id)); if (mate(+id)?.runs_on === "launchpad" && !local && S.openrouter) lookLocal(); },
   "add-mate": (id) => { next = [id || "team", ...next]; addStep = S.openrouter ? "pick" : "app"; show("add-agent"); applyAppPreset("claude"); drawDialog(); },
   "use-strength": (want, b) => {
@@ -2362,7 +2388,8 @@ const FORMS = {
   setup: async (_, f) => {
     const picked = new FormData(f).getAll("agent");
     for (const k of picked) if (k.startsWith("pad:")) await send("local_add", { project: 0, card: k.slice(4) });
-    next = [...["claude", "antigravity", "codex"].filter((k) => picked.includes(k) && !onTeam[k]()).map((k) => `models-${{ antigravity: "gemini", codex: "gpt" }[k] || k}`), ...["local", "openrouter", "api"].filter((k) => picked.includes(k)), "team", ...next];
+    next = [...["claude", "antigravity", "codex"].filter((k) => picked.includes(k) && !onTeam[k]()).map((k) => `models-${{ antigravity: "gemini", codex: "gpt" }[k] || k}`), ...["local", "openrouter", "api"].filter((k) => picked.includes(k)),
+      ...(!S.any_asked && S.no_auto.includes("gemini") && (picked.includes("antigravity") || onTeam.antigravity()) ? ["setup-commands"] : []), "team", ...next];
     ACTS.next();
   },
   mate: async (d, f) => { if (d.preset && d.preset !== mate(+f.dataset.id).profile && !await send("local_preset", { id: +f.dataset.id, profile: d.preset })) return; if (await send("update_agent", { ...withOffer(d), skills: skillsOf((f.dataset.form === "mate" ? mate : byId)(+f.dataset.id)), id: +f.dataset.id })) { d.elsewhere && !mate(+f.dataset.id).connected ? (await heard(() => mate(+f.dataset.id).machine), show("mate", +f.dataset.id)) : ACTS[mateBack](); } },
@@ -2416,7 +2443,11 @@ const FORMS = {
     await heard(() => mate(r.id));
     mateBack = "team"; show("mate", r.id);
   },
-  agent: async (d, f) => { if ("there" in d && d.there.trim() !== (byId(+f.dataset.id).want_folder || "") && !await send("there", { id: +f.dataset.id, folder: d.there })) return; if (await send("update_agent", { ...withOffer(d), skills: skillsOf((f.dataset.form === "mate" ? mate : byId)(+f.dataset.id)), id: +f.dataset.id })) close(); },
+  agent: async (d, f) => { const before = limited().length; if ("there" in d && d.there.trim() !== (byId(+f.dataset.id).want_folder || "") && !await send("there", { id: +f.dataset.id, folder: d.there })) return; if (await send("update_agent", { ...withOffer(d), skills: skillsOf((f.dataset.form === "mate" ? mate : byId)(+f.dataset.id)), id: +f.dataset.id })) {
+    close();
+    await heard(() => !open && limited().length > before, 15);
+    if (limited().length > before && !open && S.openrouter) show("any-command");      // it was just switched to being started by Swampnet
+  } },
   "add-task": async (d, f) => { if (await send("add_task", { ...d, project: current, owner_id: +d.owner_id || null, risky: f.risky.checked, files: d.files.split(",").map((x) => x.trim()).filter(Boolean) })) close(); },
 };
 

@@ -19,6 +19,7 @@ ABILITIES = {
     "gemini": [
         {"what": "make images", "tool": "Nano Banana", "note": "Nano Banana also changes existing images. It makes JPEGs of about 1 megapixel and uses your Antigravity limits.",
          "how": "Use Nano Banana: your generate_image tool, or your image-generator helper if you don't have that tool yourself. It can also change an image that exists. "
+                "Make the image with that tool. A picture or a link from the web doesn't count, and neither does one that you draw with code. "
                 "It saves a JPEG of about 1 megapixel in a folder of its own, outside the project."},
         {"what": "search the web"}, SEE, {"what": "read PDFs"},
         {"what": "watch videos", "unless": "other model"}, {"what": "listen to audio", "unless": "other model"}],

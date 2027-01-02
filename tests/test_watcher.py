@@ -219,6 +219,22 @@ class Watcher(unittest.TestCase):
         self.assertEqual(args[args.index("--permission-mode") + 1], "acceptEdits")
         self.assertNotIn(",", args[args.index("--allowedTools") + 1])
 
+    def test_says_where_there_is_no_auto_mode(self):
+        self.wake("claude", "watcher")
+        w = self.watch("claude")
+        self.quiet("claude")
+        self.assertFalse(self.agent("claude")["no_auto"])            # it has one, as far as its help says
+        w.kill()
+        w.communicate()
+        with mock.patch.dict(os.environ, NO_AUTO="1"):
+            self.watch("claude")
+        self.say("claude", "hello")
+        end = time.time() + 15
+        while time.time() < end and not self.agent("claude")["no_auto"]:
+            time.sleep(0.05)
+        self.assertTrue(self.agent("claude")["no_auto"])             # the app itself says that it doesn't work here
+        self.assertFalse(self.agent("antigravity")["no_auto"])
+
     def test_any_command_where_there_is_no_auto_mode(self):
         self.hub.options = lambda: {"any_command": True}
         own = os.path.join(self.home, ".gemini", "antigravity-cli", "settings.json")

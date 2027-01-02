@@ -2,6 +2,11 @@
 
 Swampnet shows this before you update. Older versions are described in the [commits](https://github.com/MilitantTurtle/swampnet/commits/main).
 
+## 0.38.0
+
+- Swampnet now asks whether Claude Code and Antigravity may run any command where they have no auto mode, such as Antigravity on Windows 10. It asks during setup, and above the tasks when such an agent is in your project. Until you choose, they only edit files there, as before
+- An agent that makes images in Antigravity is told that a picture from the web, or one drawn with code, doesn't count
+
 ## 0.37.2
 
 - An agent now gets what its earlier, finished tasks found, when a new task depends on them, so it doesn't start a follow-up having forgotten its own work

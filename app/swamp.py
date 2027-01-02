@@ -1494,6 +1494,8 @@ def run(badge, argv, folder, env, finished=None, live=""):
             FAILED.set()
             return False
         if auto and NO_AUTO.is_set():
+            if not codex:
+                tell(badge, "noauto", "1")
             print("Its auto mode isn't available here. Starting it again without.", flush=True)
             return True
         if not stopped and lost():
@@ -1617,6 +1619,8 @@ def watch(badge, args):
     if args[0] == "codex":                   # on another computer the command keeps notes about the copy in its own folder
         argv[2:2] = codex_settings(exe) + (["--add-dir", HOME] if place else [])
     can_auto = args[0] in ("claude", "antigravity", "codex") and has_auto(exe, template[0])
+    if args[0] in ("claude", "antigravity"):
+        tell(badge, "noauto", "" if can_auto else "1")
     if args[0] == "opencode":
         argv += opencode_options(exe, args)
     reports, lists = False, False            # whether it can say who is signed in, and which models it has

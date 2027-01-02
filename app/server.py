@@ -30,6 +30,7 @@ from .launchpad import Launchpad
 from .localmodels import LocalModels
 from .openrouter import OpenRouter, lock, unlock
 from .ratings import ModelRatings, fetch_aa_free
+from .swamp import has_auto
 from .updates import Updates
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -148,7 +149,7 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                 if not door:
                     app.desktop.seen(q.get("window"), int(q.get("started") or 0))
                 state = hub.state(int(q.get("project") or 0) or None, int(q.get("since") or 0), 20)
-                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), custom_apis=None if door else app.custom.list(), model=app.launchpad.summary(), auto=app.auto.status(), options=app.options(), update=None if door else app.updates.status(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
+                return self._send(200, dict(state, remote=None if door else app.remote_status(), window=None if door else app.desktop.info(), openrouter=None if door else app.openrouter.status(), custom_apis=None if door else app.custom.list(), model=app.launchpad.summary(), auto=app.auto.status(), options=app.options(), any_asked="any_command" in app.settings, no_auto=[] if has_auto("agy", "agy") else ["gemini"], update=None if door else app.updates.status(), updated=changed_at() != STARTED_WITH, setup=not door and not app.settings.get("setup_done"), windows=sys.platform == "win32", home=app.settings.get("projects_home") or ""))
             if url.path == "/api/closing" and not door:
                 return self._send(200 if self._keyed() else 403, app.desktop.closing() if self._keyed() else {"error": "Refused."})
             name = "index.html" if url.path == "/" else url.path.lstrip("/")

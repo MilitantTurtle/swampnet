@@ -149,7 +149,7 @@ QUIET = 5 * 60            # seconds an agent's app may be silent before the page
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
 HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or message) during building before flagging as hung
-FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed", "blocked", "account"}      # not sent by the agent itself
+FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed", "blocked", "account", "noauto"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
@@ -227,6 +227,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
         self.changed = threading.Condition(self.lock)
         self.rev = 1
         self.spoke = {}                            # when each agent last ran a command itself
+        self.no_auto = set()                      # agents whose app has no auto mode where it runs, as their watchers say
         self.waiting, self.polling = {}, {}        # agents in any waiting call; those in the free poller
         self.left, self.answered_at = {}, {}       # when an agent last ended such a call; when a project last got an answer about its plan
         self.began, self.goal_at = time.time(), {}  # when Swampnet started; when each project got its goal
@@ -1290,6 +1291,13 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
         self._set("agents", a["id"], retry_at=None, trouble="", trouble_at=None)
         self._put_aside(self._project(a["project_id"]), a, f"{self.human} chose that.")
         self._tick(self._project(a["project_id"]))
+
+    def _do_noauto(self, a, p, args):
+        """Its watcher says whether its app lacks an auto mode there. The page then asks the owner what it may do instead."""
+        if (a["id"] in self.no_auto) != bool(args and args[0]):
+            self.no_auto ^= {a["id"]}
+            self._bump()
+        return ""
 
     def _do_gaveup(self, a, p, args):
         """The watcher started the agent several times and the same work is still there."""
@@ -2772,6 +2780,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
             speeds = self._speeds()
             for a in agents:
                 a["can"], a["usual"] = self._can_do(a), self._usual(a)
+                a["no_auto"] = a["id"] in self.no_auto
                 a["speed"] = speeds.get(model_of(a).lower())
             p["then_hold"] = json.loads(p["then_hold"]) if p["then_hold"] else None
             planning = [a["id"] for a in self._planners(p)]

@@ -76,6 +76,9 @@ class Remote(unittest.TestCase):
         self.assertEqual(self.ask("POST", "/api/do", json.dumps(dict(action="set_remote", on=True)), **ok)[0], 400)
         self.assertEqual(self.ask("POST", "/api/do", json.dumps(dict(action="set_option", name="any_command", on=True)), **ok)[0], 400)
         self.assertEqual(self.app.options(), {"any_command": False, "antigravity_usage": False, "look_for_updates": False})
+        self.assertFalse(json.loads(self.ask("GET", "/api/state", **ok)[1])["any_asked"])      # until the owner chooses, also when that is no
+        self.app.save(any_command=False)
+        self.assertTrue(json.loads(self.ask("GET", "/api/state", **ok)[1])["any_asked"])
         self.assertEqual(self.ask("GET", "/", Host="evil.test", Cookie=cookie)[0], 403)
 
     def test_guessing_is_slowed_down(self):

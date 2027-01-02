@@ -80,6 +80,7 @@ class Skills(base.Project):
         self.build(PICTURE)
         text = self.run_as("gemini", "next")
         self.assertIn("Nano Banana", text)
+        self.assertIn("link from the web doesn't count", text)
         self.assertIn(' picture "path/to/the saved image"', text)
 
         def picture(*args):
