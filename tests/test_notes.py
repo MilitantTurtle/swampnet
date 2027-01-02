@@ -159,6 +159,32 @@ class Notes(base.Project):
         self.assertNotIn("READ FIRST", text)
         self.assertIn("- gemini: use the other driver", text)
 
+    def test_a_fresh_conversation_is_greeted_again(self):
+        self.write("HANDOVER.md", "# Mine\nStory.\n")
+        self.write("src/a.py", "x = 2\n")
+        self.run_as("qwen", "done", "1", "did it")                     # notes_upto is set now
+        self.act("task", id=self.state()["tasks"][0]["id"], do="approve")
+        self.act("add_task", title="C", details="c", files=["src/c.py"], difficulty="easy", owner=self.id("qwen"))
+        self.assertIsNotNone(self.agent("qwen")["notes_upto"])
+        self.hub._set("agents", self.id("qwen"), wake="watcher", talk="")     # its app ended; next run starts a new conversation
+        peek = self.hub.agent_call(self.badges["qwen"], "peek", [])
+        self.assertEqual(peek.get("resume"), "")                       # a fresh conversation
+        self.assertIsNone(self.agent("qwen")["notes_upto"])            # so it will be greeted with the handover again
+        text = self.run_as("qwen", "next")
+        self.assertIn("YOUR TASK: 3.", text)
+        self.assertIn("READ FIRST: HANDOVER.md", text)
+
+    def test_a_resumed_conversation_is_not_greeted_again(self):
+        self.write("HANDOVER.md", "# Mine\nStory.\n")
+        self.write("src/a.py", "x = 2\n")
+        self.run_as("qwen", "done", "1", "did it")
+        self.act("task", id=self.state()["tasks"][0]["id"], do="approve")
+        self.act("add_task", title="C", details="c", files=["src/c.py"], difficulty="easy", owner=self.id("qwen"))
+        self.hub._set("agents", self.id("qwen"), wake="watcher", talk="s9")
+        self.run_as("qwen", "next")                                    # picks up task 3
+        self.hub.agent_call(self.badges["qwen"], "peek", [])           # mid-task poll: it is in its conversation
+        self.assertIsNotNone(self.agent("qwen")["notes_upto"])         # not reset, so no second greeting
+
     def test_agents_cannot_take_the_file(self):
         self.assertIn("tell", self.run_as("qwen", "grow", "1", "HANDOVER.md", ok=False))
         with self.assertRaises(core.Oops):

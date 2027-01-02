@@ -51,7 +51,9 @@ class Notes:
                 f"such as a decision or a trap, run:\n{self._cmd(a, 'tell')} \"one or two sentences\"") if p["handover"] else ""
 
     def _catch_up(self, a, p):
-        """The handover once, with an agent's first task, and after that only the notes that the others have sent since."""
+        """The handover when an agent starts a task in a fresh conversation (its first task, or a new one after its old
+        conversation ended, including a different model taking over), and after that only the notes the others have sent since.
+        `_peek` clears notes_upto when it hands work to a fresh conversation, so the agent is greeted again."""
         self._set("agents", a["id"], notes_seen=self._last_note(p["id"]))
         if a["notes_upto"] is None:
             names = [n for n, _, _ in self._guides(p) if n in handover.NAMES]

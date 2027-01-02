@@ -870,8 +870,12 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
                     look = not p["paused"] and self._look_again(a)
                     left = deadline - time.time()
                     if what or look or left <= 0:
+                        resume = self._unfinished_talk(a, p, what) if what else ""
+                        if what and not resume and p["handover"] and a["notes_upto"] is not None:
+                            self._set("agents", a["id"], notes_upto=None)      # a fresh conversation, so it is greeted with the handover again
+                            self.db.commit()
                         return dict(self._ok(what), look=look, model=a["model"] if self._watch_app(a) in ("antigravity", "claude", "codex") else "", effort=a["effort"],
-                                    usage=self._reads_usage(a), any=bool(p["commands"] and self.options().get("any_command")), folder=p["folder"], title=self._run_title(a, p), resume=self._unfinished_talk(a, p, what) if what else "")
+                                    usage=self._reads_usage(a), any=bool(p["commands"] and self.options().get("any_command")), folder=p["folder"], title=self._run_title(a, p), resume=resume)
                     self.changed.wait(min(left, 2))
                     if gone and gone():      # its window was closed, or it was stopped
                         if self.waiting[aid] == 1:

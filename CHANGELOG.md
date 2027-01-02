@@ -2,6 +2,10 @@
 
 Swampnet shows this before you update. Older versions are described in the [commits](https://github.com/MilitantTurtle/swampnet/commits/main).
 
+## 0.38.1
+
+- An agent that picks up a task in a new conversation — a later task, or one a different model takes over — is now pointed to the project's HANDOVER.md again, not only on its very first task, so it doesn't start without the earlier context. A conversation it's resuming is unchanged
+
 ## 0.38.0
 
 - Swampnet now asks whether Claude Code and Antigravity may run any command where they have no auto mode, such as Antigravity on Windows 10. It asks during setup, and above the tasks when such an agent is in your project. Until you choose, they only edit files there, as before
