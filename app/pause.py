@@ -192,10 +192,10 @@ class Pause:
         for a in who:
             waited = self.db.execute("UPDATE mail SET job='' WHERE agent_id=? AND job<>''", (a["id"],)).rowcount      # those left for after its work
             mail = [m for m in self._unread(a) if m["sender"] == self.human]
-            if not mail or self.polling.get(a["id"]):      # it has read them, or is waiting and starts by itself
-                continue
-            if p["paused"] or a["hold"] == "now":
+            if mail and (p["paused"] or a["hold"] == "now"):       # also when it waits: its wait goes on until Resume
                 held.append(a["name"])
+            elif not mail or self.polling.get(a["id"]):      # it has read them, or is waiting and starts by itself
+                continue
             elif a["wake"] != "watcher":
                 cannot.append(a["name"])
             elif self._awake(a):

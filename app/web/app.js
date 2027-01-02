@@ -345,6 +345,9 @@ const itself = (a) => S.project.auto && a.wake === "watcher" && !a.machine;     
 const howStarted = (a) => itself(a) ? (S.auto.problems[a.id] ? (dismissed(a.id) ? "Isn't running" : "Isn't running, see above") : a.runs_on === "launchpad" ? "Works by itself while its model is loaded" : "Starts by itself")
   : a.machine ? (a.folder ? `Runs on ${esc(a.machine)}` : a.ready ? "Getting ready on the other computer" : "Not set up on the other computer yet")
   : a.wake === "watcher" ? (byHand(a) ? S.auto.problems[a.id] ? "Its watcher stopped" : runs(a) ? "Works by itself until you stop its watcher" : "Its watcher starts again when you press Resume" : "Starts when you start its watcher") : "Starts when you paste its message into its app";
+/* Swampnet can't stop an app that its owner started, and the wait command in it stays open so that Resume reaches it. */
+const inItsApp = (a) => a.wake !== "self" || a.aside || !(a.hold === "now" || S.project.paused) ? "" : a.state === "waiting" ? "The wait command that still runs in its app is normal. Leave it open, and it goes on when you press Resume."
+  : a.state === "working" ? "Swampnet can't stop its app. It stops at its next step. To stop it now, press stop in the app too." : "";
 const runs = (a) => S.auto.running.includes(a.id), byHand = (a) => S.auto.manual.includes(a.id);
 const canOpen = (a) => a.wake === "watcher" && !a.machine;
 const wakeButton = (a, look = "") => `<button class="${look}" data-act="${canOpen(a) ? "open-watcher" : "copy"}" data-id="${a.id}">${canOpen(a) ? "Start watcher" : a.wake === "watcher" ? "Copy watcher command" : "Copy start message"}</button>`;
@@ -367,6 +370,7 @@ function drawAgents() {
       <div class="name"><span class="dot ${a.state}"></span><strong>${esc(a.name)}</strong><span class="agent-rate" title="Strength ${a.strength} of 6, cost: ${costLabel(a.cost)}">${a.strength}/6 · ${costLabel(a.cost)}</span>
         <span class="agent-end">${S.project.lead_id === a.id ? '<span class="agent-lead">lead</span>' : ""}<button class="btn-add" data-act="agent" data-id="${a.id}" aria-label="Edit ${esc(a.name)}">Edit</button></span></div>
       <div class="small muted">${doing ? state.replace(/\.$/, "") : state}${a.machine ? ` · on ${esc(a.machine)}` : ""}${a.last_seen && a.state !== "waiting" && !a.aside && !a.trouble ? `, last seen ${ago(a.last_seen)}` : ""}${doing ? ` · <span style="color:var(--ink)">${doing}</span>` : ""}</div>
+      ${inItsApp(a) ? `<div class="small">${inItsApp(a)}</div>` : ""}
       ${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by) ? `<div class="small muted">${ranOn(a.now_model, a.now_model_by, a.now_effort, a.now_effort_by)}</div>` : ""}
       ${a.hung_since ? `<div class="small late">No log activity for ${ago(a.hung_since).replace(/ ago$/, "")}. May be hung.</div><div class="row"><button class="primary" data-act="hung-retry" data-id="${a.id}">Stop &amp; retry</button>${a.hung_task ? `<button data-act="hung-pass" data-id="${a.hung_task}">Pass task on</button>` : ""}</div>` : ""}
       ${a.aside || a.trouble ? (() => { const msg = String(a.aside || a.trouble); const one = msg.replace(/\s+/g, " ").trim(); return `<details class="agent-err" data-err-id="${a.id}"${errOpen.has(a.id) ? " open" : ""}><summary class="small late"><span class="agent-err-preview">${esc(one)}</span></summary><div class="small late agent-err-body">${esc(msg)}</div></details><div><button class="primary" data-act="bring-back" data-id="${a.id}">Try again</button></div>`; })() : ""}
@@ -556,7 +560,7 @@ function drawWork() {
   }
   for (const f of S.followups) {
     const g = byId(f.agent_id), name = esc(g?.name || "An agent"), nums = f.items.map((i) => i.num).join(", ");
-    if (f.status === "open") { parts.push(`<div class="card"><h3>Looking at what task ${f.task_num} changes</h3><p>${g ? who(g) : name} corrected task ${f.root} and says what that means for task ${nums}.</p></div>`); continue; }
+    if (f.status === "open") { parts.push(`<div class="card"><h3>Looking at what task ${f.task_num} changes</h3><p>${g ? who(g) : name} corrected task ${f.root} and says what that means for task ${nums}.${g?.hold === "now" ? ` It's paused, so this waits until you press Resume.` : ""}</p></div>`); continue; }
     const list = [...f.plan.drop.map((n) => `<li><strong>Drop task ${n}:</strong> ${esc(S.tasks.find((t) => t.num === n)?.title)}</li>`),
       ...f.plan.change.filter((c) => !f.plan.drop.includes(c.num)).map((c) => `<li><strong>Change task ${c.num}:</strong> ${esc(c.title)}<p class="text">${esc(c.details)}</p><p class="small muted">Files: ${esc(c.files.join(", ")) || "its agent works that out"}. Difficulty: ${esc(c.difficulty)}.</p>${c.was !== c.details ? `<details><summary>What it asks now</summary><p class="text">${esc(c.was)}</p></details>` : ""}</li>`),
       ...f.plan.add.map((c) => `<li><strong>Add a task:</strong> ${esc(c.title)}<p class="text">${esc(c.details)}</p><p class="small muted">Files: ${esc(c.files.join(", "))}. Difficulty: ${esc(c.difficulty)}.${c.after.length ? ` After task ${c.after.join(", ")}.` : ""}</p></li>`)];
@@ -1409,6 +1413,7 @@ const DIALOGS = {
     ${field("When", `<select name="when" ${draftAttr("d-when")}>${options([["now", "Now"], ["task", "After the work each is on"], ...doing("then")], when)}</select>`)}
     ${then ? "" : field("Until", `<select name="until" ${draftAttr("d-until")}>${options([["", "I press Resume"], ...doing("until")], till)}</select>`)}
     <p class="small muted">They keep their tasks. Agents in Claude Code, Codex, OpenCode or a recent Antigravity go on in the same conversation. Others start again from their saved notes.</p>
+    ${S.agents.some((a) => a.wake === "self" && a.joined_at) ? `<p class="small muted">Swampnet can't stop an app that you pasted the start message into (${esc(names(S.agents.filter((a) => a.wake === "self" && a.joined_at).map((a) => a.name)))}). That agent stops at its next step. To stop it at once, press stop in its app too.</p>` : ""}
     ${when === "now" && p.handover && busy.length ? `<label class="check"><input type="checkbox" name="note" ${draftAttr("d-note-first")}> Have them save a note for the handover first</label><p class="small muted">Only those in the middle of something are asked. They get up to 3 minutes.</p>` : ""}
     ${closeRow('<button class="primary" autofocus>Pause</button>')}</form>`;
   },

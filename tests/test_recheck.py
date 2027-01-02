@@ -196,6 +196,21 @@ class Recheck(base.Project):
         self.assertEqual((self.task(2)["status"], self.state()["followups"]), ("review", []))
         self.assertIn("Nobody said what task", self.said())
 
+    def test_a_paused_agent_keeps_its_time_to_answer(self):
+        self.build(job(1), job(2, [1]), job(3))
+        self.finish(1), self.finish(2)
+        owner = self.task(self.break_and_fix(1))["owner_id"]
+        past = time.time() - recheck.ANSWER_TIME - 5
+        self.hub.began = past
+        self.hub.polling[owner] = 1
+        self.hub.human_call("hold", dict(project=self.pid, agents=[owner]))
+        self.hub.db.execute("UPDATE followups SET at=?", (past,))
+        self.assertEqual([f["status"] for f in self.state()["followups"]], ["open"])
+        self.hub.human_call("release", dict(project=self.pid, agents=[owner]))
+        self.assertEqual([f["status"] for f in self.state()["followups"]], ["open"])      # with the full time again
+        self.hub.db.execute("UPDATE followups SET at=?", (past,))
+        self.assertEqual((self.state()["followups"], self.task(2)["status"]), ([], "review"))
+
     def test_a_fix_that_changed_nothing_asks_nothing(self):
         self.build(job(1), job(2, [1]), job(3))
         self.finish(1), self.finish(2)

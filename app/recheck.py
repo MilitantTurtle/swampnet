@@ -382,8 +382,8 @@ class Recheck:
             if fix["status"] != "done":                  # it was undone, so there is nothing to ask
                 self._set("followups", f["id"], status="done")
                 self._check_finished(p)
-            elif (not g or self._is_out(g) or time.time() - max(f["at"], self.began) > ANSWER_TIME
-                  and (self.polling.get(g["id"]) or not self._awake(g))):
+            elif (not g or self._is_out(g) or g["hold"] != "now" and time.time() - max(f["at"], self.began) > ANSWER_TIME
+                  and (self.polling.get(g["id"]) or not self._awake(g))):      # a paused one can't answer; _release gives it the full time again
                 self._settle_followup(p, f, {i["num"]: "check" for i in json.loads(f["items"])}, "", None)
         for t in self._all("SELECT * FROM tasks WHERE project_id=? AND status='review' AND early<>''", p["id"]):
             if self._held(p, t):

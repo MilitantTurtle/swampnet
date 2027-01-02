@@ -115,6 +115,19 @@ class Holds(base.Project):
         self.act("hold", agents=[self.row("qwen")["id"]])
         self.assertIn("press Resume", self.act("send_now", to="qwen", body="hello")["said"])
 
+    def test_a_paused_agent_that_waits_reads_it_after_resume(self):
+        a = self.row("qwen")
+        self.hub._set("agents", a["id"], wake="self")
+        self.hub.polling[a["id"]] = 1
+        self.assertIn("read already", self.act("send_now", to="qwen", body="hello")["said"])
+        self.act("hold", agents=[a["id"]])
+        self.assertIn("press Resume", self.act("send_now", to="qwen")["said"])
+        self.assertEqual(self.due("qwen"), "")
+        self.act("release")
+        self.assertIn("message", self.due("qwen"))
+        self.act("pause", paused=True, one=True)
+        self.assertIn("press Resume", self.act("send_now", to="qwen")["said"])
+
     def test_which_conversation_is_kept(self):
         a, badge = self.row("qwen"), self.row("qwen")["badge"]
         p = self.hub._project(self.pid)

@@ -2,6 +2,12 @@
 
 Swampnet shows this before you update. Older versions are described in the [commits](https://github.com/MilitantTurtle/swampnet/commits/main).
 
+## 0.37.1
+
+- An agent that is asked what a correction changes for other tasks keeps its full 15 minutes when you pause it. Before, the time ran out during the pause
+- **Send now** says that a paused agent reads your message after you press Resume, also when it's waiting for work
+- The page explains what a paused agent in its own app is doing, and when you have to stop it there too
+
 ## 0.37.0
 
 - **Can also do** is filled in for Claude Code, Antigravity and Codex, as ticks that you can change
