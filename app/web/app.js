@@ -289,7 +289,7 @@ function drawAlert() {
       rows.push(`<div>${esc(said.join(" "))} <button data-act="release">${held.length ? "Resume" : "Don't pause"}</button></div>`);
     }
     if (p.phase === "approval") rows.push(`<div>The plan is ready for you to approve.${tab !== "project" ? ' <button data-act="tab" data-id="project">See the plan</button>' : ""}</div>`);
-    if (limited().length) rows.push(`<div>${limitedApps()} can only edit files here, and can't build or test. ${S.openrouter ? '<button data-act="any-command">Choose what it may do</button>' : "Choose what it may do on the computer that runs Swampnet."}</div>`);
+    if (limited().length) rows.push(`<div>${limitedApps()} can only edit files here, and can't build or test.${limited().filter((a) => a.denied).map((a) => ` ${refused(a)}.`).join("")} ${S.openrouter ? '<button data-act="any-command">Choose what it may do</button>' : "Choose what it may do on the computer that runs Swampnet."}</div>`);
     for (const t of S.tasks.filter((t) => t.status === "stuck")) rows.push(`<div>Task ${t.num} needs your decision. <button data-act="task" data-id="${t.id}">Look at it</button></div>`);
     for (const q of S.questions.filter((q) => q.status === "human")) rows.push(`<div>Question ${q.num} from ${esc(byId(q.asker_id)?.name)} needs your answer.${tab !== "project" ? ' <button data-act="tab" data-id="project">See it</button>' : ""}</div>`);
     if (p.phase === "building") for (const t of S.tasks.filter((t) => t.status === "review" && !t.reviewer_id && !t.blocked))
@@ -318,6 +318,10 @@ function drawAlert() {
       const names = slow.left.map((a) => esc(a.name)).join(" and "), many = slow.left.length > 1;
       remind(`slow-${p.round}-${p.phase}-${p.rev}-${slow.left.map((a) => a.id).join()}`, `Everyone else has answered. ${slow.left.map((a) => `${esc(a.name)} is ${esc(doing(a).text.replace(/^its /, "waiting: its "))}`).join(", ")}.${slow.left.some((a) => a.heard_at && /:free$/.test(a.model)) ? " Its free model may be busy." : ""} You can keep waiting. <button data-act="skip">Go on without ${many ? "them" : names}</button>`);
     }
+    for (const a of S.agents.filter((a) => a.denied && !limited().includes(a))) remind(`denied-${a.id}-${a.denied.command}`, `${refused(a)}, so its work may not get done. ${!p.commands
+      ? `This project only lets agents edit files. <button data-act="project-settings" data-id="${p.id}">Change that in its settings</button>`
+      : S.options.any_command ? "Its app's own rules refused that. Give the task to another agent, or run the command yourself."
+      : `You chose that it only edits files. Change that, or give the task to another agent. ${S.openrouter ? '<button data-act="any-command">Change what it may do</button>' : "You can change it on the computer that runs Swampnet."}`}`);
     for (const a of S.agents.filter((a) => a.parked)) remind(`model-${a.id}`, `${esc(a.name)} has work, but its model isn't loaded${S.loaded ? `. ${esc(S.loaded)} is, and only one fits at a time` : ""}. <button data-act="model" data-id="${a.id}">Start ${esc(a.name)}</button>`);
     for (const a of S.agents.filter((a) => a.machine && !a.folder && !a.ready)) remind(`setup-${a.id}`, `${esc(a.name)} isn't set up on the other computer yet. <button data-act="${a.setup !== a.badge ? "mate" : "agent"}" data-id="${a.setup !== a.badge ? a.member_id : a.id}">Set it up</button>`);
     const lost = (a) => a.machine && a.folder && a.wake === "watcher" && !a.ready && !["working", "waiting"].includes(a.state) && S.now - a.last_seen > 60;
@@ -354,7 +358,8 @@ const runs = (a) => S.auto.running.includes(a.id), byHand = (a) => S.auto.manual
 const AUTO_APPS = { claude: "Claude Code", gemini: "Antigravity" };
 const limited = () => S.any_asked || !S.project?.commands ? [] : S.agents.filter((a) => / watch (claude|antigravity)\b/.test(a.watch || "") && a.wake === "watcher"
   && (a.no_auto || (!a.machine && S.no_auto.includes(a.family))));
-const limitedApps = () => { const apps = [...new Set(limited().map((a) => a.family))]; return names((apps.length ? apps : S.no_auto).map((k) => AUTO_APPS[k])) || "Claude Code"; };
+const refused = (a) => `${esc(a.name)} was stopped when it tried to run ${a.denied.command ? `"${esc(a.denied.command)}"` : "a command"}`;
+const limitedApps = () => { const apps = [...new Set([...limited(), ...S.agents.filter((a) => a.denied)].map((a) => a.family))]; return names((apps.length ? apps : S.no_auto).map((k) => AUTO_APPS[k])) || "Claude Code"; };
 const canOpen = (a) => a.wake === "watcher" && !a.machine;
 const wakeButton = (a, look = "") => `<button class="${look}" data-act="${canOpen(a) ? "open-watcher" : "copy"}" data-id="${a.id}">${canOpen(a) ? "Start watcher" : a.wake === "watcher" ? "Copy watcher command" : "Copy start message"}</button>`;
 
@@ -2076,7 +2081,7 @@ const ACTS = {
   setup: () => { next = next.filter((k) => k === "new-project"); show("setup"); if (S.openrouter) lookLocal(); },
   "any-command": () => show("any-command"),
   "any-choose": async (id) => {
-    const aside = limited().some((a) => a.aside);
+    const aside = S.agents.some((a) => a.aside && !a.denied && limited().includes(a));
     if (!await send("set_option", { name: "any_command", on: id === "yes" })) return;
     toast(id !== "yes" ? "They only edit files." : `They may run any command from their next start.${aside ? " Press Try again for an agent that was set aside." : ""}`);
     ACTS.next();

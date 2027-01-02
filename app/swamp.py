@@ -1281,7 +1281,7 @@ class AntigravityOutput:
     """Prints what Antigravity reports. A text comes in pieces, which are put together."""
 
     def __init__(self, badge):
-        self.badge, self.text = badge, {}
+        self.badge, self.text, self.refused = badge, {}, ""
 
     def show(self, line):
         try:
@@ -1293,6 +1293,9 @@ class AntigravityOutput:
                 wrong = about.get("error")
                 if wrong:
                     say("Error: " + str(wrong.get("message") or wrong if isinstance(wrong, dict) else wrong))
+                # Nobody is there to allow a command, so agy refuses it and mostly ends the run there, as if all went well.
+                if any(x.get("action") == "command" for x in about.get("denied_actions") or []):
+                    tell(self.badge, "denied", self.refused[:200])
                 return
             if kind == "step_update" and about.get("step_type") != "user_input":
                 GOING.set()
@@ -1305,6 +1308,11 @@ class AntigravityOutput:
                 if text.strip():
                     SAID[0] = " ".join(text.split())[-240:]
                     tell(self.badge, "output", text[:4000])
+            elif about.get("step_type") == "tool" and about.get("state") == "ERROR":
+                info = about.get("tool_info") or {}
+                if "denied permission to run command" in str((info.get("error") or {}).get("message")):
+                    self.refused = " ".join(str((info.get("parameters") or {}).get("CommandLine") or "").split())
+                    print(f"  [{about.get('tool_name')}] Not allowed: {self.refused}", flush=True)
             elif about.get("step_type") == "tool" and done:
                 info = about.get("tool_info") or {}
                 detail = tool_detail(about.get("tool_name"), {"input": {k.lower(): v for k, v in (info.get("parameters") or {}).items()}})

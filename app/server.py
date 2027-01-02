@@ -233,6 +233,8 @@ def make_handler(hub, port, key, app=None, address=None, door=None):
                         if data["name"] not in OPTIONS:
                             raise Oops("Unknown setting.")
                         app.save(**{data["name"]: bool(data["on"])})
+                        if data["name"] == "any_command" and data["on"]:
+                            hub.commands_allowed()
                         hub.touch()
                         return self._send(200, {})
                     if data["action"].startswith("update_") and data["action"][7:] in ("check", "start", "go", "cancel", "seen"):

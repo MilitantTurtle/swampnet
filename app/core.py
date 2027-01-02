@@ -149,11 +149,12 @@ QUIET = 5 * 60            # seconds an agent's app may be silent before the page
 PLANS = 4                 # strength from which agents plan. Weaker ones only build and check, unless there is nobody else.
 SILENT = 15 * 60          # seconds without a sign from an agent whose app can't show each step, before it counts as gone
 HUNG_AFTER = 60 * 60      # seconds of total silence (no tool call, thinking or message) during building before flagging as hung
-FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed", "blocked", "account", "noauto"}      # not sent by the agent itself
+FROM_WATCHER = {"watching", "context", "usage", "trouble", "failed", "gaveup", "running", "ran", "helper", "ended", "output", "talk", "signed", "blocked", "account", "noauto", "denied"}      # not sent by the agent itself
 RETRY = (60, 180, 900, 3600)      # seconds until a failed agent is tried again, each time longer. From the third failure on it is aside meanwhile.
 HOPELESS = {401, 402, 403, 404}   # refusals that a retry won't mend: no sign-in, no credit, no such model
 RETRYABLE_404_RE = re.compile(r"can't read images|support image|image input|does not support images|doesn't support images|not multimodal|cannot (?:process|read|accept) images|no endpoints found that support|no provider endpoint supports", re.I)
 DO_NOW, CARRY_ON = "Do the task now.", " Carry on with the task."     # both are left out when the human has just written
+GAVE_UP = "It was started "
 IDLE_END_SECS = 120             # close a watcher app that stays silent this long after next returned STOP
 SEEN_RECENTLY = 20 * 60   # silence after which an agent counts as away...
 SEEN_RECENTLY_LOCAL = 60 * 60   # ...and for free local models, which are slower
@@ -228,6 +229,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
         self.rev = 1
         self.spoke = {}                            # when each agent last ran a command itself
         self.no_auto = set()                      # agents whose app has no auto mode where it runs, as their watchers say
+        self.denied = {}                          # by agent id: the command that its app refused, after which its work was still there
         self.waiting, self.polling = {}, {}        # agents in any waiting call; those in the free poller
         self.left, self.answered_at = {}, {}       # when an agent last ended such a call; when a project last got an answer about its plan
         self.began, self.goal_at = time.time(), {}  # when Swampnet started; when each project got its goal
@@ -563,6 +565,8 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
                     if cmd not in FROM_WATCHER:
                         self.spoke[a["id"]] = time.time()
                         self._clock_on(a)
+                    if cmd not in FROM_WATCHER:          # it gets on with its work
+                        self.denied.pop(a["id"], None)
                     if a["fails"] and cmd not in FROM_WATCHER:
                         self._set("agents", a["id"], fails=0)
                     text = fn(a, self._project(a["project_id"]), args)
@@ -1303,9 +1307,32 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
             self._bump()
         return ""
 
+    def _do_denied(self, a, p, args):
+        """Its app refused a command, because nobody was there to allow it. That only matters while its work is still there."""
+        if self._pending(a, p):
+            self.denied[a["id"]] = {"command": args[0] if args else "", "at": time.time()}
+            self._bump()
+        return ""
+
+    def commands_allowed(self):
+        """The owner now lets agents run any command, so those that were set aside over one get another try."""
+        with self.lock:
+            for aid in list(self.denied):
+                a = self._one("SELECT * FROM agents WHERE id=?", aid)
+                p = a and self._project(a["project_id"])
+                if p and not p["commands"]:
+                    continue
+                del self.denied[aid]
+                if a and a["aside"].startswith(GAVE_UP):
+                    self._bring_back(a)
+            self.db.commit()
+            self._bump()
+
     def _do_gaveup(self, a, p, args):
         """The watcher started the agent several times and the same work is still there."""
-        self._put_aside(p, a, f"It was started {args[0] if args else 'several'} times but did none of its work."
+        no = self.denied.get(a["id"])
+        self._put_aside(p, a, f"{GAVE_UP}{args[0] if args else 'several'} times but did none of its work."
+                        + (f" Its app refused to run a command{': ' + no['command'] if no['command'] else ''}." if no else "")
                         + (f' It said: "{args[1]}"' if args[1:] and args[1] else ""))
         return ""
 
@@ -2784,7 +2811,7 @@ class Hub(Undo, Checks, Recheck, Refusals, Direct, Notes, Pause, Points, SignIn,
             speeds = self._speeds()
             for a in agents:
                 a["can"], a["usual"] = self._can_do(a), self._usual(a)
-                a["no_auto"] = a["id"] in self.no_auto
+                a["no_auto"], a["denied"] = a["id"] in self.no_auto, self.denied.get(a["id"])
                 a["speed"] = speeds.get(model_of(a).lower())
             p["then_hold"] = json.loads(p["then_hold"]) if p["then_hold"] else None
             planning = [a["id"] for a in self._planners(p)]

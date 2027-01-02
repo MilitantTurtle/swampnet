@@ -235,6 +235,33 @@ class Watcher(unittest.TestCase):
         self.assertTrue(self.agent("claude")["no_auto"])             # the app itself says that it doesn't work here
         self.assertFalse(self.agent("antigravity")["no_auto"])
 
+    def test_a_refused_command_is_told(self):
+        a = self.agent("antigravity")
+        step = {"event": "step_update", "step_update": {"step_index": 2, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "tool_info": {
+            "parameters": {"CommandLine": "npm  test"}, "error": {"type": "TOOL_ERROR", "message": "permission check failed: user denied permission to run command:\nnpm test"}}}}
+        end = {"event": "result", "result": {"status": "SUCCESS", "response": "", "denied_actions": [{"action": "command", "display_name": "Bash"}]}}
+
+        def refuse():
+            out = swamp.AntigravityOutput(a["badge"])
+            with mock.patch.object(swamp, "tell", lambda badge, cmd, *args: self.hub.agent_call(badge, cmd, list(args))["ok"]), mock.patch("builtins.print"):
+                out.show(json.dumps(step))
+                out.show(json.dumps(end))
+        self.hub.agent_call(a["badge"], "join", [])
+        refuse()
+        self.assertIsNone(self.agent("antigravity")["denied"])       # it had no work left, so nothing was lost
+        self.hub.human_call("say", dict(project=self.pid, to="antigravity", body="run the tests"))
+        refuse()
+        self.assertEqual(self.agent("antigravity")["denied"]["command"], "npm test")
+        self.hub.agent_call(a["badge"], "gaveup", ["3"])
+        self.assertIn("refused to run a command: npm test", self.agent("antigravity")["aside"])
+        self.hub.human_call("update_project", dict(project=self.pid, commands=False))
+        self.hub.commands_allowed()
+        self.assertTrue(self.agent("antigravity")["aside"])          # this project still forbids it
+        self.hub.human_call("update_project", dict(project=self.pid, commands=True))
+        self.hub.commands_allowed()
+        self.assertFalse(self.agent("antigravity")["aside"])
+        self.assertIsNone(self.agent("antigravity")["denied"])
+
     def test_any_command_where_there_is_no_auto_mode(self):
         self.hub.options = lambda: {"any_command": True}
         own = os.path.join(self.home, ".gemini", "antigravity-cli", "settings.json")
